@@ -44,7 +44,12 @@ public sealed class EntryBatchWriter
     private readonly List<PendingRow> _pending = new(BatchSize);
 
     /// <summary>缓冲行 + 是否推进 seq。MetadataOnly 事件用 <c>false</c>。</summary>
-    private readonly record struct PendingRow(EntryRow Row, bool AdvanceSeq);
+    /// <remarks>
+    /// <c>PurgeBlocks</c>：条目**类型变了**（文件↔目录）或内容已被整体替换时，
+    /// 旧的块行指向不再存在的文件区间，留着会让"本地已有该块"的判断直接读错数据。
+    /// 删除与 upsert 必须在同一个事务里，否则崩溃会留下"目录行 + 文件的块"。
+    /// </remarks>
+    private readonly record struct PendingRow(EntryRow Row, bool AdvanceSeq, bool PurgeBlocks);
 
     public EntryBatchWriter(IndexStore store)
     {
@@ -59,21 +64,29 @@ public sealed class EntryBatchWriter
     /// 追加一行（同步相关变更，seq 前进）。满 5000 条立即提交；
     /// 提交异常向上抛 <see cref="StorageException"/>，行仍在缓冲里。
     /// </summary>
-    public ValueTask Add(EntryRow row, CancellationToken ct) => Add(row, advanceSeq: true, ct);
+    public ValueTask Add(EntryRow row, CancellationToken ct) => Add(row, advanceSeq: true, purgeBlocks: false, ct);
 
     /// <summary>
     /// MetadataOnly 走 <paramref name="advanceSeq"/>=<c>false</c>：行照写，但不改 seq
     /// （文档 CORE-M06：一次 <c>attrib</c> 全盘扫描不能把 delta 游标冲掉）。
     /// 插入新行时仍会分配 seq —— 新文件本身是同步相关的。
     /// </summary>
-    public async ValueTask Add(EntryRow row, bool advanceSeq, CancellationToken ct)
+    public ValueTask Add(EntryRow row, bool advanceSeq, CancellationToken ct) =>
+        Add(row, advanceSeq, purgeBlocks: false, ct);
+
+    /// <summary>
+    /// 带"先清块"的写入。<paramref name="purgeBlocks"/>=<c>true</c> 时在同一事务里先
+    /// <c>DELETE FROM block WHERE entry_id = ?</c> 再 upsert 行 —— 类型变化（文件↔目录）必须用它，
+    /// 否则一个变成目录的条目会留着旧文件的块区间。
+    /// </summary>
+    public async ValueTask Add(EntryRow row, bool advanceSeq, bool purgeBlocks, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(row);
 
         await _store.WriteGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            _pending.Add(new PendingRow(row, advanceSeq));
+            _pending.Add(new PendingRow(row, advanceSeq, purgeBlocks));
             if (_pending.Count >= BatchSize)
             {
                 Commit(ct);
@@ -122,6 +135,8 @@ public sealed class EntryBatchWriter
             var nextSeq = ReadMaxSeq(connection, transaction);
             using var advanceCommand = Prepare(connection, transaction, UpsertAdvanceSql);
             using var preserveCommand = Prepare(connection, transaction, UpsertPreserveSql);
+            using var purgeCommand = Prepare(connection, transaction, "DELETE FROM block WHERE entry_id = $id");
+            var purgeId = purgeCommand.Parameters.Add("$id", SqliteType.Integer);
             var advanceSlots = GetSlots(advanceCommand);
             var preserveSlots = GetSlots(preserveCommand);
 
@@ -137,6 +152,12 @@ public sealed class EntryBatchWriter
                 var row = pending.Row;
                 var command = pending.AdvanceSeq ? advanceCommand : preserveCommand;
                 var slots = pending.AdvanceSeq ? advanceSlots : preserveSlots;
+
+                if (pending.PurgeBlocks)
+                {
+                    purgeId.Value = row.Id;
+                    purgeCommand.ExecuteNonQuery();
+                }
 
                 slots[0].Value = row.Id;
                 slots[1].Value = row.ParentId;

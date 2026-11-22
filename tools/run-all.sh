@@ -53,7 +53,7 @@ fi
 # name|dll|PASS 下限（下限 = 当前值留约 5% 余量；删减检查项必须有意为之并同步改这里）
 TESTS="
 Core|tests/FileSync.Core.Tests/bin/Debug/net11.0/FileSync.Core.Tests.dll|165
-Engine|tests/FileSync.Engine.Tests/bin/Debug/net11.0/FileSync.Engine.Tests.dll|35
+Engine|tests/FileSync.Engine.Tests/bin/Debug/net11.0/FileSync.Engine.Tests.dll|55
 Protocol|tests/FileSync.Protocol.Tests/bin/Debug/net11.0/FileSync.Protocol.Tests.dll|42
 Scanner|tests/FileSync.Scanner.Tests/bin/Debug/net11.0/FileSync.Scanner.Tests.dll|54
 Storage|tests/FileSync.Storage.Tests/bin/Debug/net11.0/FileSync.Storage.Tests.dll|130
@@ -94,7 +94,7 @@ else
   bad "daemon --selftest：exit=$self_code PASS=$self_pass（下限 9）" "$(grep '^FAIL' "$SELF_LOG" | head -2 | tr '\n' ' ')"
 fi
 
-GATES="check-layers check-ui-deps check-ui-tokens check-banned check-deps"
+GATES="check-layers check-ui-deps check-ui-tokens check-banned check-deps check-index"
 if [ "$FAST" -eq 0 ]; then
   GATES="$GATES check-aot"
 fi

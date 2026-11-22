@@ -17,4 +17,13 @@
     <!-- ADR-006：ADO.NET + 手写 SQL；bundle_e_sqlite3 会带上 win-x64/arm64 原生库。 -->
     <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.0" />
   </ItemGroup>
+
+  <ItemGroup>
+    <!--
+      只为测试开放内部成员：块表还没有写入 API（STOR-M04 未实现），而"类型变化必须清块"
+      这条断言需要先种一行块。与其为了测试发明一个将来会被推翻的公开 API，
+      不如把内部连接借给同仓测试用 —— 生产代码的可见性不受影响。
+    -->
+    <InternalsVisibleTo Include="FileSync.Engine.Tests" />
+  </ItemGroup>
 </Project>

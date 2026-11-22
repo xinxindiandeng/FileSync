@@ -3,9 +3,14 @@
 #
 # 覆盖：
 #   * 能发布出 win-x64 AOT 产物（ILC 不报错）；
-#   * 单文件 ≤ 25 MiB、目录内 0 个 dll；
+#   * **exe + 白名单原生库** 合计 ≤ 25 MiB、且目录里没有多余的托管 dll；
 #   * --selftest 退出码 0 且检查项 ≥ MinimumChecks；
 #   * **--inject-failure=3 必须返回 3** —— 这是探针自己的负向对照，不是可选项。
+#
+# 关于"单文件"：v0.4 起 daemon 引了 Microsoft.Data.Sqlite（ADR-006），而 NativeAOT
+# 不能把 SQLite 的原生库静态链进 exe —— 发布目录必然是 `FileSync.Host.exe + e_sqlite3.dll`。
+# 所以判据从"0 个 dll"改成"**除白名单原生库外 0 个 dll**"：白名单外的任何 dll
+# 都说明有人把托管依赖带出来了。这条改动是实测逼出来的（原断言在接上 Storage 后立刻变红）。
 # 不覆盖：
 #   * 冷启动时延（这里只测功能；时延由 tools/bench-startup.sh 采，避免门禁抖动）；
 #   * win-arm64 / linux-x64（交叉编译不支持，需各自 runner，见架构 §8.5）。
@@ -60,20 +65,38 @@ else
   summary
 fi
 
+# 已知原生库白名单：SQLite 的 e_sqlite3.dll 由 SQLitePCLRaw 带出，无法静态链接。
+NATIVE_ALLOW="e_sqlite3.dll"
+
 SIZE="$(wc -c < "$EXE" | tr -d ' ')"
+TOTAL="$SIZE"
+for native in $NATIVE_ALLOW; do
+  if [ -f "$OUT/$native" ]; then
+    TOTAL=$((TOTAL + $(wc -c < "$OUT/$native" | tr -d ' ')))
+  fi
+done
+
 MAX_MB="${MAX_SIZE_MB:-25}"
 LIMIT=$((MAX_MB * 1024 * 1024))
-if [ "$SIZE" -le "$LIMIT" ]; then
-  ok "单文件 $((SIZE / 1024)) KiB ≤ $((MAX_MB * 1024)) KiB"
+if [ "$TOTAL" -le "$LIMIT" ]; then
+  ok "整包 $((TOTAL / 1024)) KiB ≤ $((MAX_MB * 1024)) KiB（exe $((SIZE / 1024)) KiB）"
 else
-  bad "单文件 $((SIZE / 1024)) KiB 超过 $((MAX_MB * 1024)) KiB" "检查是否误引入大依赖"
+  bad "整包 $((TOTAL / 1024)) KiB 超过 $((MAX_MB * 1024)) KiB" "检查是否误引入大依赖"
 fi
 
-DLL_COUNT="$(ls "$OUT"/*.dll 2>/dev/null | wc -l | tr -d ' ')"
-if [ "$DLL_COUNT" -eq 0 ]; then
-  ok "目录内 0 个 dll"
+UNEXPECTED=""
+for dll in "$OUT"/*.dll; do
+  [ -f "$dll" ] || continue
+  name="$(basename "$dll")"
+  case " $NATIVE_ALLOW " in
+    *" $name "*) : ;;
+    *) UNEXPECTED="$UNEXPECTED $name" ;;
+  esac
+done
+if [ -z "$UNEXPECTED" ]; then
+  ok "无多余 dll（原生库白名单：$NATIVE_ALLOW）"
 else
-  bad "目录内有 $DLL_COUNT 个 dll，不是单文件" "$(ls "$OUT"/*.dll | head -3 | tr '\n' ' ')"
+  bad "出现白名单外的 dll：$UNEXPECTED" "托管依赖被带出来了，不是单文件语义"
 fi
 
 "$EXE" --selftest > "$ROOT/out/aot-selftest.log" 2>&1
@@ -94,5 +117,22 @@ else
   bad "负向对照失败：--inject-failure=3 返回 $INJECT_EXIT（期望 3）" "自检没有能力变红"
 fi
 
-MIN_CHECKS=6
+# AOT + 裁剪之后 SQLite 还能不能用：这是 SQLitePCLRaw 在 NativeAOT 下最典型的翻车点
+# （原生库名被改、Provider 初始化被裁掉）。只跑 --version 是测不出来的。
+#
+# ⚠ 索引库**不能放在被扫描的目录里**：它会把自己（以及 -wal）当成用户文件收进索引 ——
+# 第一次写这个探针时就踩到了（files=4、bytes=114691，那个 114691 就是 index.db 的大小）。
+# 所以这里 `tree/` 只放数据，`index.db` 放在同级。
+PROBE_ROOT="out/aot-check/scan-probe-$$"
+PROBE_TREE="$PROBE_ROOT/tree"
+mkdir -p "$PROBE_TREE"
+printf 'aot' > "$PROBE_TREE/x.txt"
+if "$EXE" --scan "$PROBE_TREE" --db "$PROBE_ROOT/index.db" --json > "$ROOT/out/aot-scan.log" 2>&1 \
+   && grep -q '"added":[1-9]' "$ROOT/out/aot-scan.log"; then
+  ok "AOT 产物可落库（SQLite 在裁剪后仍可用）"
+else
+  bad "AOT 产物落库失败" "$(tail -1 "$ROOT/out/aot-scan.log" | tr '\n' ' ')"
+fi
+
+MIN_CHECKS=7
 summary

@@ -32,10 +32,43 @@ if (args.Contains("--selftest") || injectArg is not null)
     return injectFailure > 0 ? injectFailure : 1;
 }
 
+// 真实落库通路：`fsyncd --scan <目录> [--db <库路径>] [--folder <id>]`。
+// 放在互斥体之前 —— 它是离线命令，与"daemon 只能有一个实例"无关。
+var scanPath = ArgValue(args, "--scan");
+if (scanPath is not null)
+{
+    return await IndexerCommand.RunAsync(
+        scanPath,
+        ArgValue(args, "--db"),
+        ArgValue(args, "--folder"),
+        json: args.Contains("--json"),
+        CancellationToken.None);
+}
+
 if (args.Length > 0)
 {
     Console.WriteLine("用法：FileSync.Host [--version | --selftest [--inject-failure=N]]");
+    Console.WriteLine("      FileSync.Host --scan <目录> [--db <索引库路径>] [--folder <文件夹id>] [--json]");
     return 2;
+}
+
+static string? ArgValue(string[] argv, string name)
+{
+    var inline = name + "=";
+    for (var i = 0; i < argv.Length; i++)
+    {
+        if (argv[i].StartsWith(inline, StringComparison.Ordinal))
+        {
+            return argv[i][inline.Length..];
+        }
+
+        if (argv[i] == name && i + 1 < argv.Length)
+        {
+            return argv[i + 1];
+        }
+    }
+
+    return null;
 }
 
 using var cts = new CancellationTokenSource();

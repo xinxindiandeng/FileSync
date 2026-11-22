@@ -11,3 +11,4 @@ src/FileSync.Ui/Program.cs|DllImport|user32 单实例窗口激活（FindWindow/S
 src/FileSync.Host/DemoData.cs|Path.Combine|诊断包写临时目录；该文件是待替换的演示桩（审计 P0-2）
 src/FileSync.Scanner/UsnSession.cs|Path.Combine|USN checkpoint 路径，位于数据目录而非同步根
 src/FileSync.Ui.Core/Connection/DaemonLauncher.cs|Path.Combine|定位 daemon 可执行文件，非用户数据路径
+src/FileSync.Host/IndexerCommand.cs|Path.Combine|默认索引库位于 %LOCALAPPDATA%\FSync，属数据目录；用户路径一律走 CORE-M04 的拼接器

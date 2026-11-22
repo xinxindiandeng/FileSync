@@ -1,6 +1,8 @@
 using FileSync.Core;
 using FileSync.Engine;
+using FileSync.Scanner;
 using FileSync.Storage;
+using Microsoft.Data.Sqlite;
 
 // ENGN-M02 需求计算的自检。判定树每一支至少一条，外加两条属性：
 // 对称性（Calculate(a,b) 与 Calculate(b,a) 互为镜像）与"缓冲不足返回负需求量"。
@@ -287,6 +289,167 @@ finally
     catch (IOException)
     {
         // 测试残留目录不影响结论；Windows 上文件句柄释放有延迟。
+    }
+}
+
+// ===== 扫描落库：RawEntry → entry 行（id 分配 / 版本 / 重命名 / 类型变化）=====
+// 这一段用**真实的临时目录 + 真实的 SQLite 库**，不 mock 文件系统：
+// 重命名能不能被识别成"移动"，取决于 NTFS FileId 与 mtime 是否真的没变 —— 假的测不出来。
+
+ulong DeviceCounter(byte[] stored) =>
+    FileVersion.TryDecode(stored, out var decoded) ? decoded.Vector[7] : 0;
+
+void SeedBlock(IndexStore store, long entryId)
+{
+    using var command = store.Connection.CreateCommand();
+    command.CommandText =
+        "INSERT OR REPLACE INTO block(entry_id, idx, off, len, hash) VALUES($id, 0, 0, 5, $hash)";
+    command.Parameters.AddWithValue("$id", entryId);
+    command.Parameters.AddWithValue("$hash", new byte[32]);
+    command.ExecuteNonQuery();
+}
+
+long BlockCount(IndexStore store, long entryId)
+{
+    using var command = store.Connection.CreateCommand();
+    command.CommandText = "SELECT COUNT(*) FROM block WHERE entry_id = $id";
+    command.Parameters.AddWithValue("$id", entryId);
+    return Convert.ToInt64(command.ExecuteScalar(), System.Globalization.CultureInfo.InvariantCulture);
+}
+
+var scanBase = Path.Combine(Path.GetTempPath(), "fsync-scan-" + Guid.NewGuid().ToString("N"));
+var scanRoot = Path.Combine(scanBase, "tree");
+var scanDb = Path.Combine(scanBase, "index.db");
+
+Console.WriteLine("== 扫描落库（SCAN→STOR 接缝）==");
+
+try
+{
+    Directory.CreateDirectory(Path.Combine(scanRoot, "sub"));
+    await File.WriteAllTextAsync(Path.Combine(scanRoot, "a.txt"), "hello");
+    await File.WriteAllTextAsync(Path.Combine(scanRoot, "b.txt"), "world!!");
+    await File.WriteAllTextAsync(Path.Combine(scanRoot, "sub", "c.txt"), "nested");
+
+    using (var scanStore = IndexStore.Open(scanDb))
+    {
+        scanStore.Migrate();
+        Check("V4：meta 发号器随迁移建好", scanStore.PeekNextEntryId() >= 1);
+
+        var folderStore = new FolderStore(scanStore);
+        var folderRow = await folderStore.UpsertAsync("f-scan", "扫描测试", scanRoot, 0, 0, default);
+        var rootRow = await scanStore.GetById(folderRow.RootEntryId, default);
+
+        Check("folder：根条目 parent_id=0 且类型为目录",
+            rootRow is { ParentId: 0, Type: EntryType.Directory });
+        Check("folder：重复 Upsert 复用同一个根条目",
+            (await folderStore.UpsertAsync("f-scan", "扫描测试", scanRoot, 0, 0, default)).RootEntryId
+            == folderRow.RootEntryId);
+
+        var scanner = new FullScanner();
+        var writer = new EntryBatchWriter(scanStore);
+        var ingestor = new ScanIngestor(scanStore, writer, folderRow.RootEntryId, device: 7);
+
+        var summary = await scanner.ScanAsync(scanRoot, ingestor, default);
+        Check("落库：扫到 3 文件 + 1 目录",
+            summary is { Files: 3, Directories: 1, SkippedDirectories: 0 });
+        Check("落库：新增 4 条，无更新/移动",
+            ingestor.Stats is { Added: 4, Updated: 0, Moved: 0, Unchanged: 0 });
+
+        var rootChildren = await scanStore.GetChildren(folderRow.RootEntryId, includeDeleted: false, default);
+        Check("落库：根下 3 个直接子项", rootChildren.Count == 3);
+
+        var aBefore = await scanStore.GetByParentName(folderRow.RootEntryId, "a.txt".AsSpan(), default);
+        Check("落库：a.txt 的大小与 FileId 都想落地了",
+            aBefore is { Size: 5, FsFileId.Length: 8 });
+
+        var subRow = await scanStore.GetByParentName(folderRow.RootEntryId, "sub".AsSpan(), default);
+        var subChildren = subRow is null
+            ? (IReadOnlyList<EntryRow>)[]
+            : await scanStore.GetChildren(subRow.Id, includeDeleted: false, default);
+        Check("落库：子目录里的 c.txt 挂在 sub.id 下",
+            subChildren.Count == 1 && subChildren[0].Name == "c.txt");
+        Check("落库：block_size 按文件夹策略写入（此处 0=整文件单块）",
+            rootChildren.All(x => x.BlockSize == 0));
+
+        // ---- 重扫：什么都没变 ----
+        var idsBefore = scanStore.PeekNextEntryId();
+        ingestor.Reset();
+        await scanner.ScanAsync(scanRoot, ingestor, default);
+        Check("重扫：4 条全部 Unchanged（不写库、seq 不动）",
+            ingestor.Stats is { Added: 0, Updated: 0, Moved: 0, Unchanged: 4 });
+        Check("重扫：发号器没有前进（不白占 id）",
+            scanStore.PeekNextEntryId() == idsBefore);
+
+        // ---- 改内容 ----
+        await File.WriteAllTextAsync(Path.Combine(scanRoot, "a.txt"), "hello world!!!");
+        ingestor.Reset();
+        await scanner.ScanAsync(scanRoot, ingestor, default);
+
+        var aAfter = await scanStore.GetByParentName(folderRow.RootEntryId, "a.txt".AsSpan(), default);
+        Check("改内容：id 不变、size 更新", aAfter is { Size: 14 } && aAfter.Id == aBefore!.Id);
+        Check("改内容：版本计数器前进（本机 +1）",
+            aAfter is not null && DeviceCounter(aAfter.Version) > DeviceCounter(aBefore!.Version));
+        Check("改内容：seq 前进（会出现在 delta 里）",
+            aAfter is not null && aAfter.Seq > aBefore!.Seq);
+        Check("改内容：只变 1 条，其余仍 Unchanged",
+            ingestor.Stats is { Added: 0, Updated: 1, Moved: 0, Unchanged: 3 });
+
+        // ---- 重命名：FileId 命中，应判为移动而不是"删一个 + 建一个" ----
+        var bBefore = await scanStore.GetByParentName(folderRow.RootEntryId, "b.txt".AsSpan(), default);
+        Check("前置：b.txt 有 FileId（重命名识别的前提）", bBefore?.FsFileId is { Length: 8 });
+
+        if (bBefore?.FsFileId is not null)
+        {
+            File.Move(
+                Path.Combine(scanRoot, "b.txt"),
+                Path.Combine(scanRoot, "b-renamed.txt"));
+
+            ingestor.Reset();
+            await scanner.ScanAsync(scanRoot, ingestor, default);
+
+            var renamed = await scanStore.GetByParentName(
+                folderRow.RootEntryId, "b-renamed.txt".AsSpan(), default);
+            var oldName = await scanStore.GetByParentName(
+                folderRow.RootEntryId, "b.txt".AsSpan(), default);
+
+            Check("重命名：判为移动，未计为新增",
+                ingestor.Stats is { Moved: 1, Added: 0 });
+            Check("重命名：复用原 id、旧名消失",
+                renamed is not null && renamed.Id == bBefore.Id && oldName is null);
+            Check("重命名：版本前进但 size 不变（不重传块的前提）",
+                renamed is { Size: 7 } && DeviceCounter(renamed.Version) > DeviceCounter(bBefore.Version));
+        }
+
+        // ---- 类型变化：文件 → 同名目录，旧块必须清掉 ----
+        var subId = (await scanStore.GetByParentName(
+            folderRow.RootEntryId, "sub".AsSpan(), default))!.Id;
+        var cBefore = await scanStore.GetByParentName(subId, "c.txt".AsSpan(), default);
+        SeedBlock(scanStore, cBefore!.Id);
+        Check("前置：块种子行已写入", BlockCount(scanStore, cBefore.Id) == 1);
+
+        var cPath = Path.Combine(scanRoot, "sub", "c.txt");
+        File.Delete(cPath);
+        Directory.CreateDirectory(cPath);
+
+        ingestor.Reset();
+        await scanner.ScanAsync(scanRoot, ingestor, default);
+
+        var cAfter = await scanStore.GetByParentName(subId, "c.txt".AsSpan(), default);
+        Check("类型变化：type 变目录、id 不变",
+            cAfter is { Type: EntryType.Directory } && cAfter.Id == cBefore.Id);
+        Check("类型变化：旧块被清空（否则目录行会挂着文件的块区间）",
+            cAfter is not null && BlockCount(scanStore, cAfter.Id) == 0);
+    }
+}
+finally
+{
+    try
+    {
+        Directory.Delete(scanBase, recursive: true);
+    }
+    catch (IOException)
+    {
+        // 与上面的清理同理：残留目录不影响结论。
     }
 }
 

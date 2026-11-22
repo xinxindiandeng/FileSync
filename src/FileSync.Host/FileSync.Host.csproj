@@ -23,6 +23,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\FileSync.Ipc\FileSync.Ipc.csproj" />
+    <!-- 离线落库命令走真实的 STOR/SCAN/ENGN 通路；组合根替换 DemoData 时同样需要它们。 -->
+    <ProjectReference Include="..\FileSync.Engine\FileSync.Engine.csproj" />
   </ItemGroup>
 
   <!-- 单文件交付：pdb 对最终用户无价值，发布后清掉（DebugType=none 对 AOT 不完全生效）。 -->

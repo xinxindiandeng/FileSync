@@ -121,7 +121,7 @@ public sealed partial class IndexStore : IDisposable
 public static class Migrator
 {
     /// <summary>本程序期望的库版本。加一版 = 加一个 <c>case</c> 和一个 <c>V*Schema</c> 常量。</summary>
-    public const int CurrentVersion = 3;
+    public const int CurrentVersion = 4;
 
     public static void Migrate(SqliteConnection connection)
     {
@@ -161,6 +161,7 @@ public static class Migrator
             1 => V1Schema,
             2 => V2Schema,
             3 => V3Schema,
+            4 => V4Schema,
             _ => throw new StorageException($"没有版本 {version} 的迁移步骤"),
         };
 
@@ -288,5 +289,33 @@ public static class Migrator
 
         ALTER TABLE entry ADD COLUMN stale INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE entry ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0;
+        """;
+
+    /// <summary>
+    /// V4：<c>meta</c> 标量表，首个用途是 <c>next_entry_id</c>。
+    ///
+    /// 为什么不用 <c>MAX(id)+1</c>：id 一旦被 <c>block</c> / <c>path_cache</c> / <c>journal</c> 引用，
+    /// 复用就意味着"旧文件的块挂到新文件上"。用 <c>MAX(id)+1</c> 时，只要有人硬删除最大的那行
+    /// （清理脚本、测试、将来的人工修复），下一个新文件就会拿到刚释放的 id。
+    /// 单独发号器只会向前走，空洞无所谓，复用是事故。
+    ///
+    /// 回填语句覆盖两种库：新建库（entry 为空 → 保持 1）与 V3 升级库（entry 已有行 → max+1）。
+    /// </summary>
+    private const string V4Schema = """
+        CREATE TABLE IF NOT EXISTS meta (
+          key   TEXT    PRIMARY KEY,
+          value INTEGER NOT NULL
+        ) WITHOUT ROWID;
+
+        INSERT OR IGNORE INTO meta(key, value) VALUES ('next_entry_id', 1);
+
+        UPDATE meta
+           SET value = (SELECT COALESCE(MAX(id), 0) + 1 FROM entry)
+         WHERE key = 'next_entry_id'
+           AND value < (SELECT COALESCE(MAX(id), 0) + 1 FROM entry);
+
+        -- 根条目指针。没它就是"每个文件夹的根 = (parent_id 0, name = folder.id)"，
+        -- 每次查根都要在 entry 里按名探测一次；存下来只是一次 O(1) 读，且不与 entry 重复存数据。
+        ALTER TABLE folder ADD COLUMN root_entry_id INTEGER NOT NULL DEFAULT 0;
         """;
 }
