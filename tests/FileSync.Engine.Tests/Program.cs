@@ -2,6 +2,7 @@ using FileSync.Core;
 using FileSync.Engine;
 using FileSync.Scanner;
 using FileSync.Storage;
+using FileSync.Transport;
 using Microsoft.Data.Sqlite;
 
 // ENGN-M02 需求计算的自检。判定树每一支至少一条，外加两条属性：
@@ -470,5 +471,142 @@ finally
 }
 
 Console.WriteLine();
+// ---------- ENGN-M04 传输编排：计划 / 修复 / 执行 ----------
+
+var peerX = new DeviceId(0x1111_1111_1111_1111, 1, 2, 3);
+var peerY = new DeviceId(0x2222_2222_2222_2222, 4, 5, 6);
+var versionA = new FileVersion(VersionVector.Empty.Increment(3), 7777);
+var hashA = BlockHasher.Compute("aa"u8);
+var hashB = BlockHasher.Compute("bb"u8);
+var remoteRefs = new[] { new BlockRef(0, 2, hashA), new BlockRef(2, 2, hashB) };
+var remoteFile = new RemoteFile(
+    new FileEntry("a.txt", versionA, Deleted: false, Unreadable: false, [hashA, hashB]), 7777, remoteRefs);
+
+var selectAll = TransferPlanner.Select([remoteFile], LocalIndexView.Empty);
+Check("计划：本地没有 → 整份拉取，且取全部块",
+    selectAll.Tally.All == 1 && selectAll.Items.Count == 1 && selectAll.Items[0].Wanted.Length == 2);
+
+var localEqual = new Dictionary<string, LocalEntry>(StringComparer.Ordinal)
+{
+    ["a.txt"] = new LocalEntry(versionA, Deleted: false, Unreadable: false, [hashA, hashB]),
+};
+var selectNone = TransferPlanner.Select([remoteFile], LocalIndexView.FromEntries(localEqual));
+Check("计划：版本相同 → 无需求", selectNone.Tally.None == 1 && selectNone.Items.Count == 0);
+
+Check("计划：无可用对端 → 空计划（不是错误）", TransferPlanner.Plan("tree", selectAll.Items, []).IsEmpty);
+
+TransferItem Make(string path, long size) => new(path, size, 0, [], default, [], []);
+
+var multiPlan = TransferPlanner.Plan(
+    "tree",
+    [Make("f1", 100), Make("f2", 10), Make("f3", 10)],
+    [new PeerCapacity(peerX), new PeerCapacity(peerY)]);
+Check("计划：按已分字节摊派（大文件先占一个源）",
+    multiPlan.Files.Count == 3 && multiPlan.Files[0].Source == peerX && multiPlan.Files[1].Source == peerY);
+
+var repaired = TransferPlanner.Repair(multiPlan, "f1", BlockFetchStatus.Unavailable);
+Check("修复：Unavailable → 摘掉该条并记入重取索引",
+    repaired.Files.Count == 2 && repaired.ReindexPaths.Count == 1 && repaired.ReindexPaths[0] == "f1");
+
+var afterTimeout = TransferPlanner.Repair(multiPlan, "f1", BlockFetchStatus.Timeout);
+Check("修复：超时不摘条目（交给换源）", afterTimeout.Files.Count == 3 && afterTimeout.ReindexPaths.Count == 0);
+
+// 执行器：真磁盘 + 内存块源
+var xferRoot = Path.Join(Path.GetTempPath(), "fsync-exec-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(xferRoot);
+
+var payload = new byte[] { 1, 2, 3, 4, 5 };
+var payloadHash = BlockHasher.Compute(payload);
+var fileVersion = new FileVersion(VersionVector.Empty.Increment(5), 424242);
+
+var okItem = new TransferItem(
+    "a.txt", payload.Length, 424242, FileVersion.Encode(fileVersion), fileVersion,
+    [new BlockRef(0, payload.Length, payloadHash)], [0]);
+
+var goodExec = new TransferExecutor(
+    new Dictionary<DeviceId, IBlockSource> { [peerX] = new FakeBlockSource(peerX, _ => payload) },
+    new TransferOptions(xferRoot));
+var goodReport = await goodExec.ExecuteAsync(
+    new TransferPlan("tree", [new PlannedFile(okItem, peerX)], []), default);
+
+Check("执行：提交 1 个文件、字节数正确", goodReport.CommittedCount == 1 && goodReport.Bytes == payload.Length);
+Check("执行：落盘内容与块一致",
+    File.Exists(Path.Join(xferRoot, "a.txt"))
+    && File.ReadAllBytes(Path.Join(xferRoot, "a.txt")).SequenceEqual(payload));
+
+var tempLeft = Directory.Exists(Path.Join(xferRoot, TransferOptions.TempDirectoryName))
+    ? Directory.GetFiles(Path.Join(xferRoot, TransferOptions.TempDirectoryName)).Length
+    : 0;
+Check("执行：临时文件不残留", tempLeft == 0);
+
+var emptyItem = new TransferItem(
+    "empty.bin", 0, 424242, FileVersion.Encode(fileVersion), fileVersion, [], []);
+var emptyReport = await goodExec.ExecuteAsync(
+    new TransferPlan("tree", [new PlannedFile(emptyItem, peerX)], []), default);
+Check("执行：空文件也提交（0 块不是失败）",
+    emptyReport.CommittedCount == 1 && File.Exists(Path.Join(xferRoot, "empty.bin")));
+
+var badExec = new TransferExecutor(
+    new Dictionary<DeviceId, IBlockSource> { [peerX] = new FakeBlockSource(peerX, _ => null) },
+    new TransferOptions(xferRoot));
+var badItem = new TransferItem(
+    "b.txt", payload.Length, 424242, FileVersion.Encode(fileVersion), fileVersion,
+    [new BlockRef(0, payload.Length, payloadHash)], [0]);
+var badReport = await badExec.ExecuteAsync(
+    new TransferPlan("tree", [new PlannedFile(badItem, peerX)], []), default);
+
+Check("执行：Unavailable → 不提交、不留文件",
+    badReport.Failures.Count == 1
+    && badReport.Failures[0].Status == BlockFetchStatus.Unavailable
+    && !File.Exists(Path.Join(xferRoot, "b.txt")));
+
+var escapeItem = new TransferItem(
+    "../escape.txt", payload.Length, 424242, FileVersion.Encode(fileVersion), fileVersion,
+    [new BlockRef(0, payload.Length, payloadHash)], [0]);
+var escapeReport = await goodExec.ExecuteAsync(
+    new TransferPlan("tree", [new PlannedFile(escapeItem, peerX)], []), default);
+
+Check("执行：../ 穿越被拒（且没有写到根外）",
+    escapeReport.Failures.Count == 1
+    && !File.Exists(Path.Join(Path.GetDirectoryName(xferRoot)!, "escape.txt")));
+
+try
+{
+    Directory.Delete(xferRoot, recursive: true);
+}
+catch (IOException)
+{
+    // 句柄释放延迟。
+}
+
 Console.WriteLine(failures == 0 ? $"全部通过：{checks} 项检查" : $"失败 {failures} / {checks} 项");
 return failures == 0 ? 0 : 1;
+
+/// <summary>内存块源：用委托决定某一块给什么字节，null 表示 Unavailable。</summary>
+internal sealed class FakeBlockSource(DeviceId device, Func<int, byte[]?> read) : IBlockSource
+{
+    public DeviceId Device { get; } = device;
+
+    public ValueTask<BlockFetchResult> FetchAsync(
+        string folderId,
+        string path,
+        int blockIndex,
+        BlockHash expected,
+        CancellationToken ct)
+    {
+        var data = read(blockIndex);
+        if (data is null)
+        {
+            return ValueTask.FromResult(BlockFetchResult.Fail(BlockFetchStatus.Unavailable));
+        }
+
+        var actual = BlockHasher.Compute(data);
+        if (actual != expected)
+        {
+            // 模拟"对端块表过期"：收到的字节与期望 hash 不符。
+            return ValueTask.FromResult(BlockFetchResult.Fail(BlockFetchStatus.PeerError));
+        }
+
+        return ValueTask.FromResult(new BlockFetchResult(BlockFetchStatus.Ok, BlockPayload.Copy(data, actual), null));
+    }
+}

@@ -6,10 +6,12 @@ using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Text;
 using FileSync.Core;
 using FileSync.Protocol;
 using FileSync.Protocol.Wire;
 using FileSync.Transport;
+using Google.Protobuf;
 
 // TRAN-M01 自检：证书工厂、设备指纹、持久化，以及真实回环 TLS + 帧/能力交换。
 var failures = 0;
@@ -207,6 +209,139 @@ if (oddClientDial.Connection is { } dead)
 {
     await dead.DisposeAsync();
 }
+
+// ---------- 5. 限速与信用窗口（TRAN-M04 / TRAN-M03）----------
+
+var unlimited = new TokenBucket(bytesPerSecond: 0);
+Check("不限速：IsUnlimited 且 TryConsume 恒真", unlimited.IsUnlimited && unlimited.TryConsume(1 << 30));
+
+var limited = new TokenBucket(bytesPerSecond: 1000, capacity: 1000);
+Check("限速：首轮可取满容量", limited.TryConsume(1000));
+Check("限速：额度耗尽立即拒绝", !limited.TryConsume(1));
+Check("限速：Cost 给出接近 1s 的等待", limited.Cost(1000) >= TimeSpan.FromSeconds(0.9));
+limited.UpdateRate(0);
+Check("UpdateRate(0) → 恢复不限速", limited.IsUnlimited && limited.TryConsume(1 << 20));
+
+using (var credits = new CreditWindow(2))
+{
+    var c1 = await credits.AcquireAsync(TimeSpan.FromSeconds(1), CancellationToken.None);
+    var c2 = await credits.AcquireAsync(TimeSpan.FromSeconds(1), CancellationToken.None);
+    var c3 = await credits.AcquireAsync(TimeSpan.FromMilliseconds(50), CancellationToken.None);
+    Check("信用窗口：取满后超时 → false", c1 && c2 && !c3 && credits.InFlight == 2);
+
+    credits.Release();
+    Check("信用窗口：归还后可再取", await credits.AcquireAsync(TimeSpan.FromMilliseconds(50), CancellationToken.None));
+
+    credits.Release();
+    credits.Release();
+    var overReleased = false;
+    try
+    {
+        credits.Release();
+    }
+    catch (InvalidOperationException)
+    {
+        overReleased = true;
+    }
+
+    Check("信用窗口：多释放 → InvalidOperationException", overReleased);
+}
+
+// ---------- 6. 块流水线：成功 / hash 不符 / 超时 / Unavailable ----------
+
+using var pipeServerSide = new PeerConnector(identityA, CapabilitySet.Parse(["cdc-v1"]), new IPEndPoint(IPAddress.Loopback, 0));
+using var pipeClientSide = new PeerConnector(identityB, CapabilitySet.Parse(["cdc-v1"]), new IPEndPoint(IPAddress.Loopback, 0));
+
+var pipeAccept = pipeServerSide.AcceptAsync(peer => peer == identityB.Id, timeout.Token).AsTask();
+var pipeDial = await pipeClientSide.DialAsync(new IPEndPoint(IPAddress.Loopback, pipeServerSide.Port), identityA.Id, timeout.Token);
+var pipeAccepted = await pipeAccept;
+var pipeConn = pipeDial.Connection!;
+var serving = pipeAccepted.Connection!;
+
+var blockBytes = Encoding.UTF8.GetBytes("abcd");
+var blockHash = BlockHasher.Compute(blockBytes);
+var blockHashBytes = new byte[BlockHash.SizeBytes];
+blockHash.WriteTo(blockHashBytes);
+var staleVersion = FileVersion.Encode(new FileVersion(VersionVector.Empty.Increment(9), 0));
+
+static async ValueTask Respond(PeerConnection connection, BlockData data, CancellationToken ct) =>
+    await connection.SendAsync(data, ct);
+
+var serveBlocks = serving.RunReceiveLoopAsync(
+    (type, payload) =>
+    {
+        if (type != FrameType.Request)
+        {
+            return ValueTask.CompletedTask;
+        }
+
+        var request = BlockRequest.Parser.ParseFrom(payload.Span);
+        if (request.BlockIdx == 0)
+        {
+            return Respond(serving, new BlockData
+            {
+                Id = request.Id,
+                Size = (uint)blockBytes.Length,
+                Data = ByteString.CopyFrom(blockBytes),
+                Hash = ByteString.CopyFrom(blockHashBytes),
+            }, timeout.Token);
+        }
+
+        if (request.BlockIdx == 7)
+        {
+            return Respond(serving, new BlockData
+            {
+                Id = request.Id,
+                Status = 1,
+                CurrentVersion = ByteString.CopyFrom(staleVersion),
+            }, timeout.Token);
+        }
+
+        // 其余下标故意不回：用来验证"超时"这一条路径。
+        return ValueTask.CompletedTask;
+    },
+    timeout.Token).AsTask();
+
+using var pipeline = new BlockPipeline(pipeConn, credits: 2, timeout: TimeSpan.FromMilliseconds(400));
+
+// 流水线的响应由**读循环**投递，没有它所有请求都会超时 —— 这正是生产代码里
+// "起连接 → 起读循环 → 再发请求"的顺序要求。
+var pipeLoop = pipeConn.RunReceiveLoopAsync(
+    (type, payload) =>
+    {
+        pipeline.OnFrame(type, payload);
+        return ValueTask.CompletedTask;
+    },
+    timeout.Token).AsTask();
+
+var fetched = await pipeline.RequestAsync(
+    new BlockRequest { Folder = "tree", Path = "a.txt", BlockIdx = 0, Hash = ByteString.CopyFrom(blockHashBytes) },
+    timeout.Token);
+Check("块流水线：到货 + hash 校验通过", fetched.IsOk && fetched.Payload!.Length == blockBytes.Length);
+fetched.Payload?.Dispose();
+
+var wrongHash = new byte[BlockHash.SizeBytes];
+BlockHasher.Compute(Encoding.UTF8.GetBytes("zzzz")).WriteTo(wrongHash);
+var corrupt = await pipeline.RequestAsync(
+    new BlockRequest { Folder = "tree", Path = "a.txt", BlockIdx = 0, Hash = ByteString.CopyFrom(wrongHash) },
+    timeout.Token);
+Check("块流水线：hash 不符 → PeerError（不采信对端声明）", corrupt.Status == BlockFetchStatus.PeerError);
+
+var timedOut = await pipeline.RequestAsync(
+    new BlockRequest { Folder = "tree", Path = "a.txt", BlockIdx = 1 },
+    timeout.Token);
+Check("块流水线：对端不回 → Timeout", timedOut.Status == BlockFetchStatus.Timeout);
+
+var unavailable = await pipeline.RequestAsync(
+    new BlockRequest { Folder = "tree", Path = "a.txt", BlockIdx = 7 },
+    timeout.Token);
+Check("块流水线：Unavailable 带上对端当前版本", unavailable.Status == BlockFetchStatus.Unavailable
+    && unavailable.CurrentVersion is not null);
+
+await pipeConn.DisposeAsync();
+await serving.DisposeAsync();
+await pipeLoop;
+await serveBlocks;
 
 Console.WriteLine(failures == 0 ? $"全部通过：{checks} 项" : $"失败 {failures}/{checks} 项");
 return failures == 0 ? 0 : 1;

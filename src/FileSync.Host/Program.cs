@@ -57,12 +57,61 @@ if (args.Contains("--folders"))
     return await IndexerCommand.ListFoldersAsync(configPath, ArgValue(args, "--db"), json, CancellationToken.None);
 }
 
+// 真网络通路（离线命令，与互斥体无关）：
+//   被拉方：fsyncd --serve [--folder <id>|--path <目录>] [--port 22000] [--bind 127.0.0.1] [--id-file f] [--once]
+//   拉取方：fsyncd --pull <主机> --peer-id <Base32> --into <目录> [--port] [--folder] [--limit-kbps] [--json]
+if (args.Contains("--serve"))
+{
+    var portText = ArgValue(args, "--port");
+    return await PeerCommand.ServeAsync(
+        new PeerServeRequest(
+            ArgValue(args, "--db"),
+            configPath,
+            ArgValue(args, "--folder"),
+            ArgValue(args, "--path"),
+            int.TryParse(portText, out var servePort) ? servePort : 22000,
+            ArgValue(args, "--bind"),
+            ArgValue(args, "--id-file"),
+            args.Contains("--once")),
+        CancellationToken.None);
+}
+
+var pullHost = ArgValue(args, "--pull");
+if (pullHost is not null)
+{
+    var peerId = ArgValue(args, "--peer-id");
+    var into = ArgValue(args, "--into");
+    if (peerId is null || into is null)
+    {
+        Console.Error.WriteLine("--pull 需要 --peer-id <Base32> 与 --into <目录>");
+        return 2;
+    }
+
+    var portText = ArgValue(args, "--port");
+    var limitText = ArgValue(args, "--limit-kbps");
+    return await PeerCommand.PullAsync(
+        new PeerPullRequest(
+            pullHost,
+            int.TryParse(portText, out var pullPort) ? pullPort : 22000,
+            peerId,
+            into,
+            ArgValue(args, "--folder"),
+            ArgValue(args, "--label"),
+            ArgValue(args, "--db"),
+            configPath,
+            int.TryParse(limitText, out var limit) ? limit : 0,
+            json),
+        CancellationToken.None);
+}
+
 if (args.Length > 0)
 {
     Console.WriteLine("用法：FileSync.Host [--version | --selftest [--inject-failure=N]]");
     Console.WriteLine("      FileSync.Host --scan <目录> [--db <索引库路径>] [--folder <文件夹id>] [--config <配置路径>] [--json]");
     Console.WriteLine("      FileSync.Host --scan-all [--db] [--config] [--json]");
     Console.WriteLine("      FileSync.Host --folders [--db] [--config] [--json]");
+    Console.WriteLine("      FileSync.Host --serve [--folder <id>|--path <目录>] [--port <端口>] [--bind <地址>] [--id-file <路径>] [--once]");
+    Console.WriteLine("      FileSync.Host --pull <主机> --peer-id <Base32> --into <目录> [--port <端口>] [--folder <id>] [--limit-kbps N] [--json]");
     Console.WriteLine($"      默认配置：{ConfigLoader.DefaultPath}");
     return 2;
 }

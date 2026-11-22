@@ -55,6 +55,11 @@ message IndexMessage {
   repeated FileEntry entries = 4;
   uint64 to_seq      = 5;
   bool   full        = 6;  // true=首次全量快照
+
+  // 7/8 是 v0.5 追加：一个文件夹的条目装不进单帧（8 MiB 上限，约 4 万条）时必须分批。
+  // 收端按 batch_count 收齐再算需求 —— 少一批就少了一批文件，而"少一批"看起来和"那些文件不存在"一模一样。
+  uint32 batch       = 7;  // 0 起
+  uint32 batch_count = 8;  // 总批数；1 表示单帧
 }
 
 message IndexUpdateMessage {
@@ -77,6 +82,11 @@ message BlockData {
   uint32 size        = 3;
   bytes  data        = 4;
   bool   last_of_file = 5;
+
+  // 6/7 是 v0.5 追加（ADR-018）。proto3 加字段是线格式兼容的，不升 proto_version：
+  // 旧端读到未知字段会跳过，新端读到缺省值 0 等价于 Ok（旧端的 BlockData 本来就只会是 Ok）。
+  uint32 status = 6;            // 0=Ok 1=Unavailable 2=Error
+  bytes  current_version = 7;   // Unavailable 时带上对端当前版本（评审 P0-3 必需）
 }
 
 message Progress {

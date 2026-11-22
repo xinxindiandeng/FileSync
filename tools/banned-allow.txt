@@ -14,3 +14,4 @@ src/FileSync.Ui.Core/Connection/DaemonLauncher.cs|Path.Combine|定位 daemon 可
 src/FileSync.Host/IndexerCommand.cs|Path.Combine|默认索引库位于 %LOCALAPPDATA%\FSync，属数据目录；用户路径一律走 CORE-M04 的拼接器
 src/FileSync.Host/ConfigLoader.cs|Path.Combine|配置文件与索引库都位于数据目录（%LOCALAPPDATA%\FSync），不拼接同步根内的相对路径；用户路径只做 GetFullPath 校验后交给 Scanner
 src/FileSync.Host/HostSelfTest.cs|Path.Combine|自检产物写在临时目录（Path.GetTempPath），与真实数据目录和同步根都无关
+src/FileSync.Host/PeerCommand.cs|Path.Combine|证书/私钥与配置文件同目录（数据目录），不是同步根内的路径；同步根内的拼接一律走 PathGuard.Join

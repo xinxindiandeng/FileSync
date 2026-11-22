@@ -1008,6 +1008,73 @@ Console.WriteLine("== 文件夹作用域（STOR-M11 / ADR-016）==");
     }
 }
 
+// ---------- 块表与接收落库（STOR-M12）----------
+
+try
+{
+    var dir = Path.Join(Path.GetTempPath(), "fsync-blocks-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    var db = Path.Join(dir, "index.db");
+
+    using (var store = IndexStore.Open(db))
+    {
+        store.Migrate();
+        var folders = new FolderStore(store);
+        var folder = await folders.UpsertAsync("tree", "tree", dir, 0, 0, default);
+
+        var hash = BlockHasher.Compute("hello"u8);
+        var version = FileVersion.Encode(new FileVersion(VersionVector.Empty.Increment(7), 12345));
+        var fileWrite = new RemoteEntryWrite(
+            "sub/a.txt", 0, 5, 12345, version, false, [new BlockRef(0, 5, hash)]);
+        var writes = new[]
+        {
+            new RemoteEntryWrite("sub", 1, 0, 0, FileVersion.Encode(new FileVersion(VersionVector.Empty, 0)), false, []),
+            fileWrite,
+        };
+
+        var first = await store.ApplyRemoteAsync("tree", folder.RootEntryId, writes, default);
+        Check("接收落库：目录 + 文件都新增", first.Added == 2 && first.Updated == 0 && first.Unchanged == 0);
+
+        var sub = await store.GetByParentName(folder.RootEntryId, "sub", default);
+        var file = sub is null ? null : await store.GetByParentName(sub.Id, "a.txt", default);
+        Check("接收落库：父链自动补齐", sub is not null && file is not null);
+
+        var blocks = file is null ? [] : await store.GetBlocksAsync(file.Id, default);
+        Check("接收落库：块表一并写入", blocks.Count == 1 && blocks[0].Hash == hash && blocks[0].Size == 5);
+
+        var again = await store.ApplyRemoteAsync("tree", folder.RootEntryId, writes, default);
+        Check("重复落库：版本相同 → 全部 Unchanged（0 传输的证词）",
+            again.Added == 0 && again.Updated == 0 && again.Unchanged == 2);
+
+        var bumped = FileVersion.Encode(new FileVersion(VersionVector.Empty.Increment(8), 999));
+        var changed = await store.ApplyRemoteAsync("tree", folder.RootEntryId,
+            [new RemoteEntryWrite("sub/a.txt", 0, 7, 999, bumped, false, [new BlockRef(0, 7, hash)])], default);
+        Check("版本变化 → 更新而不是新增", changed.Updated == 1 && changed.Added == 0);
+
+        var badPath = await store.ApplyRemoteAsync("tree", folder.RootEntryId,
+            [new RemoteEntryWrite("../escape.txt", 0, 1, 1, bumped, false, [])], default);
+        Check("非法路径（../）不落库", badPath.Added == 0);
+
+        var stats = await store.GetBlockTableStatsAsync(default);
+        Check("块表统计可读", stats.Count >= 1 && stats.Bytes >= 5);
+    }
+
+    try
+    {
+        Directory.Delete(dir, recursive: true);
+    }
+    catch (IOException)
+    {
+        // 句柄释放延迟。
+    }
+}
+catch (Exception ex)
+{
+    failures++;
+    checks++;
+    Console.WriteLine($"  FAIL  块表用例异常：{ex.GetType().Name} {ex.Message}");
+}
+
 Console.WriteLine();
 Console.WriteLine(failures == 0 ? $"全部通过：{checks} 项检查" : $"失败 {failures} / {checks} 项检查");
 return failures == 0 ? 0 : 1;
