@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<!--
+  FROZEN — 2026-11-22 · ADR-014
+  这份 Bootstrap WebUI 原型已冻结：v1 的 UI 改为 Avalonia 12 + TKCode.Arc 桌面端。
+  保留原因：它是"方案 B：只读镜像"的起点（+8 人日，需双维护）。
+  不再演进：任何字段/交互改动请改桌面端，不要改这里。
+-->
+<html lang="zh-CN" data-bs-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>FSync · 同步状态</title>
+<link rel="stylesheet" href="assets/bootstrap.min.css">
+<link rel="stylesheet" href="assets/app.css">
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5"/><path d="M5.5 9.5V21h13V9.5"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7h6l2 2h10v11H3z"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5"/><circle cx="12" cy="17.2" r=".6"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M9.5 14.5 14.5 9.5"/><path d="M7 12 4.8 14.2a3.5 3.5 0 0 0 5 5L12 17"/><path d="M17 12l2.2-2.2a3.5 3.5 0 0 0-5-5L12 7"/></symbol>
+  <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M3 12h4l2.5-7 4 14L16 12h5"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5 19 19M19 5l-1.5 1.5M6.5 17.5 5 19"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4a8.2 8.2 0 1 0 10.5 10.5"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="M14 6l-6 6 6 6"/></symbol>
+</svg>
+
+<div class="app">
+  <!-- 侧栏：仅 ≥992 -->
+  <aside class="sidebar d-none d-lg-flex">
+    <div class="brand"><span class="dot"></span>FSync</div>
+    <a class="nav-link" href="#/overview" data-nav="overview"><svg class="ic"><use href="#i-home"/></svg>概览</a>
+    <a class="nav-link" href="#/folders" data-nav="folders"><svg class="ic"><use href="#i-folder"/></svg>文件夹</a>
+    <a class="nav-link" href="#/conflicts" data-nav="conflicts"><svg class="ic"><use href="#i-alert"/></svg>冲突
+      <span class="cnt" data-count="conflicts">1</span></a>
+    <a class="nav-link" href="#/peers" data-nav="peers"><svg class="ic"><use href="#i-link"/></svg>连接</a>
+    <a class="nav-link" href="#/diagnostics" data-nav="diagnostics"><svg class="ic"><use href="#i-pulse"/></svg>诊断</a>
+    <div class="foot">
+      v0.1.0 · schema v4<br>
+      daemon 已运行 3 天 4 小时
+    </div>
+  </aside>
+
+  <div class="main">
+    <header class="topbar">
+      <h1 id="page-title">概览</h1>
+      <div class="live">
+        <span class="dot-status s-idle"></span>
+        <span id="live-text">2 台在线</span>
+        <button class="btn btn-sm btn-outline-secondary ms-1" id="theme-toggle" aria-label="切换深浅色">
+          <svg class="ic" style="width:16px;height:16px"><use href="#i-moon" id="theme-icon"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <main class="content">
+
+      <!-- ============ 概览 ============ -->
+      <section class="page" id="page-overview" hidden>
+        <div class="banner mb-3">
+          <svg class="ic" style="width:17px;height:17px"><use href="#i-alert"/></svg>
+          <span><b>2 个文件暂不可读</b>（ACL 拒绝）。它们未被删除，也不会同步到其他设备。</span>
+          <a href="#/folders/work" class="ms-auto text-decoration-none small" style="white-space:nowrap;flex:0 0 auto">查看 ›</a>
+        </div>
+
+        <div class="metrics" aria-live="polite">
+          <div class="metric"><div class="k">待同步</div><div class="v">3 <small>项</small></div></div>
+          <div class="metric alert"><div class="k">冲突</div><div class="v" style="color:var(--fs-bad)">1 <small>项</small></div></div>
+          <div class="metric"><div class="k">失败</div><div class="v">2 <small>项</small></div></div>
+          <div class="metric"><div class="k">隔离</div><div class="v">0 <small>项</small></div></div>
+          <div class="metric"><div class="k">下行</div><div class="v">12.4 <small>MB/s</small></div></div>
+          <div class="metric"><div class="k">上行</div><div class="v">3.1 <small>MB/s</small></div></div>
+        </div>
+
+        <div class="sec-title">文件夹 <a class="more" href="#/folders">全部 ›</a></div>
+        <div class="d-md-none d-grid gap-2" id="ov-folders-cards"></div>
+        <div class="card-flat d-none d-md-block p-0">
+          <table class="table table-hover mb-0">
+            <thead><tr><th>文件夹</th><th>模式</th><th>状态</th><th class="text-end">文件</th><th style="width:24%">进度</th><th class="text-end">异常</th><th>最后同步</th></tr></thead>
+            <tbody id="ov-folders-rows"></tbody>
+          </table>
+        </div>
+
+        <div class="sec-title">最近事件 <span class="more">只读</span></div>
+        <div class="card-flat">
+          <ul class="list-unstyled mb-0" id="event-list" style="font-size:13px"></ul>
+        </div>
+      </section>
+
+      <!-- ============ 文件夹 ============ -->
+      <section class="page" id="page-folders" hidden>
+        <p class="text-secondary" style="font-size:13px">每个文件夹独立同步，互不阻塞。点开可看失败项与事件。</p>
+        <div class="d-md-none d-grid gap-2" id="all-folders-cards"></div>
+        <div class="card-flat d-none d-md-block p-0">
+          <table class="table table-hover mb-0">
+            <thead><tr><th>文件夹</th><th>模式</th><th>状态</th><th class="text-end">文件</th><th style="width:22%">进度</th><th class="text-end">异常</th><th>最后同步</th></tr></thead>
+            <tbody id="all-folders-rows"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- ============ 文件夹详情 ============ -->
+      <section class="page" id="page-folder" hidden>
+        <a href="#/folders" class="d-inline-flex align-items-center gap-1 text-decoration-none small mb-2">
+          <svg class="ic" style="width:15px;height:15px"><use href="#i-back"/></svg>文件夹
+        </a>
+        <p class="text-secondary mb-3" style="font-size:13px" id="fd-sub"></p>
+
+        <div class="metrics metrics-4 mb-2" id="fd-metrics"></div>
+
+        <div class="sec-title">失败项 <span class="more" id="fd-fail-count"></span></div>
+        <div class="card-flat p-0">
+          <div class="table-responsive">
+            <table class="table table-hover table-sticky mb-0">
+              <thead><tr><th>路径</th><th>错误码</th><th>阶段</th><th class="text-end">次数</th><th>下次重试</th><th>状态</th></tr></thead>
+              <tbody id="fd-failures"></tbody>
+            </table>
+          </div>
+        </div>
+        <p class="text-secondary mt-2" style="font-size:12.5px">
+          不可读 <b>不等于</b> 已删除 —— 这些条目仍保留上次索引内容，不会向对端传播删除。
+        </p>
+
+        <div class="sec-title">立即处理</div>
+        <pre class="cmd"><code>fsync repair work --all</code><button data-copy>复制</button></pre>
+      </section>
+
+      <!-- ============ 冲突 ============ -->
+      <section class="page" id="page-conflicts" hidden>
+        <p class="text-secondary" style="font-size:13px">
+          冲突只发生在两侧<b>并发</b>修改同一文件时。两侧内容都会被保留，不会被静默覆盖。
+        </p>
+        <div class="d-grid gap-3" id="conflict-list"></div>
+      </section>
+
+      <!-- ============ 连接 ============ -->
+      <section class="page" id="page-peers" hidden>
+        <div class="d-md-none d-grid gap-2" id="peer-cards"></div>
+        <div class="card-flat p-0 d-none d-md-block">
+          <div class="table-responsive">
+            <table class="table table-hover table-sticky mb-0">
+              <thead><tr><th>设备</th><th>地址</th><th>状态</th><th class="text-end">延迟</th><th class="text-end">↓ / ↑</th><th>协议</th><th>最后握手</th></tr></thead>
+              <tbody id="peer-rows"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="sec-title">配对</div>
+        <pre class="cmd"><code>fsync pair --device 7f3a1c02b9e4d5a6 --addr 192.168.1.24:22000</code><button data-copy>复制</button></pre>
+      </section>
+
+      <!-- ============ 诊断 ============ -->
+      <section class="page" id="page-diagnostics" hidden>
+        <div class="metrics mb-3" style="grid-template-columns:repeat(2,1fr)">
+          <div class="metric"><div class="k">版本</div><div class="v" style="font-size:17px">0.1.0+9c41e2d</div></div>
+          <div class="metric"><div class="k">索引 schema</div><div class="v" style="font-size:17px">v4 · 1.2 M 条目</div></div>
+        </div>
+
+        <div class="sec-title">错误码 Top 5</div>
+        <div class="card-flat p-0">
+          <table class="table mb-0">
+            <thead><tr><th>码</th><th>名称</th><th>类</th><th class="text-end">次数</th></tr></thead>
+            <tbody id="code-rows"></tbody>
+          </table>
+        </div>
+
+        <div class="sec-title">日志尾（只读，最近 200 行）</div>
+        <div class="card-flat p-0">
+          <pre id="log-tail" style="margin:0;padding:12px;font-size:11.5px;line-height:1.75;max-height:260px;overflow:auto;white-space:pre-wrap"></pre>
+        </div>
+
+        <div class="sec-title">需要排查时</div>
+        <pre class="cmd"><code>fsync diagnostics bundle --out .\fsync-bundle.json</code><button data-copy>复制</button></pre>
+        <p class="text-secondary mt-2" style="font-size:12.5px">
+          诊断包已脱敏：不含文件内容与真实文件名，路径写作 <code>&lt;root&gt;/&lt;rel&gt;</code>，可直接贴进工单。
+        </p>
+      </section>
+
+    </main>
+  </div>
+</div>
+
+<!-- 底部 tab：仅 <992 -->
+<nav class="tabbar d-lg-none" aria-label="主导航">
+  <a class="tab" href="#/overview" data-nav="overview"><svg class="ic"><use href="#i-home"/></svg>概览</a>
+  <a class="tab" href="#/folders" data-nav="folders"><svg class="ic"><use href="#i-folder"/></svg>文件夹</a>
+  <a class="tab" href="#/conflicts" data-nav="conflicts"><svg class="ic"><use href="#i-alert"/></svg>冲突
+    <span class="badge-mini" data-count="conflicts">1</span></a>
+  <a class="tab" href="#/peers" data-nav="peers"><svg class="ic"><use href="#i-link"/></svg>连接</a>
+  <a class="tab" href="#/diagnostics" data-nav="diagnostics"><svg class="ic"><use href="#i-pulse"/></svg>诊断</a>
+</nav>
+
+<!-- ============ 模板 ============ -->
+<template id="tpl-folder-card">
+  <a class="card-flat text-decoration-none text-reset d-block" href="#">
+    <div class="folder-head">
+      <span class="dot-status"></span>
+      <span class="nm"></span>
+      <span class="badge-soft ms-1 mode"></span>
+      <span class="meta"></span>
+    </div>
+    <div class="d-flex align-items-center gap-2 mt-2">
+      <div class="progress flex-grow-1"><div class="progress-bar" role="progressbar"></div></div>
+      <span class="small text-secondary num" style="font-variant-numeric:tabular-nums"></span>
+    </div>
+    <div class="mt-1 small text-secondary extra"></div>
+  </a>
+</template>
+
+<template id="tpl-folder-row">
+  <tr class="folder-row" style="cursor:pointer">
+    <td><span class="dot-status me-1"></span><b class="nm"></b></td>
+    <td class="mode small text-secondary"></td>
+    <td class="st"></td>
+    <td class="text-end num"></td>
+    <td>
+      <div class="d-flex align-items-center gap-2">
+        <div class="progress flex-grow-1"><div class="progress-bar" role="progressbar"></div></div>
+        <span class="small text-secondary pct" style="min-width:34px;text-align:right"></span>
+      </div>
+    </td>
+    <td class="text-end extra"></td>
+    <td class="small text-secondary last"></td>
+  </tr>
+</template>
+
+<template id="tpl-conflict">
+  <article class="card-flat">
+    <div class="d-flex align-items-center gap-2 mb-1">
+      <span class="badge-soft badge-bad">并发冲突</span>
+      <span class="path" style="font-weight:600"></span>
+    </div>
+    <p class="text-secondary mb-2" style="font-size:12.5px">两侧都从 <b>v12</b> 出发各改一份，无法比较先后。保留本地原名，远端另存。</p>
+    <div class="cmp">
+      <div class="side win">
+        <div class="who"><span class="dot-status s-ok" style="background:var(--fs-ok)"></span>本机 · DESKTOP-01<b class="ms-auto badge-soft badge-ok">胜</b></div>
+        <dl><dt>修改</dt><dd>11-22 03:15:02</dd><dt>大小</dt><dd>1.82 MB</dd><dt>hash</dt><dd>9f2c41ab</dd></dl>
+      </div>
+      <div class="side">
+        <div class="who"><span class="dot-status s-mute"></span>LAPTOP-02<b class="ms-auto badge-soft">败</b></div>
+        <dl><dt>修改</dt><dd>11-22 03:14:58</dd><dt>大小</dt><dd>1.79 MB</dd><dt>hash</dt><dd>41ab9f2c</dd></dl>
+      </div>
+    </div>
+    <p class="mt-2 mb-1" style="font-size:12.5px;font-weight:600">判定依据</p>
+    <ol class="evidence">
+      <li>hash 不同 → 确实有差异</li>
+      <li>版本并发（v13-local / v13-remote）→ 无法判先后</li>
+      <li>均非 primary → 比 mtime，本机较新 → 本机胜</li>
+    </ol>
+    <p class="mt-2 mb-1" style="font-size:12.5px;font-weight:600">解决（Web 只读，命令在 CLI 执行）</p>
+    <pre class="cmd"><code>fsync conflicts resolve 42 --keep both</code><button data-copy>复制</button></pre>
+  </article>
+</template>
+
+<template id="tpl-peer-card">
+  <div class="card-flat">
+    <div class="folder-head">
+      <span class="dot-status"></span>
+      <span class="nm"></span>
+      <span class="badge-soft ms-1 st ms-auto"></span>
+    </div>
+    <div class="mono mt-1" style="color:var(--fs-muted)"></div>
+    <div class="d-flex flex-wrap gap-3 mt-2" style="font-size:12.5px">
+      <span>延迟 <b class="ping"></b></span>
+      <span>速率 <b class="rate"></b></span>
+      <span class="text-secondary">协议 <span class="proto"></span></span>
+      <span class="text-secondary ms-auto">握手 <span class="hs"></span></span>
+    </div>
+  </div>
+</template>
+
+<template id="tpl-peer-row">
+  <tr>
+    <td><b class="nm"></b></td>
+    <td class="mono small"></td>
+    <td class="st"></td>
+    <td class="text-end"></td>
+    <td class="text-end"></td>
+    <td class="small text-secondary"></td>
+    <td class="small text-secondary"></td>
+  </tr>
+</template>
+
+<script src="assets/app.js"></script>
+</body>
+</html>

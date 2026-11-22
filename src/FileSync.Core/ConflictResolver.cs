@@ -1,0 +1,66 @@
+namespace FileSync.Core;
+
+/// <summary>
+/// 冲突一侧：版本 + 设备 + 是否本地 + 原文件名。
+/// <para>
+/// 文档中的 <c>ConflictSide</c> 没有 Name，但 <c>ConflictDecision</c> 又要求返回败方的完整冲突文件名；
+/// 裁决结果只能由调用方传入的名字派生，因此在最小范围内补了 Name（两侧必须是同一逻辑文件的同一个名字）。
+/// </para>
+/// <c>IsLocal</c> 只用于 mtime/device 都相同的最终兜底，保证镜像对称。
+/// </summary>
+public readonly record struct ConflictSide(FileVersion Version, ulong Device, bool IsLocal, string Name);
+
+/// <summary>
+/// 裁决结果。<see cref="ALocalKeepsName"/> 表示第一个参数保留原名（false 表示第二个参数保留），
+/// <see cref="ConflictFileName"/> 是败方的新文件名。两项都只依赖败方的 mtime+device，
+/// 因此两端各自计算结果镜像一致（P0-4）。
+/// </summary>
+public readonly record struct ConflictDecision(bool ALocalKeepsName, string ConflictFileName);
+
+/// <summary>
+/// 对称冲突裁决：给定两侧 (version, mtime, device)，独立算出同一个结果。
+/// 这是唯一必须用属性测试守住对称性的地方（ADR-001）。
+/// </summary>
+public static class ConflictResolver
+{
+    /// <summary>
+    /// 裁决顺序不可调换：
+    /// <list type="number">
+    /// <item>版本必须是 Concurrent，否则调用方本就不该来裁决 → 抛异常；</item>
+    /// <item>mtime 大者保留原名；</item>
+    /// <item>mtime 相等 → Device 大者保留（不是"本地优先"，那会破坏对称性）；</item>
+    /// <item>仍相等（同一设备）→ 本地侧保留，作为确定性兜底；</item>
+    /// <item>连 IsLocal 都相同 → 无法区分，抛异常，绝不随机。</item>
+    /// </list>
+    /// </summary>
+    public static ConflictDecision Resolve(in ConflictSide a, in ConflictSide b)
+    {
+        var relation = a.Version.Vector.Compare(b.Version.Vector);
+        if (relation != VersionRelation.Concurrent)
+        {
+            throw new InvalidOperationException($"只有 Concurrent 版本才需要裁决，实际为 {relation}");
+        }
+
+        bool aKeeps;
+        if (a.Version.MtimeUtcTicks != b.Version.MtimeUtcTicks)
+        {
+            aKeeps = a.Version.MtimeUtcTicks > b.Version.MtimeUtcTicks;
+        }
+        else if (a.Device != b.Device)
+        {
+            aKeeps = a.Device > b.Device;
+        }
+        else if (a.IsLocal != b.IsLocal)
+        {
+            aKeeps = a.IsLocal;
+        }
+        else
+        {
+            throw new InvalidOperationException("两侧版本并发且 mtime/设备完全相同，无法裁决");
+        }
+
+        var loser = aKeeps ? b : a;
+        var conflictName = ConflictNaming.Build(loser.Name, loser.Version.MtimeUtcTicks, loser.Device);
+        return new ConflictDecision(aKeeps, conflictName);
+    }
+}

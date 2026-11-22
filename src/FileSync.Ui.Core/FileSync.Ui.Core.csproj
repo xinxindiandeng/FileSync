@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    UI 的"决策层"：ViewModel / 状态存储 / 重连 / 格式化。
+    硬约束（docs/开发文档.md §20）：不引用 Avalonia，不引用同步域项目，
+    这样五态机、seq 去重、退避算法可以在没有窗口的环境里被测试。
+  -->
+  <PropertyGroup>
+    <RootNamespace>FileSync.Ui.Core</RootNamespace>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\FileSync.Ipc\FileSync.Ipc.csproj" />
+  </ItemGroup>
+</Project>

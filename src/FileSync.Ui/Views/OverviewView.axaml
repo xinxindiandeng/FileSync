@@ -1,0 +1,102 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:vm="using:FileSync.Ui.Core.ViewModels"
+             mc:Ignorable="d"
+             d:DesignWidth="900" d:DesignHeight="640"
+             x:Class="FileSync.Ui.Views.OverviewView"
+             x:DataType="vm:OverviewViewModel">
+
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Spacing="18">
+
+            <TextBlock Text="正在加载同步状态…" Classes="muted" IsVisible="{Binding IsLoading}" />
+
+            <!-- 四张指标卡：3 秒内判断是否正常 -->
+            <Grid ColumnDefinitions="*,*,*,*">
+                <Border Grid.Column="0" Classes="card" Margin="0,0,10,0">
+                    <StackPanel Spacing="6">
+                        <TextBlock Text="待同步" Classes="label" />
+                        <TextBlock Text="{Binding PendingText}" Classes="metric" />
+                        <TextBlock Text="个文件" Classes="label" />
+                    </StackPanel>
+                </Border>
+                <Border Grid.Column="1" Classes="card" Margin="0,0,10,0">
+                    <StackPanel Spacing="6">
+                        <TextBlock Text="当前速度" Classes="label" />
+                        <TextBlock Text="{Binding RateText}" Classes="metric" />
+                        <TextBlock Text="{Binding StateText}" Classes="label" />
+                    </StackPanel>
+                </Border>
+                <Border Grid.Column="2" Classes="card" Margin="0,0,10,0">
+                    <StackPanel Spacing="6">
+                        <TextBlock Text="待处理冲突" Classes="label" />
+                        <TextBlock Text="{Binding ConflictsText}" Classes="metric" />
+                        <TextBlock Text="需要裁决" Classes="label" />
+                    </StackPanel>
+                </Border>
+                <Border Grid.Column="3" Classes="card">
+                    <StackPanel Spacing="6">
+                        <TextBlock Text="今日传输" Classes="label" />
+                        <TextBlock Text="{Binding TodayText}" Classes="metric" />
+                        <TextBlock Text="{Binding UptimeText}" Classes="label" />
+                    </StackPanel>
+                </Border>
+            </Grid>
+
+            <!-- 文件夹卡片 -->
+            <StackPanel Spacing="10">
+                <TextBlock Text="文件夹" Classes="h2" />
+                <TextBlock Text="还没有添加文件夹，先到设置或服务端配置同步目录。" Classes="muted"
+                           IsVisible="{Binding IsEmpty}" />
+                <ItemsControl ItemsSource="{Binding Folders}">
+                    <ItemsControl.ItemsPanel>
+                        <ItemsPanelTemplate>
+                            <WrapPanel Orientation="Horizontal" ItemWidth="286" />
+                        </ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate x:DataType="vm:FolderItemViewModel">
+                            <Border Classes="card" Width="276" Margin="0,0,12,12">
+                                <StackPanel Spacing="8">
+                                    <Grid ColumnDefinitions="*,Auto">
+                                        <TextBlock Text="{Binding Name}" FontWeight="SemiBold" />
+                                        <TextBlock Grid.Column="1" Text="{Binding StateText}" Classes="label" />
+                                    </Grid>
+                                    <TextBlock Text="{Binding Path}" Classes="muted" FontSize="11"
+                                               TextTrimming="CharacterEllipsis" />
+                                    <ProgressBar Minimum="0" Maximum="100" Value="{Binding ProgressValue}" />
+                                    <TextBlock Text="{Binding ProgressText}" Classes="label" />
+                                    <Grid ColumnDefinitions="*,Auto">
+                                        <TextBlock Text="{Binding RateText}" Classes="label" />
+                                        <TextBlock Grid.Column="1" Text="{Binding LastSyncText}" Classes="label" />
+                                    </Grid>
+                                </StackPanel>
+                            </Border>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </StackPanel>
+
+            <!-- 最近活动 -->
+            <Border Classes="card">
+                <StackPanel Spacing="8">
+                    <TextBlock Text="最近活动" Classes="h2" />
+                    <ItemsControl ItemsSource="{Binding RecentEvents}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="vm:EventItemViewModel">
+                                <Grid ColumnDefinitions="66,44,*" Margin="0,3">
+                                    <TextBlock Text="{Binding TimeText}" Classes="label" />
+                                    <TextBlock Grid.Column="1" Text="{Binding LevelText}" Classes="label" />
+                                    <TextBlock Grid.Column="2" Text="{Binding Message}"
+                                               TextTrimming="CharacterEllipsis" />
+                                </Grid>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

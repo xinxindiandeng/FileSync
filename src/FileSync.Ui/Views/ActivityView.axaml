@@ -1,0 +1,58 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:vm="using:FileSync.Ui.Core.ViewModels"
+             xmlns:arc="https://github.com/AIDotNet/TKCode.Arc"
+             mc:Ignorable="d"
+             d:DesignWidth="900" d:DesignHeight="640"
+             x:Class="FileSync.Ui.Views.ActivityView"
+             x:DataType="vm:ActivityViewModel">
+
+    <Grid RowDefinitions="Auto,Auto,*,Auto" RowSpacing="12">
+
+        <Grid ColumnDefinitions="*,Auto">
+            <StackPanel Orientation="Horizontal" Spacing="10">
+                <ComboBox ItemsSource="{Binding LevelOptions}"
+                          SelectedItem="{Binding SelectedLevel, Mode=TwoWay}"
+                          VerticalAlignment="Center" />
+                <ComboBox ItemsSource="{Binding FolderOptions}"
+                          SelectedItem="{Binding SelectedFolder, Mode=TwoWay}"
+                          VerticalAlignment="Center" MinWidth="180" />
+            </StackPanel>
+            <arc:Button Grid.Column="1" Content="导出诊断包" Classes="primary"
+                        Command="{Binding ExportCommand}" VerticalAlignment="Center" />
+        </Grid>
+
+        <TextBlock Grid.Row="1" Text="{Binding StatusText}" Classes="muted" />
+
+        <Border Grid.Row="2" Classes="card" Padding="0">
+            <Grid RowDefinitions="Auto,*">
+                <Grid ColumnDefinitions="80,60,140,*" Margin="16,12" >
+                    <TextBlock Text="时间" Classes="label" />
+                    <TextBlock Grid.Column="1" Text="级别" Classes="label" />
+                    <TextBlock Grid.Column="2" Text="文件夹" Classes="label" />
+                    <TextBlock Grid.Column="3" Text="消息" Classes="label" />
+                </Grid>
+                <ScrollViewer Grid.Row="1">
+                    <ItemsControl ItemsSource="{Binding Events}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="vm:EventItemViewModel">
+                                <Grid ColumnDefinitions="80,60,140,*" Margin="16,5">
+                                    <TextBlock Text="{Binding TimeText}" Classes="muted" />
+                                    <TextBlock Grid.Column="1" Text="{Binding LevelText}" Classes="muted" />
+                                    <TextBlock Grid.Column="2" Text="{Binding Folder}" Classes="muted"
+                                               TextTrimming="CharacterEllipsis" />
+                                    <TextBlock Grid.Column="3" Text="{Binding Message}"
+                                               TextTrimming="CharacterEllipsis" />
+                                </Grid>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </ScrollViewer>
+            </Grid>
+        </Border>
+
+        <TextBlock Grid.Row="3" Text="没有符合条件的事件。" Classes="muted" IsVisible="{Binding IsEmpty}" />
+    </Grid>
+</UserControl>

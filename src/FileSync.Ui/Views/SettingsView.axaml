@@ -1,0 +1,130 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:vm="using:FileSync.Ui.Core.ViewModels"
+             xmlns:arc="https://github.com/AIDotNet/TKCode.Arc"
+             mc:Ignorable="d"
+             d:DesignWidth="900" d:DesignHeight="640"
+             x:Class="FileSync.Ui.Views.SettingsView"
+             x:DataType="vm:SettingsViewModel">
+
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Spacing="14">
+
+            <Border Classes="banner" IsVisible="{Binding RestartRequired}">
+                <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Text="部分设置需要重启同步服务后生效。" VerticalAlignment="Center" />
+                    <arc:Button Grid.Column="1" Content="重启服务" Classes="primary"
+                                Command="{Binding RestartCommand}" />
+                </Grid>
+            </Border>
+
+            <!-- 外观 -->
+            <Border Classes="card">
+                <StackPanel Spacing="10">
+                    <TextBlock Text="外观" Classes="h2" />
+                    <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock Text="语言" VerticalAlignment="Center" />
+                        <ComboBox Grid.Column="1" ItemsSource="{Binding Languages}"
+                                  SelectedItem="{Binding Language, Mode=TwoWay}" />
+                    </Grid>
+                    <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock Text="主题" VerticalAlignment="Center" />
+                        <ComboBox Grid.Column="1" ItemsSource="{Binding Themes}"
+                                  SelectedItem="{Binding Theme, Mode=TwoWay}" />
+                    </Grid>
+                    <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock Text="强调色" VerticalAlignment="Center" />
+                        <ComboBox Grid.Column="1" ItemsSource="{Binding Accents}"
+                                  SelectedItem="{Binding Accent, Mode=TwoWay}" />
+                    </Grid>
+                    <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock Text="动效" VerticalAlignment="Center" />
+                        <ComboBox Grid.Column="1" ItemsSource="{Binding Motions}"
+                                  SelectedItem="{Binding Motion, Mode=TwoWay}" />
+                    </Grid>
+                </StackPanel>
+            </Border>
+
+            <!-- 行为 -->
+            <Border Classes="card">
+                <StackPanel Spacing="10">
+                    <TextBlock Text="行为" Classes="h2" />
+                    <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock Text="开机自动启动" VerticalAlignment="Center" />
+                        <ToggleSwitch Grid.Column="1" OnContent="开" OffContent="关"
+                                      IsChecked="{Binding AutoStart, Mode=TwoWay}" />
+                    </Grid>
+                    <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock Text="关闭窗口后最小化到托盘" VerticalAlignment="Center" />
+                        <ToggleSwitch Grid.Column="1" OnContent="开" OffContent="关"
+                                      IsChecked="{Binding CloseToTray, Mode=TwoWay}" />
+                    </Grid>
+                </StackPanel>
+            </Border>
+
+            <!-- 网络 -->
+            <Border Classes="card">
+                <StackPanel Spacing="10">
+                    <TextBlock Text="网络" Classes="h2" />
+                    <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock Text="监听端口" VerticalAlignment="Center" />
+                        <NumericUpDown Grid.Column="1" Minimum="1" Maximum="65535"
+                                       Increment="1" Value="{Binding ListenPort, Mode=TwoWay}" />
+                    </Grid>
+                    <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock Text="上传限速（KB/s，0 为不限）" VerticalAlignment="Center" />
+                        <NumericUpDown Grid.Column="1" Minimum="0" Maximum="1000000"
+                                       Increment="100" Value="{Binding LimitUpKbps, Mode=TwoWay}" />
+                    </Grid>
+                    <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock Text="下载限速（KB/s，0 为不限）" VerticalAlignment="Center" />
+                        <NumericUpDown Grid.Column="1" Minimum="0" Maximum="1000000"
+                                       Increment="100" Value="{Binding LimitDownKbps, Mode=TwoWay}" />
+                    </Grid>
+                    <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock Text="并发连接数" VerticalAlignment="Center" />
+                        <NumericUpDown Grid.Column="1" Minimum="1" Maximum="512"
+                                       Increment="1" Value="{Binding ConcurrentConnections, Mode=TwoWay}" />
+                    </Grid>
+                </StackPanel>
+            </Border>
+
+            <!-- 存储与日志 -->
+            <Border Classes="card">
+                <StackPanel Spacing="10">
+                    <TextBlock Text="存储与日志" Classes="h2" />
+                    <Grid ColumnDefinitions="*,Auto">
+                        <StackPanel Spacing="3">
+                            <TextBlock Text="索引文件路径" />
+                            <TextBlock Text="修改后需要重启服务" Classes="label" />
+                        </StackPanel>
+                        <TextBox Grid.Column="1" Text="{Binding IndexPath, Mode=TwoWay}" Width="320" />
+                    </Grid>
+                    <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock Text="日志级别" VerticalAlignment="Center" />
+                        <ComboBox Grid.Column="1" ItemsSource="{Binding LogLevels}"
+                                  SelectedItem="{Binding LogLevel, Mode=TwoWay}" />
+                    </Grid>
+                </StackPanel>
+            </Border>
+
+            <!-- 诊断与版本 -->
+            <Border Classes="card">
+                <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Spacing="4">
+                        <TextBlock Text="诊断" Classes="h2" />
+                        <TextBlock Text="导出包含状态、文件夹与最近事件的文本包，便于排查问题。"
+                                   Classes="muted" TextWrapping="Wrap" />
+                        <TextBlock Text="{Binding Version, StringFormat='服务版本：{0}'}" Classes="label" />
+                    </StackPanel>
+                    <Button Grid.Column="1" Content="导出诊断包" Classes="ghost"
+                            Command="{Binding ExportCommand}" VerticalAlignment="Center" />
+                </Grid>
+            </Border>
+
+            <TextBlock Text="{Binding StatusText}" Classes="muted" />
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

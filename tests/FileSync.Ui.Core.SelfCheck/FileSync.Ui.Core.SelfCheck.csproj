@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    最小可运行自检。不引入测试框架：
+      1. 项目依赖少，评审者打开就能跑；
+      2. 覆盖的是"状态机 / 去重 / 格式化 / 帧解析"这些不该靠手点的逻辑。
+    运行命令见仓库根目录的构建说明。
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>FileSync.Ui.Core.SelfCheck</RootNamespace>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\FileSync.Ui.Core\FileSync.Ui.Core.csproj" />
+  </ItemGroup>
+</Project>

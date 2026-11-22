@@ -1,0 +1,277 @@
+using System.Text.Json;
+using FileSync.Ipc;
+using FileSync.Ui.Core.State;
+
+namespace FileSync.Ui.Core.Connection;
+
+/// <summary>
+/// 服务门面：把"连接 + 事件合并 + 命令"包成一个对象，ViewModel 只依赖它。
+/// 这样页面层看不到管道、帧、seq，也看不到同步域类型（P2：一个数字一个来源）。
+/// </summary>
+public sealed class SyncClient : IAsyncDisposable
+{
+    private readonly IpcClient _ipc = new();
+    private readonly StateStore _store = new();
+    private readonly SynchronizationContext? _uiContext;
+    private CancellationTokenSource? _cts;
+
+    /// <summary>快照发生变化。由后台线程发起，已切回 UI 上下文。</summary>
+    public event Action? Changed;
+
+    /// <summary>页面状态变化（五态机）。</summary>
+    public event Action<PageState>? StateChanged;
+
+    public SyncClient()
+    {
+        // 构造发生在 UI 线程，借同步上下文把通知送回界面线程。
+        _uiContext = SynchronizationContext.Current;
+        _ipc.Connected += OnConnected;
+        _ipc.Disconnected += OnDisconnected;
+        _ipc.Incompatible += OnIncompatible;
+        _ipc.EventReceived += OnEventReceived;
+    }
+
+    /// <summary>当前页面状态。</summary>
+    public PageState State { get; private set; } = PageState.Connecting;
+
+    /// <summary>最近一次连接错误，用于 DaemonDown 页的"查看原因"。</summary>
+    public string? LastError { get; private set; }
+
+    /// <summary>daemon 能力位。</summary>
+    public string[] Caps => _ipc.Caps;
+
+    /// <summary>是否有连接。</summary>
+    public bool IsConnected => _ipc.IsConnected;
+
+    /// <summary>启动后台连接循环。重复调用无副作用。</summary>
+    public void Start(CancellationToken ct)
+    {
+        _cts ??= CancellationTokenSource.CreateLinkedTokenSource(ct);
+        _ = _ipc.RunAsync(_cts.Token);
+    }
+
+    /// <summary>读取当前快照。</summary>
+    public AppSnapshot Snapshot() => _store.Snapshot();
+
+    /// <summary>暂停一个文件夹。</summary>
+    public Task<CommandResultDto> PauseAsync(string folderId, CancellationToken ct) =>
+        CommandAsync(IpcProtocol.Methods.FoldersPause, folderId, ct);
+
+    /// <summary>恢复一个文件夹。</summary>
+    public Task<CommandResultDto> ResumeAsync(string folderId, CancellationToken ct) =>
+        CommandAsync(IpcProtocol.Methods.FoldersResume, folderId, ct);
+
+    /// <summary>重扫一个文件夹。</summary>
+    public Task<CommandResultDto> RescanAsync(string folderId, CancellationToken ct) =>
+        CommandAsync(IpcProtocol.Methods.FoldersRescan, folderId, ct);
+
+    /// <summary>读取失败项（分页由服务端限制，UI 首屏只取一页）。</summary>
+    public Task<PageDto<FailureDto>> GetFailuresAsync(string folderId, CancellationToken ct) =>
+        _ipc.RequestAsync(
+            IpcProtocol.Methods.FoldersFailures,
+            Param(new FolderRefDto(folderId), IpcJsonContext.Default.FolderRefDto),
+            IpcJsonContext.Default.PageDtoFailureDto,
+            ct);
+
+    /// <summary>文件夹详情头部统计。</summary>
+    public Task<FolderDetailDto> GetFolderAsync(string folderId, CancellationToken ct) =>
+        _ipc.RequestAsync(
+            IpcProtocol.Methods.FoldersGet,
+            Param(new FolderRefDto(folderId), IpcJsonContext.Default.FolderRefDto),
+            IpcJsonContext.Default.FolderDetailDto,
+            ct);
+
+    /// <summary>查询活动事件。</summary>
+    public Task<PageDto<EventDto>> QueryEventsAsync(string? level, string? folderId, CancellationToken ct) =>
+        _ipc.RequestAsync(
+            IpcProtocol.Methods.EventsQuery,
+            Param(new EventQueryDto(null, level, folderId, 200), IpcJsonContext.Default.EventQueryDto),
+            IpcJsonContext.Default.PageDtoEventDto,
+            ct);
+
+    /// <summary>冲突裁决。必须带 ifUnchanged，防止对旧状态做决定。</summary>
+    public Task<CommandResultDto> ResolveAsync(
+        string conflictId,
+        string keep,
+        string ifUnchanged,
+        CancellationToken ct) =>
+        _ipc.RequestAsync(
+            IpcProtocol.Methods.ConflictsResolve,
+            Param(new ConflictResolveDto(conflictId, keep, ifUnchanged), IpcJsonContext.Default.ConflictResolveDto),
+            IpcJsonContext.Default.CommandResultDto,
+            ct);
+
+    /// <summary>添加设备。</summary>
+    public Task<CommandResultDto> AddPeerAsync(
+        string deviceId,
+        string? address,
+        string fingerprint,
+        CancellationToken ct) =>
+        _ipc.RequestAsync(
+            IpcProtocol.Methods.PeersAdd,
+            Param(new PeerAddDto(deviceId, address, fingerprint), IpcJsonContext.Default.PeerAddDto),
+            IpcJsonContext.Default.CommandResultDto,
+            ct);
+
+    /// <summary>移除设备。</summary>
+    public Task<CommandResultDto> RemovePeerAsync(string deviceId, CancellationToken ct) =>
+        _ipc.RequestAsync(
+            IpcProtocol.Methods.PeersRemove,
+            Param(new PeerRemoveDto(deviceId), IpcJsonContext.Default.PeerRemoveDto),
+            IpcJsonContext.Default.CommandResultDto,
+            ct);
+
+    /// <summary>更新设置。返回是否需要重启服务。</summary>
+    public Task<SettingsUpdateResultDto> UpdateSettingsAsync(SettingsPatchDto patch, CancellationToken ct) =>
+        _ipc.RequestAsync(
+            IpcProtocol.Methods.SettingsUpdate,
+            Param(patch, IpcJsonContext.Default.SettingsPatchDto),
+            IpcJsonContext.Default.SettingsUpdateResultDto,
+            ct);
+
+    /// <summary>导出诊断包，返回落盘路径。</summary>
+    public Task<DiagnosticsResultDto> ExportDiagnosticsAsync(CancellationToken ct) =>
+        _ipc.RequestAsync(
+            IpcProtocol.Methods.DiagnosticsBundle,
+            null,
+            IpcJsonContext.Default.DiagnosticsResultDto,
+            ct);
+
+    /// <summary>请求 daemon 停止。托盘"停止服务"用，UI 本身继续活着。</summary>
+    public Task<CommandResultDto> ShutdownDaemonAsync(CancellationToken ct) =>
+        _ipc.RequestAsync(
+            IpcProtocol.Methods.DaemonShutdown,
+            null,
+            IpcJsonContext.Default.CommandResultDto,
+            ct);
+
+    public async ValueTask DisposeAsync()
+    {
+        _cts?.Cancel();
+        _cts?.Dispose();
+        _cts = null;
+        await _ipc.DisposeAsync().ConfigureAwait(false);
+    }
+
+    // ───────────────────────── 内部：连接与数据 ─────────────────────────
+
+    private void OnConnected()
+    {
+        _store.MarkConnected();
+        LastError = null;
+        Post(() =>
+        {
+            SetState(PageStateMachine.Transition(State, UiSignal.Connected));
+            _ = BootstrapAsync();
+        });
+    }
+
+    private void OnDisconnected()
+    {
+        Post(() => SetState(PageState.DaemonDown));
+    }
+
+    private void OnIncompatible(string message)
+    {
+        LastError = message;
+        Post(() => SetState(PageState.Incompatible));
+    }
+
+    private void OnEventReceived(Envelope envelope)
+    {
+        _store.Apply(envelope);
+        Post(() => Changed?.Invoke());
+    }
+
+    /// <summary>连接后拉取全量快照并订阅事件。先订阅再拉取，避免中间漏事件。</summary>
+    private async Task BootstrapAsync()
+    {
+        var ct = _cts?.Token ?? CancellationToken.None;
+        try
+        {
+            await _ipc.RequestAsync(
+                IpcProtocol.Methods.Subscribe,
+                Param(new SubscribeDto(AllTopics, _store.Snapshot().LastSeq), IpcJsonContext.Default.SubscribeDto),
+                IpcJsonContext.Default.CommandResultDto,
+                ct).ConfigureAwait(false);
+
+            var status = await _ipc.RequestAsync(
+                IpcProtocol.Methods.StatusGet, null, IpcJsonContext.Default.StatusDto, ct).ConfigureAwait(false);
+
+            var folders = await _ipc.RequestAsync(
+                IpcProtocol.Methods.FoldersList, null, IpcJsonContext.Default.FolderDtoArray, ct).ConfigureAwait(false);
+
+            var conflicts = await _ipc.RequestAsync(
+                IpcProtocol.Methods.ConflictsList, null, IpcJsonContext.Default.ConflictDtoArray, ct).ConfigureAwait(false);
+
+            var peers = await _ipc.RequestAsync(
+                IpcProtocol.Methods.PeersList, null, IpcJsonContext.Default.PeerDtoArray, ct).ConfigureAwait(false);
+
+            var events = await QueryEventsAsync(null, null, ct).ConfigureAwait(false);
+
+            var settings = await _ipc.RequestAsync(
+                IpcProtocol.Methods.SettingsGet, null, IpcJsonContext.Default.SettingsDto, ct).ConfigureAwait(false);
+
+            _store.Resync(status, folders, conflicts, peers, events.Items, settings);
+
+            Post(() =>
+            {
+                SetState(_store.Snapshot().IsEmpty ? PageState.Empty : PageState.Ready);
+                Changed?.Invoke();
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            // 正常退出。
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            Post(() => SetState(PageState.Error));
+        }
+    }
+
+    private static readonly string[] AllTopics =
+    [
+        IpcProtocol.Events.Status,
+        IpcProtocol.Events.FolderProgress,
+        IpcProtocol.Events.FolderState,
+        IpcProtocol.Events.ConflictsChanged,
+        IpcProtocol.Events.PeerState,
+        IpcProtocol.Events.EventNew,
+    ];
+
+    private async Task<CommandResultDto> CommandAsync(string method, string folderId, CancellationToken ct) =>
+        await _ipc.RequestAsync(
+            method,
+            Param(new FolderRefDto(folderId), IpcJsonContext.Default.FolderRefDto),
+            IpcJsonContext.Default.CommandResultDto,
+            ct).ConfigureAwait(false);
+
+    private static JsonElement? Param<T>(T value, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> info) =>
+        NdjsonCodec.ToElement(value, info);
+
+    private void SetState(PageState state)
+    {
+        if (State == state)
+        {
+            return;
+        }
+
+        State = state;
+        StateChanged?.Invoke(state);
+    }
+
+    /// <summary>把回调切回 UI 线程；没有同步上下文时直接执行（自检用）。</summary>
+    private void Post(Action action)
+    {
+        if (_uiContext is null)
+        {
+            action();
+        }
+        else
+        {
+            _uiContext.Post(_ => action(), null);
+        }
+    }
+}

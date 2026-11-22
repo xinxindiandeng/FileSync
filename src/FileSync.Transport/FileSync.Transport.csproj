@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    TRAN：TLS 身份与证书固定。只依赖 PROTO / CORE，不碰 Storage / UI。
+  -->
+  <PropertyGroup>
+    <RootNamespace>FileSync.Transport</RootNamespace>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\FileSync.Protocol\FileSync.Protocol.csproj" />
+    <ProjectReference Include="..\FileSync.Core\FileSync.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 测试要构造"协议版本不兼容"的 Hello，走 internal 构造重载。 -->
+    <InternalsVisibleTo Include="FileSync.Transport.Tests" />
+  </ItemGroup>
+</Project>

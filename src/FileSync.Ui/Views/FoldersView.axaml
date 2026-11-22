@@ -1,0 +1,131 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:vm="using:FileSync.Ui.Core.ViewModels"
+             xmlns:arc="https://github.com/AIDotNet/TKCode.Arc"
+             mc:Ignorable="d"
+             d:DesignWidth="900" d:DesignHeight="640"
+             x:Class="FileSync.Ui.Views.FoldersView"
+             x:DataType="vm:FoldersViewModel">
+
+    <Grid ColumnDefinitions="360,*">
+
+        <!-- 左：文件夹列表 -->
+        <Border Classes="card" Padding="8">
+            <Grid RowDefinitions="Auto,*">
+                <TextBlock Text="同步文件夹" Classes="section" Margin="8,6,8,8" />
+                <ListBox Grid.Row="1" ItemsSource="{Binding Folders}"
+                         SelectedItem="{Binding Selected, Mode=TwoWay}"
+                         Background="Transparent" BorderThickness="0">
+                    <ListBox.ItemTemplate>
+                        <DataTemplate x:DataType="vm:FolderItemViewModel">
+                            <!-- 无障碍名：否则读屏和 UI 自动化只能看到 VM 类型名 -->
+                            <StackPanel Spacing="5" Margin="6,8" AutomationProperties.Name="{Binding Name}">
+                                <Grid ColumnDefinitions="*,Auto">
+                                    <TextBlock Text="{Binding Name}" FontWeight="SemiBold" />
+                                    <TextBlock Grid.Column="1" Text="{Binding StateText}" Classes="label" />
+                                </Grid>
+                                <TextBlock Text="{Binding Path}" Classes="label" FontSize="11"
+                                           TextTrimming="CharacterEllipsis" />
+                                <ProgressBar Minimum="0" Maximum="100" Value="{Binding ProgressValue}" />
+                                <Grid ColumnDefinitions="*,Auto">
+                                    <TextBlock Text="{Binding ProgressText}" Classes="label" />
+                                    <TextBlock Grid.Column="1" Text="{Binding FailuresText}" Classes="label" />
+                                </Grid>
+                            </StackPanel>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+            </Grid>
+        </Border>
+
+        <!-- 右：详情 -->
+        <Border Grid.Column="1" Classes="card" Margin="16,0,0,0" IsVisible="{Binding IsDetailVisible}">
+            <Grid RowDefinitions="Auto,Auto,Auto,Auto,*">
+
+                <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Spacing="4">
+                        <TextBlock Text="{Binding DetailTitle}" Classes="h2" />
+                        <TextBlock Text="{Binding DetailPath}" Classes="muted" TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                    <Button Grid.Column="1" Content="返回列表" Classes="ghost"
+                            Command="{Binding BackCommand}" VerticalAlignment="Top" />
+                </Grid>
+
+                <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="8" Margin="0,14,0,0">
+                    <!-- 用标准按钮：Arc 按钮在中日韩文案下会被内边距裁字 -->
+                    <Button Content="暂停" Classes="primary" Command="{Binding PauseCommand}" />
+                    <Button Content="恢复" Classes="ghost" Command="{Binding ResumeCommand}" />
+                    <Button Content="重新扫描" Classes="ghost" Command="{Binding RescanCommand}" />
+                    <Button Content="重试失败项" Classes="ghost" Command="{Binding RetryCommand}" />
+                </StackPanel>
+
+                <!-- 两列两行：详情栏宽度有限，四列并排会把进度/时间挤断 -->
+                <Grid Grid.Row="2" RowDefinitions="Auto,Auto" ColumnDefinitions="*,*" Margin="0,16,0,4">
+                    <StackPanel Spacing="3">
+                        <TextBlock Text="模式" Classes="label" />
+                        <TextBlock Text="{Binding DetailMode}" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" Spacing="3">
+                        <TextBlock Text="状态" Classes="label" />
+                        <TextBlock Text="{Binding DetailState}" />
+                    </StackPanel>
+                    <StackPanel Grid.Row="1" Spacing="3" Margin="0,12,0,0">
+                        <TextBlock Text="进度" Classes="label" />
+                        <TextBlock Text="{Binding DetailProgress}" />
+                    </StackPanel>
+                    <StackPanel Grid.Row="1" Grid.Column="1" Spacing="3" Margin="0,12,0,0">
+                        <TextBlock Text="上次同步" Classes="label" />
+                        <TextBlock Text="{Binding DetailLastSync}" />
+                    </StackPanel>
+                </Grid>
+
+                <Grid Grid.Row="3" ColumnDefinitions="*,Auto" Margin="0,4,0,8">
+                    <TextBlock Text="{Binding FailureSummary}" Classes="section" VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="1" Text="{Binding DetailFailures}" Classes="label" VerticalAlignment="Center" />
+                </Grid>
+
+                <Grid Grid.Row="4" RowDefinitions="Auto,*">
+                    <Grid ColumnDefinitions="2*,70,70,*,60,70" Margin="0,0,0,6">
+                        <TextBlock Text="文件" Classes="label" />
+                        <TextBlock Grid.Column="1" Text="阶段" Classes="label" />
+                        <TextBlock Grid.Column="2" Text="错误码" Classes="label" />
+                        <TextBlock Grid.Column="3" Text="原因" Classes="label" />
+                        <TextBlock Grid.Column="4" Text="重试" Classes="label" />
+                        <TextBlock Grid.Column="5" Text="状态" Classes="label" />
+                    </Grid>
+                    <ScrollViewer Grid.Row="1">
+                        <ItemsControl ItemsSource="{Binding Failures}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate x:DataType="vm:FailureItemViewModel">
+                                    <Grid ColumnDefinitions="2*,70,70,*,60,70" Margin="0,5">
+                                        <TextBlock Text="{Binding Path}" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock Grid.Column="1" Text="{Binding StageText}" Classes="muted" />
+                                        <TextBlock Grid.Column="2" Text="{Binding Code}" Classes="muted" />
+                                        <TextBlock Grid.Column="3" Text="{Binding Reason}" Classes="muted"
+                                                   TextTrimming="CharacterEllipsis" />
+                                        <TextBlock Grid.Column="4" Text="{Binding RetryText}" Classes="muted" />
+                                        <TextBlock Grid.Column="5" Text="{Binding StatusText}" Classes="muted" />
+                                    </Grid>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </ScrollViewer>
+                </Grid>
+            </Grid>
+        </Border>
+
+        <!-- 未选中时的占位 -->
+        <Border Grid.Column="1" Classes="card" Margin="16,0,0,0" IsVisible="{Binding IsListPlaceholderVisible}">
+            <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="10">
+                <TextBlock Text="选择一个文件夹" Classes="h2" HorizontalAlignment="Center" />
+                <TextBlock Text="左侧列表会显示每个目录的进度与失败项。" Classes="muted" />
+            </StackPanel>
+        </Border>
+
+        <!-- 操作反馈固定在最下方 -->
+        <TextBlock Grid.Column="1" Text="{Binding StatusText}" Classes="muted"
+                   VerticalAlignment="Bottom" HorizontalAlignment="Right" Margin="0,0,8,4" />
+    </Grid>
+</UserControl>

@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Storage 自检：真实临时目录，不引入测试框架。
+    覆盖"乱序写完成判定 / 提交分支 / 孤儿清理 / 版本库快照与修剪"这些不该靠手点的路径。
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>FileSync.Storage.Tests</RootNamespace>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\FileSync.Storage\FileSync.Storage.csproj" />
+  </ItemGroup>
+</Project>

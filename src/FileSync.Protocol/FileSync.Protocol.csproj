@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    PROTO：16B 帧编解码与消息目录。只依赖 CORE，不碰 TLS/连接/流控。
+  -->
+  <PropertyGroup>
+    <RootNamespace>FileSync.Protocol</RootNamespace>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\FileSync.Core\FileSync.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 只有消息编解码用 protobuf；Grpc.Tools 仅做编译期代码生成，不进产物。 -->
+    <PackageReference Include="Google.Protobuf" Version="3.36.2" />
+    <PackageReference Include="Grpc.Tools" Version="2.85.0" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Protobuf Include="Wire\fsync.proto" GrpcServices="None" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="FileSync.Protocol.Tests" />
+    <!-- Transport 的发送/接收循环直接用 MessageCatalog 做 FrameType ↔ 消息映射，不再抄一份。 -->
+    <InternalsVisibleTo Include="FileSync.Transport" />
+  </ItemGroup>
+</Project>

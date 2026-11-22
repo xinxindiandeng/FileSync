@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    零外部依赖（文档 L1-02）：只允许 BCL。
+    不要在这里加 PackageReference —— Core 的门槛是"没有临时目录、SQLite、socket 也能测完"。
+  -->
+  <PropertyGroup>
+    <RootNamespace>FileSync.Core</RootNamespace>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+</Project>

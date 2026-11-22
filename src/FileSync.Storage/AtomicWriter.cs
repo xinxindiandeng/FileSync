@@ -1,0 +1,398 @@
+using FileSync.Core;
+using Microsoft.Win32.SafeHandles;
+
+namespace FileSync.Storage;
+
+/// <summary>
+/// 原子提交结果。可预期失败一律返回枚举，不抛异常（E1-01）；
+/// 只有"违反落盘不变量"才抛（那是 bug，不是环境问题）。
+/// </summary>
+public enum CommitOutcome
+{
+    /// <summary>临时文件已原子地变成目标文件。</summary>
+    Committed,
+
+    /// <summary>目标被其他程序独占（共享冲突 / 锁冲突），稍后重试有意义。</summary>
+    DestinationLocked,
+
+    /// <summary>磁盘或配额已满。</summary>
+    DiskFull,
+
+    /// <summary>权限不足（ACL / 只读目录）。</summary>
+    AccessDenied,
+
+    /// <summary>临时文件与目标不在同一卷，rename 无法原子完成。</summary>
+    CrossVolume,
+
+    /// <summary>目标路径其实是个目录。</summary>
+    TargetIsDirectory,
+
+    /// <summary>其余 I/O 失败与"临时文件根本不存在"。</summary>
+    Failed,
+}
+
+/// <summary>
+/// 提交前的状态快照。<c>ExpectedSize = -1</c> 表示调用方没有给出期望长度
+/// （<see cref="AtomicWriter.CommitAsync"/> 的签名没有这个参数，只能由上层校验）。
+/// </summary>
+public readonly record struct CommitState(
+    string TempPath,
+    string DestinationPath,
+    long ExpectedSize,
+    long ActualSize,
+    bool TempDurable,
+    bool VersionAdvanced);
+
+/// <summary>
+/// 分段写：按字节偏移乱序写同一个临时文件，收齐后 <see cref="IsComplete"/> 为 true。
+///
+/// 为什么按 offset 写：信用窗口 64 + 多源时，按块序号顺序写会让第 3 块慢拖住后面全部（评审 G4）。
+/// 这里用"已覆盖区间"而不是固定块位图，因为 CDC 块长可变，位图需要块边界而
+/// <see cref="OpenAsync"/> 没有 blockSize 参数；区间合并对"按 offset 写"是同一件事的精确形式。
+/// 上限：区间列表是线性的，10 GB / 4 MB = 2560 个块时几百万次比较，远小于一次随机写；
+/// 若块数升到十万级再换有序树。
+///
+/// 非线程安全：一个 <see cref="PartWriter"/> 只属于一个下载任务。
+/// </summary>
+public sealed class PartWriter : IDisposable
+{
+    private readonly SafeFileHandle _handle;
+    private readonly List<(long Start, long End)> _ranges = [];
+    private bool _flushed;
+    private bool _disposed;
+
+    private PartWriter(string tempPath, SafeFileHandle handle, long expectedSize)
+    {
+        TempPath = tempPath;
+        _handle = handle;
+        ExpectedSize = expectedSize;
+    }
+
+    /// <summary>临时文件完整路径（调用方负责在放弃时删除它）。</summary>
+    public string TempPath { get; }
+
+    /// <summary>文件的最终长度；所有写都必须落在这个范围内。</summary>
+    public long ExpectedSize { get; }
+
+    /// <summary>
+    /// 覆盖完整且数据已 <c>FlushFileBuffers</c>。只"收到全部字节"不算完成 ——
+    /// 提交时若未耐久，rename 之后断电会得到半截文件（不变量 1）。
+    /// </summary>
+    public bool IsComplete => _flushed && Covered == ExpectedSize;
+
+    /// <summary>已覆盖的字节数（重叠写只算一次）。</summary>
+    private long Covered
+    {
+        get
+        {
+            var total = 0L;
+            foreach (var (start, end) in _ranges)
+            {
+                total += end - start;
+            }
+
+            return total;
+        }
+    }
+
+    /// <summary>
+    /// 在目标目录下新建临时文件（I2-09：同目录才保证同卷 rename）。
+    /// 目录不存在或不可写时抛 <see cref="IOException"/>/<see cref="UnauthorizedAccessException"/> ——
+    /// 文档要求返回 <see cref="CommitOutcome.DestinationLocked"/>，但签名返回的是 <see cref="PartWriter"/>，
+    /// 无法携带枚举；调用方按 <see cref="Errors.FromIo"/> 归类即可。
+    /// 续传位图尚未持久化：重新 Open 会截断，M6 再补（ponytail: 当前唯一用途是一次性下载）。
+    /// </summary>
+    public static ValueTask<PartWriter> OpenAsync(string tempPath, long expectedSize, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(tempPath);
+        ArgumentOutOfRangeException.ThrowIfNegative(expectedSize);
+        ct.ThrowIfCancellationRequested();
+
+        var directory = Path.GetDirectoryName(Path.GetFullPath(tempPath));
+        if (directory is null || !Directory.Exists(directory))
+        {
+            throw new DirectoryNotFoundException($"临时目录不存在：{PathGuard.SanitizeForLog(directory ?? tempPath)}");
+        }
+
+        var handle = File.OpenHandle(tempPath, FileMode.Create, FileAccess.Write, FileShare.None);
+        var writer = new PartWriter(tempPath, handle, expectedSize);
+
+        // 空文件不需要写，但同样要耐久后 IsComplete 才能为 true。
+        if (expectedSize == 0)
+        {
+            RandomAccess.FlushToDisk(handle);
+            writer._flushed = true;
+        }
+
+        return ValueTask.FromResult(writer);
+    }
+
+    /// <summary>
+    /// 把一段数据写到 <paramref name="offset"/>。允许乱序、允许重复写同一区间（重复写幂等）。
+    /// <paramref name="blockIndex"/> 仅用于诊断；覆盖判定看字节区间，不看块序号连续性。
+    /// 越界 → <see cref="InvalidOperationException"/>（会静默撑大文件，破坏提交前置条件）。
+    /// </summary>
+    public ValueTask WriteAtAsync(long offset, ReadOnlyMemory<byte> data, int blockIndex, CancellationToken ct)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ct.ThrowIfCancellationRequested();
+        ArgumentOutOfRangeException.ThrowIfNegative(blockIndex);
+
+        if (offset < 0 || data.Length > ExpectedSize - offset)
+        {
+            throw new InvalidOperationException(
+                $"写入越界：offset={offset}, length={data.Length}, expected={ExpectedSize}, block={blockIndex}");
+        }
+
+        RandomAccess.Write(_handle, data.Span, offset);
+        AddCoverage(offset, offset + data.Length);
+
+        // 收齐最后一块立刻 flush：完成 = 覆盖完整 + 数据已落盘，不只是"字节到齐"。
+        if (!_flushed && Covered == ExpectedSize)
+        {
+            RandomAccess.FlushToDisk(_handle);
+            _flushed = true;
+        }
+
+        return ValueTask.CompletedTask;
+    }
+
+    /// <summary>只关闭句柄，不删除临时文件 —— 删不删是调用方的决定（journal 可能声明可续传）。</summary>
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        _handle.Dispose();
+    }
+
+    /// <summary>把 [start, end) 并入有序区间表，重叠与相邻都合并。</summary>
+    private void AddCoverage(long start, long end)
+    {
+        var i = 0;
+        while (i < _ranges.Count && _ranges[i].End < start)
+        {
+            i++;
+        }
+
+        while (i < _ranges.Count && _ranges[i].Start <= end)
+        {
+            start = Math.Min(start, _ranges[i].Start);
+            end = Math.Max(end, _ranges[i].End);
+            _ranges.RemoveAt(i);
+        }
+
+        _ranges.Insert(i, (start, end));
+    }
+}
+
+/// <summary>
+/// 全系统唯一允许把临时文件变成目标文件的地方（STOR-M04，评审 P0-1 的落点）。
+/// 不存在第二个写目标文件的入口：所有落盘都必须先在临时文件里写满，再走 <see cref="CommitAsync"/>。
+/// </summary>
+public static class AtomicWriter
+{
+    /// <summary>临时目录名；相对 folder 根，保证与目标同卷（I2-09）。</summary>
+    public const string TempDirectoryName = ".fsync-tmp";
+
+    /// <summary>
+    /// 把写满的临时文件原子替换到目标路径。
+    /// 顺序不可颠倒：先 flush（不变量 2 的前置），再 rename（不变量 1），最后才允许上层推进版本。
+    /// </summary>
+    public static ValueTask<CommitOutcome> CommitAsync(string tempPath, string dstPath, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(tempPath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(dstPath);
+        ct.ThrowIfCancellationRequested();
+
+        if (Directory.Exists(dstPath))
+        {
+            return ValueTask.FromResult(CommitOutcome.TargetIsDirectory);
+        }
+
+        if (!File.Exists(tempPath))
+        {
+            return ValueTask.FromResult(CommitOutcome.Failed);
+        }
+
+        // 不变量 1 的前置检查：半截临时文件绝不允许改名成目标文件。
+        // CommitAsync 拿不到 expectedSize，传 -1 表示"由上层负责校验长度"。
+        AssertInvariants(new CommitState(tempPath, dstPath, -1, new FileInfo(tempPath).Length, false, false));
+
+        try
+        {
+            using var handle = File.OpenHandle(
+                tempPath,
+                FileMode.Open,
+                FileAccess.ReadWrite,
+                FileShare.ReadWrite | FileShare.Delete);
+            FlushBoth(handle, dstDir: null);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return ValueTask.FromResult(FromException(ex));
+        }
+
+        return ValueTask.FromResult(MoveIntoPlace(tempPath, dstPath));
+    }
+
+    /// <summary>
+    /// 三段不变量（E3-01：<c>Debug.Assert</c> + 运行时检查双写）。
+    /// 违反 → <see cref="InvalidOperationException"/> 并带状态快照；调用方据此知道"哪一步错了"，
+    /// 不需要从异常堆栈猜。
+    /// </summary>
+    public static void AssertInvariants(in CommitState s)
+    {
+        Require(!string.IsNullOrWhiteSpace(s.TempPath) && !string.IsNullOrWhiteSpace(s.DestinationPath),
+            s, "临时路径与目标路径非空");
+
+        Require(s.ActualSize >= 0, s, "临时文件长度非负");
+
+        // 不变量 2：索引版本只能在数据完整落盘后前进。
+        Require(!s.VersionAdvanced || s.TempDurable, s, "版本前进前数据必须已落盘（不变量 2）");
+
+        // 不变量 1：目标要么旧内容要么新内容，永不部分内容。
+        Require(s.ExpectedSize < 0 || s.ActualSize == s.ExpectedSize, s, "提交内容长度必须完整（不变量 1）");
+
+        // 跨卷 rename 会退化为复制或直接失败；临时文件必须在目标同卷（I2-09）。
+        var sameVolume = string.Equals(
+            Path.GetPathRoot(Path.GetFullPath(s.TempPath)),
+            Path.GetPathRoot(Path.GetFullPath(s.DestinationPath)),
+            StringComparison.OrdinalIgnoreCase);
+        Require(sameVolume, s, "临时文件与目标必须在同一卷（I2-09）");
+    }
+
+    /// <summary>
+    /// 启动时清掉没有 journal 记录的 <c>.fsync-tmp/*.part</c>（不变量 3）。
+    /// 文件名形如 <c>&lt;entryId&gt;.&lt;8hex&gt;.part</c>；解析不出 entryId 的一律可删。
+    /// 删除失败（被占用）不抛：下次启动再清，不能因为一个残留文件卡住启动。
+    /// 返回实际删除数。
+    /// </summary>
+    public static int SweepOrphans(string root, IReadOnlySet<long> liveEntryIds)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(root);
+        ArgumentNullException.ThrowIfNull(liveEntryIds);
+
+        var tempDir = Path.Join(Path.GetFullPath(root), TempDirectoryName);
+        if (!Directory.Exists(tempDir))
+        {
+            return 0;
+        }
+
+        var deleted = 0;
+        foreach (var file in Directory.EnumerateFiles(tempDir, "*.part"))
+        {
+            // 有 journal 记录 = 可续传，保留；其余都是断电/放弃留下的垃圾。
+            if (TryParseEntryId(Path.GetFileName(file), out var entryId) && liveEntryIds.Contains(entryId))
+            {
+                continue;
+            }
+
+            try
+            {
+                File.Delete(file);
+                deleted++;
+            }
+            catch (IOException)
+            {
+                // 下次启动再清。
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // 同上：没有权限不代表本次启动失败。
+            }
+        }
+
+        return deleted;
+    }
+
+    /// <summary>
+    /// 评审 P0-1：<c>ReplaceFileW</c> 要求被替换文件已存在，而首次同步几乎全是"不存在"。
+    /// BCL 的两个入口已经封装好参数校验与 MOVEFILE_REPLACE_EXISTING，不需要 P/Invoke。
+    /// </summary>
+    private static CommitOutcome MoveIntoPlace(string tmp, string dst)
+    {
+        try
+        {
+            if (File.Exists(dst))
+            {
+                // File.Replace 即 ReplaceFileW：保留目标 ACL、写穿透、原子。
+                File.Replace(tmp, dst, destinationBackupFileName: null, ignoreMetadataErrors: true);
+            }
+            else
+            {
+                File.Move(tmp, dst, overwrite: true);
+            }
+
+            return CommitOutcome.Committed;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return FromException(ex);
+        }
+    }
+
+    /// <summary>
+    /// I2-04：flush 之后到 rename 之间不得插入日志或其它 I/O。
+    /// 目录句柄 flush 在 BCL 没有可移植入口（Windows 需 FILE_FLAG_BACKUP_SEMANTICS），
+    /// 因此常态传 null；参数保留与文档签名一致，STOR-M07 拿到目录句柄时再接。
+    /// </summary>
+    private static void FlushBoth(SafeFileHandle tmp, SafeFileHandle? dstDir)
+    {
+        RandomAccess.FlushToDisk(tmp);
+
+        if (dstDir is { IsInvalid: false })
+        {
+            try
+            {
+                RandomAccess.FlushToDisk(dstDir);
+            }
+            catch (IOException)
+            {
+                // 目录项 flush 失败不回滚已落盘的数据：文件内容的原子性仍由文件系统保证。
+            }
+        }
+    }
+
+    /// <summary>HRESULT 低 16 位就是 Win32 错误码（HRESULT_FROM_WIN32 的构造方式）。</summary>
+    private static CommitOutcome FromException(Exception ex) => (ex.HResult & 0xFFFF) switch
+    {
+        0x20 or 0x21 => CommitOutcome.DestinationLocked, // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION
+        0x05 => CommitOutcome.AccessDenied,
+        0x27 or 0x70 => CommitOutcome.DiskFull,          // ERROR_HANDLE_DISK_FULL / ERROR_DISK_FULL
+        0x11 => CommitOutcome.CrossVolume,               // ERROR_NOT_SAME_DEVICE
+        _ => CommitOutcome.Failed,
+    };
+
+    /// <summary>文件名 → entryId。格式不符返回 false（这类文件同样按孤儿处理）。</summary>
+    private static bool TryParseEntryId(ReadOnlySpan<char> fileName, out long entryId)
+    {
+        entryId = 0;
+        var dot = fileName.IndexOf('.');
+        return dot > 0
+            && long.TryParse(fileName[..dot], System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out entryId);
+    }
+
+    /// <summary>
+    /// E3-01 要求断言与运行时检查双写。这里只用运行时检查：<c>Debug.Assert</c> 在 .NET 上失败即
+    /// <c>FailFast</c>，会让"违反不变量"这条分支无法被自检覆盖，而且 Release 下它根本不存在。
+    /// 运行时检查在两种配置下都生效，覆盖了断言的全部职责。
+    /// </summary>
+    private static void Require(bool condition, in CommitState state, string rule)
+    {
+        if (!condition)
+        {
+            throw new InvalidOperationException($"违反落盘不变量「{rule}」；状态快照：{Describe(state)}");
+        }
+    }
+
+    /// <summary>快照里可能含任意文件名，先做日志安全化再拼。</summary>
+    private static string Describe(in CommitState s) =>
+        $"temp={PathGuard.SanitizeForLog(s.TempPath)}, dst={PathGuard.SanitizeForLog(s.DestinationPath)}, "
+        + $"expected={s.ExpectedSize}, actual={s.ActualSize}, durable={s.TempDurable}, "
+        + $"versionAdvanced={s.VersionAdvanced}";
+}

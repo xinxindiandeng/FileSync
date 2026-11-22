@@ -1,0 +1,127 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        xmlns:vm="using:FileSync.Ui.Core.ViewModels"
+        xmlns:arc="https://github.com/AIDotNet/TKCode.Arc"
+        mc:Ignorable="d"
+        d:DesignWidth="1180" d:DesignHeight="760"
+        x:Class="FileSync.Ui.Views.ShellWindow"
+        x:DataType="vm:ShellViewModel"
+        Title="FSync · 文件同步"
+        Width="1180" Height="760"
+        MinWidth="960" MinHeight="620"
+        WindowStartupLocation="CenterScreen">
+
+    <Grid ColumnDefinitions="224,*">
+
+        <!-- ───────────── 侧栏 ───────────── -->
+        <Border Grid.Column="0" Classes="sidebar">
+            <Grid RowDefinitions="Auto,*,Auto" Margin="16,20,16,16">
+
+                <StackPanel Spacing="2">
+                    <TextBlock Text="FSync" Foreground="{DynamicResource SidebarTextBrush}" FontSize="22" FontWeight="Bold" />
+                    <TextBlock Text="文件同步控制台" Foreground="{DynamicResource SidebarSubtleBrush}" FontSize="12" />
+                </StackPanel>
+
+                <StackPanel Grid.Row="1" Spacing="6" Margin="0,28,0,0">
+                    <Button Classes="nav" Classes.active="{Binding IsOverviewActive}"
+                            Command="{Binding NavigateCommand}" CommandParameter="overview"
+                            Content="概览" />
+                    <Button Classes="nav" Classes.active="{Binding IsFoldersActive}"
+                            Command="{Binding NavigateCommand}" CommandParameter="folders"
+                            Content="文件夹" />
+                    <Button Classes="nav" Classes.active="{Binding IsConflictsActive}"
+                            Command="{Binding NavigateCommand}" CommandParameter="conflicts">
+                        <Grid ColumnDefinitions="*,Auto">
+                            <TextBlock Text="冲突" VerticalAlignment="Center" />
+                            <Border Grid.Column="1" Classes="badge" IsVisible="{Binding HasConflicts}">
+                                <TextBlock Text="{Binding ConflictBadge}" Foreground="{DynamicResource SidebarTextBrush}"
+                                           FontSize="11" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                            </Border>
+                        </Grid>
+                    </Button>
+                    <Button Classes="nav" Classes.active="{Binding IsPeersActive}"
+                            Command="{Binding NavigateCommand}" CommandParameter="peers"
+                            Content="设备" />
+                    <Button Classes="nav" Classes.active="{Binding IsActivityActive}"
+                            Command="{Binding NavigateCommand}" CommandParameter="activity"
+                            Content="活动" />
+                    <Button Classes="nav" Classes.active="{Binding IsSettingsActive}"
+                            Command="{Binding NavigateCommand}" CommandParameter="settings"
+                            Content="设置" />
+                </StackPanel>
+
+                <StackPanel Grid.Row="2" Spacing="6">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Ellipse Width="8" Height="8" Fill="{DynamicResource StateOkBrush}"
+                                 IsVisible="{Binding IsServiceOnline}" VerticalAlignment="Center" />
+                        <Ellipse Width="8" Height="8" Fill="{DynamicResource StateWarnBrush}"
+                                 IsVisible="{Binding IsServiceOffline}" VerticalAlignment="Center" />
+                        <TextBlock Text="同步服务" Foreground="{DynamicResource SidebarMutedBrush}" FontSize="12" />
+                    </StackPanel>
+                    <TextBlock Text="{Binding DaemonVersion}" Foreground="{DynamicResource SidebarSubtleBrush}" FontSize="11" />
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- ───────────── 主区域 ───────────── -->
+        <Grid Grid.Column="1" RowDefinitions="Auto,Auto,*" Margin="26,22,26,24">
+
+            <Grid ColumnDefinitions="*,Auto">
+                <StackPanel Spacing="4">
+                    <TextBlock Text="{Binding CurrentTitle}" Classes="h1" />
+                    <TextBlock Text="{Binding LastConnectedText}" Classes="muted" />
+                </StackPanel>
+                <Border Grid.Column="1" Classes="chip" VerticalAlignment="Top">
+                    <TextBlock Text="{Binding StateText}" FontSize="12" Foreground="{DynamicResource TextMutedBrush}" />
+                </Border>
+            </Grid>
+
+            <Border Grid.Row="1" Classes="banner" Margin="0,14,0,0" IsVisible="{Binding HasBanner}">
+                <TextBlock Text="{Binding BannerText}" TextWrapping="Wrap" />
+            </Border>
+
+            <Grid Grid.Row="2" Margin="0,16,0,0">
+
+                <!-- 正常内容：由 DataTemplate 决定具体页面 -->
+                <ContentControl Content="{Binding CurrentPage}" IsVisible="{Binding ShowContent}" />
+
+                <!-- 连接中 -->
+                <Border IsVisible="{Binding ShowConnecting}" HorizontalAlignment="Center" VerticalAlignment="Center">
+                    <StackPanel Spacing="14" HorizontalAlignment="Center">
+                        <ProgressBar IsIndeterminate="True" Width="260" />
+                        <TextBlock Text="正在连接同步服务…" Classes="muted" HorizontalAlignment="Center" />
+                    </StackPanel>
+                </Border>
+
+                <!-- 服务未运行 -->
+                <Border Classes="overlay" Width="540" HorizontalAlignment="Center" VerticalAlignment="Center"
+                        IsVisible="{Binding ShowDaemonDown}">
+                    <StackPanel Spacing="14">
+                        <TextBlock Text="同步服务未运行" Classes="h2" />
+                        <TextBlock TextWrapping="Wrap" Classes="muted"
+                                   Text="界面无法连接本机同步服务。启动服务后会自动重连，已加载的数据会保留。" />
+                        <StackPanel Orientation="Horizontal" Spacing="10" Margin="0,6,0,0">
+                            <arc:Button Content="启动同步服务" Classes="primary"
+                                        Command="{Binding StartServiceCommand}" />
+                            <Button Content="重试连接" Classes="ghost" Command="{Binding RetryCommand}" />
+                        </StackPanel>
+                        <TextBlock Text="{Binding LastConnectedText}" Classes="muted" FontSize="12" />
+                    </StackPanel>
+                </Border>
+
+                <!-- 版本不兼容 -->
+                <Border Classes="overlay" Width="540" HorizontalAlignment="Center" VerticalAlignment="Center"
+                        IsVisible="{Binding ShowIncompatible}">
+                    <StackPanel Spacing="12">
+                        <TextBlock Text="界面与服务版本不兼容" Classes="h2" />
+                        <TextBlock TextWrapping="Wrap" Classes="muted"
+                                   Text="界面与服务没有共同支持的协议版本。请把两者升级到同一主版本后再试。" />
+                        <TextBlock Text="{Binding DaemonVersion}" Classes="muted" FontSize="12" />
+                    </StackPanel>
+                </Border>
+            </Grid>
+        </Grid>
+    </Grid>
+</Window>

@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Scanner 自检：真实临时目录（含 junction），不引入测试框架。
+    覆盖"相对路径形状 / .fsync 排除 / FileId 父子关系 / 重解析点不跟随 / sink 计数"。
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>FileSync.Scanner.Tests</RootNamespace>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\FileSync.Scanner\FileSync.Scanner.csproj" />
+  </ItemGroup>
+</Project>

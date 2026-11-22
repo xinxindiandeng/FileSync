@@ -1,0 +1,13 @@
+# check-banned 的白名单。格式：路径|模式|理由
+#
+# 纪律：只允许**逐文件逐模式**豁免，且必须写理由。
+# 不允许整目录豁免（那等于关掉门禁），也不允许"以后会改"这种理由。
+# 新增一行前先问：能不能改成合规写法？改不了才是豁免。
+
+src/FileSync.Ui.Core/Mvvm/RelayCommand.cs|async void|ICommand.Execute 的签名就是 void；异常已在内部 catch 收口并转 onError，不会漏到 UI 线程
+src/FileSync.Transport/DeviceIdentity.cs|File.ReadAllBytes|只读 ≤16KB 的证书/私钥文件，不在同步数据面
+src/FileSync.Transport/DeviceIdentity.cs|DllImport|crypt32/kernel32 证书存储互操作，AOT 下静态绑定可用
+src/FileSync.Ui/Program.cs|DllImport|user32 单实例窗口激活（FindWindow/ShowWindow），无托管替代
+src/FileSync.Host/DemoData.cs|Path.Combine|诊断包写临时目录；该文件是待替换的演示桩（审计 P0-2）
+src/FileSync.Scanner/UsnSession.cs|Path.Combine|USN checkpoint 路径，位于数据目录而非同步根
+src/FileSync.Ui.Core/Connection/DaemonLauncher.cs|Path.Combine|定位 daemon 可执行文件，非用户数据路径

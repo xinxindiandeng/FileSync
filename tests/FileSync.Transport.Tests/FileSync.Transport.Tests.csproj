@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    TRAN 自检：真实回环 TLS 握手 + 证书固定 + 帧/能力交换。不引入测试框架。
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>FileSync.Transport.Tests</RootNamespace>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\FileSync.Transport\FileSync.Transport.csproj" />
+  </ItemGroup>
+</Project>

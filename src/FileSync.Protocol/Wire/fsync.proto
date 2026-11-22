@@ -1,0 +1,97 @@
+syntax = "proto3";
+
+package fsync.v1;
+
+// 生成类的命名空间（A1-01：不用反射，靠 MessageCatalog 的 switch 映射）。
+option csharp_namespace = "FileSync.Protocol.Wire";
+
+// 握手与能力（PROTO-M03 使用，字段与架构 §7.3 一致）。
+message Hello {
+  string device_name    = 1;
+  string client_name    = 2;  // "fsync"
+  string client_version = 3;  // semver
+  uint32 proto_version  = 4;
+  repeated string capabilities = 5;  // "cdc-v1","zstd","versions"
+}
+
+message FolderConfig {
+  string folder     = 1;  // 同步根的逻辑 ID
+  string label      = 2;
+  uint32 block_mode = 3;  // 0=CDC 1=固定块（能力协商失败时降级）
+  repeated string ignore = 4;
+}
+
+message ClusterConfig {
+  string device_id = 1;  // Base32 56 字符
+  repeated FolderConfig folders = 2;
+  repeated string capabilities = 3;
+}
+
+message Block {
+  int64  offset = 1;
+  int32  size   = 2;
+  bytes  hash   = 3;  // 32B SHA-256
+}
+
+message FileEntry {
+  string  path           = 1;  // 相对路径，'/' 分隔
+  int32   type           = 2;  // 0=file 1=dir 2=symlink
+  int64   size           = 3;
+  int64   mtime_utc      = 4;  // Unix 秒
+  int32   mtime_ns       = 5;
+  bytes   version        = 6;  // VersionVector 编码
+  repeated Block blocks  = 7;
+  bool    deleted        = 8;
+  bool    invalid        = 9;  // 暂不可提供数据
+  uint32  block_size     = 10; // CDC 参数版本，0=整文件单块
+  string  symlink_target = 11;
+  uint64  file_id        = 12; // 发送端 FileId，仅作 move 提示
+}
+
+message IndexMessage {
+  string folder      = 1;
+  bytes  index_id    = 2;
+  uint64 from_seq    = 3;
+  repeated FileEntry entries = 4;
+  uint64 to_seq      = 5;
+  bool   full        = 6;  // true=首次全量快照
+}
+
+message IndexUpdateMessage {
+  string folder   = 1;
+  uint64 seq      = 2;  // 本批最后一条的索引序号
+  repeated FileEntry entries = 3;
+}
+
+message BlockRequest {
+  uint32 id        = 1;
+  string folder    = 2;
+  string path      = 3;
+  int32  block_idx = 4;
+  bytes  hash      = 5;  // 期望 hash，服务端可复用其他文件的同 hash 块
+}
+
+message BlockData {
+  uint32 id          = 1;
+  bytes  hash        = 2;
+  uint32 size        = 3;
+  bytes  data        = 4;
+  bool   last_of_file = 5;
+}
+
+message Progress {
+  string folder      = 1;
+  uint64 bytes_done  = 2;
+  uint64 bytes_total = 3;
+  uint32 files_done  = 4;
+  uint32 files_total = 5;
+}
+
+message Ping {
+  uint64 nonce = 1;
+}
+
+message Close {
+  uint32 code   = 1;  // 与 ErrorCode 数值无关，仅表示连接级原因
+  string reason = 2;
+}

@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    SCAN：把磁盘状态变成 RawEntry。只允许依赖 CORE，不碰索引与网络。
+  -->
+  <PropertyGroup>
+    <RootNamespace>FileSync.Scanner</RootNamespace>
+    <IsPackable>false</IsPackable>
+    <!-- LibraryImport 生成的 glue 代码使用指针。 -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\FileSync.Core\FileSync.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 自检直接覆盖 USN 记录解析与断点原子写（不需要管理员权限）。 -->
+    <InternalsVisibleTo Include="FileSync.Scanner.Tests" />
+  </ItemGroup>
+</Project>

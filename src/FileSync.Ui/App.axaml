@@ -1,0 +1,39 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:FileSync.Ui.Core.ViewModels"
+             xmlns:views="using:FileSync.Ui.Views"
+             x:Class="FileSync.Ui.App"
+             RequestedThemeVariant="Light">
+
+    <!-- 全局样式集中在 Styles.axaml，避免每个 View 各写一份颜色。 -->
+    <Application.Styles>
+        <FluentTheme />
+        <StyleInclude Source="avares://FSync.Desktop/Styles.axaml" />
+    </Application.Styles>
+
+    <!--
+        ViewModel → View 的映射。
+        外壳只放一个 ContentControl，选页面完全由类型决定，
+        导航代码里不会出现 new OverviewView()。
+    -->
+    <Application.DataTemplates>
+        <DataTemplate DataType="{x:Type vm:OverviewViewModel}">
+            <views:OverviewView />
+        </DataTemplate>
+        <DataTemplate DataType="{x:Type vm:FoldersViewModel}">
+            <views:FoldersView />
+        </DataTemplate>
+        <DataTemplate DataType="{x:Type vm:ConflictsViewModel}">
+            <views:ConflictsView />
+        </DataTemplate>
+        <DataTemplate DataType="{x:Type vm:PeersViewModel}">
+            <views:PeersView />
+        </DataTemplate>
+        <DataTemplate DataType="{x:Type vm:ActivityViewModel}">
+            <views:ActivityView />
+        </DataTemplate>
+        <DataTemplate DataType="{x:Type vm:SettingsViewModel}">
+            <views:SettingsView />
+        </DataTemplate>
+    </Application.DataTemplates>
+</Application>

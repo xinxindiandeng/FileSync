@@ -1,0 +1,427 @@
+using System.IO.Pipes;
+using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
+using FileSync.Ipc;
+
+namespace FileSync.Host;
+
+/// <summary>
+/// 命名管道服务端。只做三件事：
+///   1. 接受连接（限定当前用户）；
+///   2. 请求分发与响应；
+///   3. 订阅后的状态推送。
+/// 同步域逻辑全部在 DemoData，本文件不出现任何业务判断。
+/// </summary>
+public sealed class IpcServer(DemoData data, Action? requestShutdown = null)
+{
+    private const int MaxInstances = 4;
+
+    /// <summary>持续接受连接，直到取消。</summary>
+    public async Task RunAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            // CurrentUserOnly 等价于"按当前用户设置 ACL"，避免其他用户连接（§19.1）。
+            var pipe = new NamedPipeServerStream(
+                IpcProtocol.PipeName,
+                PipeDirection.InOut,
+                MaxInstances,
+                PipeTransmissionMode.Byte,
+                PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+
+            try
+            {
+                await pipe.WaitForConnectionAsync(ct).ConfigureAwait(false);
+
+                // 每个连接独立会话；不 await，让接受循环继续接下一个。
+                var session = new Session(pipe, data, requestShutdown);
+                _ = session.RunAsync(ct);
+            }
+            catch (OperationCanceledException)
+            {
+                await pipe.DisposeAsync().ConfigureAwait(false);
+                break;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"接受连接失败：{ex.Message}");
+                await pipe.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <summary>单连接会话：读请求、写响应、按订阅推送。</summary>
+    private sealed class Session(NamedPipeServerStream pipe, DemoData data, Action? requestShutdown)
+    {
+        /// <summary>每连接有界队列上限（§13.6 背压）。</summary>
+        private const int MaxOutbox = 256;
+
+        private readonly SemaphoreSlim _writeGate = new(1, 1);
+        private readonly Queue<Envelope> _outbox = new();
+        private readonly object _outboxGate = new();
+        private readonly SemaphoreSlim _outboxSignal = new(0, int.MaxValue);
+        private volatile bool _subscribed;
+
+        public async Task RunAsync(CancellationToken serverToken)
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(serverToken);
+            var pushTask = PushLoopAsync(linked.Token);
+            var writeTask = WriteLoopAsync(linked.Token);
+
+            try
+            {
+                await ReadLoopAsync(linked.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // 正常退出。
+            }
+            catch (IpcFrameTooLargeException ex)
+            {
+                Console.Error.WriteLine($"断开超限连接：{ex.Message}");
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"会话结束：{ex.Message}");
+            }
+            finally
+            {
+                linked.Cancel();
+                try
+                {
+                    await Task.WhenAll(pushTask, writeTask).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // 推送/写循环的退出异常无需上报。
+                }
+
+                _writeGate.Dispose();
+                _outboxSignal.Dispose();
+                await pipe.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+
+        private async Task ReadLoopAsync(CancellationToken ct)
+        {
+            var reader = new NdjsonReader(pipe);
+
+            while (!ct.IsCancellationRequested)
+            {
+                var line = await reader.ReadLineAsync(IpcProtocol.MaxFrameBytes, ct).ConfigureAwait(false);
+                if (line is null)
+                {
+                    return;
+                }
+
+                if (!NdjsonCodec.TryParse(line, out var request) || request is null)
+                {
+                    continue;
+                }
+
+                // 客户端告别。
+                if (request.Event == "bye")
+                {
+                    return;
+                }
+
+                if (request.Id is not int id || request.Method is null)
+                {
+                    continue;
+                }
+
+                Envelope response;
+                try
+                {
+                    var result = Handle(request);
+                    response = Envelope.Reply(id, result);
+                }
+                catch (DemoException ex)
+                {
+                    response = Envelope.Fail(id, new ErrorDto(ex.Code, "Transient", ex.Message));
+                }
+                catch (Exception ex)
+                {
+                    // 未知错误也必须是合法响应，客户端不能因为一个坏请求卡死。
+                    response = Envelope.Fail(id, new ErrorDto("FS-5001", "Transient", ex.Message));
+                }
+
+                await WriteAsync(response, ct).ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>请求分发。返回值统一为 JsonElement，响应外壳由调用方组装。</summary>
+        private JsonElement Handle(Envelope request)
+        {
+            switch (request.Method)
+            {
+                case IpcProtocol.Methods.Hello:
+                {
+                    var hello = Read(request, IpcJsonContext.Default.HelloRequestDto)
+                                ?? throw new DemoException("FS-5001", "握手参数缺失");
+                    var version = IpcVersion.Negotiate(hello.V, [IpcProtocol.Version]);
+                    if (version is null)
+                    {
+                        throw new DemoException("FS-4003", "界面与服务版本不兼容");
+                    }
+
+                    return D(new HelloResultDto(version.Value, "fsyncd/0.1.0-demo", IpcProtocol.AllCaps),
+                        IpcJsonContext.Default.HelloResultDto);
+                }
+
+                case IpcProtocol.Methods.StatusGet:
+                    return D(data.Status(), IpcJsonContext.Default.StatusDto);
+
+                case IpcProtocol.Methods.FoldersList:
+                    return D(data.Folders(), IpcJsonContext.Default.FolderDtoArray);
+
+                case IpcProtocol.Methods.FoldersGet:
+                {
+                    var body = FolderRef(request);
+                    return D(data.Folder(body.Id), IpcJsonContext.Default.FolderDetailDto);
+                }
+
+                case IpcProtocol.Methods.FoldersFailures:
+                {
+                    var body = FolderRef(request);
+                    return D(data.Failures(body.Id), IpcJsonContext.Default.PageDtoFailureDto);
+                }
+
+                case IpcProtocol.Methods.FoldersPause:
+                    return D(data.Pause(FolderRef(request).Id), IpcJsonContext.Default.CommandResultDto);
+
+                case IpcProtocol.Methods.FoldersResume:
+                    return D(data.Resume(FolderRef(request).Id), IpcJsonContext.Default.CommandResultDto);
+
+                case IpcProtocol.Methods.FoldersRescan:
+                    return D(data.Rescan(FolderRef(request).Id), IpcJsonContext.Default.CommandResultDto);
+
+                case IpcProtocol.Methods.ConflictsList:
+                    return D(data.Conflicts(), IpcJsonContext.Default.ConflictDtoArray);
+
+                case IpcProtocol.Methods.ConflictsExplain:
+                {
+                    var body = Read(request, IpcJsonContext.Default.ConflictResolveDto)
+                               ?? throw new DemoException("FS-5001", "参数缺失");
+                    return D(data.Explain(body.Id), IpcJsonContext.Default.ConflictExplainDto);
+                }
+
+                case IpcProtocol.Methods.ConflictsResolve:
+                {
+                    var body = Read(request, IpcJsonContext.Default.ConflictResolveDto)
+                               ?? throw new DemoException("FS-5001", "参数缺失");
+                    return D(data.ResolveConflict(body), IpcJsonContext.Default.CommandResultDto);
+                }
+
+                case IpcProtocol.Methods.PeersList:
+                    return D(data.Peers(), IpcJsonContext.Default.PeerDtoArray);
+
+                case IpcProtocol.Methods.PeersAdd:
+                {
+                    var body = Read(request, IpcJsonContext.Default.PeerAddDto)
+                               ?? throw new DemoException("FS-5001", "参数缺失");
+                    return D(data.AddPeer(body), IpcJsonContext.Default.CommandResultDto);
+                }
+
+                case IpcProtocol.Methods.PeersRemove:
+                {
+                    var body = Read(request, IpcJsonContext.Default.PeerRemoveDto)
+                               ?? throw new DemoException("FS-5001", "参数缺失");
+                    return D(data.RemovePeer(body), IpcJsonContext.Default.CommandResultDto);
+                }
+
+                case IpcProtocol.Methods.EventsQuery:
+                {
+                    var body = Read(request, IpcJsonContext.Default.EventQueryDto)
+                               ?? new EventQueryDto(null, null, null, 200);
+                    return D(data.Events(body), IpcJsonContext.Default.PageDtoEventDto);
+                }
+
+                case IpcProtocol.Methods.SettingsGet:
+                    return D(data.Settings(), IpcJsonContext.Default.SettingsDto);
+
+                case IpcProtocol.Methods.SettingsUpdate:
+                {
+                    var body = Read(request, IpcJsonContext.Default.SettingsPatchDto)
+                               ?? throw new DemoException("FS-5001", "参数缺失");
+                    return D(data.UpdateSettings(body), IpcJsonContext.Default.SettingsUpdateResultDto);
+                }
+
+                case IpcProtocol.Methods.DiagnosticsBundle:
+                    return D(data.ExportDiagnostics(), IpcJsonContext.Default.DiagnosticsResultDto);
+
+                case IpcProtocol.Methods.DaemonShutdown:
+                    // 先回执再退出：客户端需要"已受理"的确定回答，而不是靠管道断开去猜。
+                    requestShutdown?.Invoke();
+                    return D(new CommandResultDto(true, "服务正在停止"), IpcJsonContext.Default.CommandResultDto);
+
+                case IpcProtocol.Methods.Subscribe:
+                {
+                    var body = Read(request, IpcJsonContext.Default.SubscribeDto)
+                               ?? new SubscribeDto([], 0);
+                    _subscribed = true;
+                    ReplayEvents(body.Since);
+                    return D(new CommandResultDto(true, null), IpcJsonContext.Default.CommandResultDto);
+                }
+
+                default:
+                    throw new DemoException("FS-4004", $"未知方法 {request.Method}");
+            }
+        }
+
+        /// <summary>订阅后补发客户端错过的事件，与实时推送走同一路径。</summary>
+        private void ReplayEvents(long since)
+        {
+            var page = data.Events(new EventQueryDto(since, null, null, 200));
+            foreach (var item in page.Items.OrderBy(e => e.Seq))
+            {
+                EnqueuePush(IpcProtocol.Events.EventNew, item.Seq, D(item, IpcJsonContext.Default.EventDto));
+            }
+        }
+
+        /// <summary>每秒推进模拟状态并推送。只入队，不被慢客户端拖住。</summary>
+        private async Task PushLoopAsync(CancellationToken ct)
+        {
+            try
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    await Task.Delay(1000, ct).ConfigureAwait(false);
+                    if (!_subscribed)
+                    {
+                        continue;
+                    }
+
+                    var tick = data.Tick();
+                    foreach (var item in tick.NewEvents)
+                    {
+                        EnqueuePush(IpcProtocol.Events.EventNew, item.Seq,
+                            D(item, IpcJsonContext.Default.EventDto));
+                    }
+
+                    EnqueuePush(IpcProtocol.Events.Status, data.NextSeq(),
+                        D(data.Status(), IpcJsonContext.Default.StatusDto));
+
+                    foreach (var folder in data.Folders())
+                    {
+                        // 进度可以丢：下一拍就有更新的值（§13.6 背压）。
+                        EnqueuePush(IpcProtocol.Events.FolderProgress, data.NextSeq(),
+                            D(folder, IpcJsonContext.Default.FolderDto));
+                    }
+
+                    if (tick.ConflictsChanged)
+                    {
+                        EnqueuePush(IpcProtocol.Events.ConflictsChanged, data.NextSeq(),
+                            D(tick.Conflicts, IpcJsonContext.Default.ConflictDtoArray));
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // 正常退出。
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"推送终止：{ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// 唯一的写循环。推送和响应都从这里出去，避免两个任务同时抢管道。
+        /// 队列满时优先丢 <c>folder.progress</c>，事件一条都不丢。
+        /// </summary>
+        private async Task WriteLoopAsync(CancellationToken ct)
+        {
+            try
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    // 必须真异步等待：同步阻塞会让调用方（RunAsync）卡在这里，
+                    // 读循环永远启动不了，握手直接超时。
+                    await _outboxSignal.WaitAsync(TimeSpan.FromMilliseconds(500), ct).ConfigureAwait(false);
+
+                    Envelope? next = null;
+                    lock (_outboxGate)
+                    {
+                        if (_outbox.Count > 0)
+                        {
+                            next = _outbox.Dequeue();
+                        }
+                    }
+
+                    if (next is null)
+                    {
+                        continue;
+                    }
+
+                    await WriteAsync(next, ct).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // 正常退出。
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"写入终止：{ex.Message}");
+            }
+        }
+
+        private void EnqueuePush(string name, long seq, JsonElement payload) =>
+            Enqueue(Envelope.Push(name, seq, payload));
+
+        private void Enqueue(Envelope envelope)
+        {
+            lock (_outboxGate)
+            {
+                if (_outbox.Count >= MaxOutbox)
+                {
+                    if (envelope.Event == IpcProtocol.Events.FolderProgress)
+                    {
+                        return;
+                    }
+
+                    DropOldestProgressLocked();
+
+                    // ponytail: 队列里全是事件时宁可超出上限也不丢；
+                    // 真遇到事件洪水再改成"按 seq 合并同源事件"。
+                }
+
+                _outbox.Enqueue(envelope);
+            }
+
+            // 队列里可能刚被挤掉过进度帧，信号量允许"多醒一次"，写循环会自行跳过空队列。
+            _outboxSignal.Release();
+        }
+
+        /// <summary>把最老的进度帧挤出去，给必须送达的事件让位。</summary>
+        private void DropOldestProgressLocked()
+        {
+            if (!_outbox.Any(e => e.Event == IpcProtocol.Events.FolderProgress))
+            {
+                return;
+            }
+
+            var kept = _outbox.Where(e => e.Event != IpcProtocol.Events.FolderProgress).ToArray();
+            _outbox.Clear();
+            foreach (var item in kept)
+            {
+                _outbox.Enqueue(item);
+            }
+        }
+
+        private Task WriteAsync(Envelope envelope, CancellationToken ct) =>
+            NdjsonCodec.WriteAsync(pipe, envelope, _writeGate, ct).AsTask();
+
+        private static FolderRefDto FolderRef(Envelope request) =>
+            Read(request, IpcJsonContext.Default.FolderRefDto)
+            ?? throw new DemoException("FS-5001", "文件夹参数缺失");
+
+        private static T? Read<T>(Envelope request, JsonTypeInfo<T> info)
+            where T : class =>
+            request.Params is null ? null : NdjsonCodec.FromElement(request.Params.Value, info);
+
+        private static JsonElement D<T>(T value, JsonTypeInfo<T> info) =>
+            JsonSerializer.SerializeToElement(value, info);
+    }
+}

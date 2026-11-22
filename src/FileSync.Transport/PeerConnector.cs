@@ -1,0 +1,239 @@
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
+using FileSync.Core;
+using FileSync.Protocol;
+using FileSync.Protocol.Wire;
+using Google.Protobuf;
+
+namespace FileSync.Transport;
+
+/// <summary>拨号/接受的预期失败（TRAN-M02）。失败不抛异常。</summary>
+public enum ConnectOutcome
+{
+    Connected,
+    Timeout,
+    Refused,
+    IdentityMismatch,
+    ProtocolMismatch,
+    Cancelled,
+}
+
+/// <summary>连接结果：失败时 <see cref="Connection"/> 为 null，<see cref="Outcome"/> 说明原因。</summary>
+public readonly record struct ConnectResult(ConnectOutcome Outcome, PeerConnection? Connection)
+{
+    public bool IsConnected => Connection is not null;
+}
+
+/// <summary>
+/// 拨号与接受（TRAN-M02）。谁拨号由 DeviceId 较小方决定（架构 §7.4），这里只提供动作。
+/// 监听端口默认 22000；测试传 <c>0</c> 拿系统分配端口。
+/// </summary>
+public sealed class PeerConnector : IDisposable
+{
+    public const int DefaultPort = 22000;
+
+    /// <summary>拨号总超时（TCP 连接 + TLS + Hello）。</summary>
+    public static readonly TimeSpan DialTimeout = TimeSpan.FromSeconds(10);
+
+    private readonly DeviceIdentity _identity;
+    private readonly Hello _localHello;
+    private readonly TcpListener _listener;
+
+    public PeerConnector(
+        DeviceIdentity identity,
+        CapabilitySet capabilities,
+        IPEndPoint? listen = null,
+        string? deviceName = null)
+        : this(identity, BuildHello(identity, capabilities, deviceName), listen)
+    {
+    }
+
+    /// <summary>测试用：自定义 Hello（覆盖协议版本不兼容）。</summary>
+    internal PeerConnector(DeviceIdentity identity, Hello localHello, IPEndPoint? listen)
+    {
+        ArgumentNullException.ThrowIfNull(identity);
+        ArgumentNullException.ThrowIfNull(localHello);
+
+        _identity = identity;
+        _localHello = localHello;
+        _listener = new TcpListener(listen ?? new IPEndPoint(IPAddress.Any, DefaultPort));
+        _listener.Start();
+    }
+
+    public IPEndPoint ListenEndPoint => (IPEndPoint)_listener.LocalEndpoint;
+
+    public int Port => ListenEndPoint.Port;
+
+    /// <summary>
+    /// 拨号并完成 TLS（固定 <paramref name="expected"/> 指纹）+ Hello 握手。
+    /// 失败返回 <see cref="ConnectOutcome"/>，不抛。
+    /// </summary>
+    public async ValueTask<ConnectResult> DialAsync(IPEndPoint endpoint, DeviceId expected, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(DialTimeout);
+
+        var tcp = new TcpClient();
+        PeerConnection? connection = null;
+
+        try
+        {
+            await tcp.ConnectAsync(endpoint, deadline.Token).ConfigureAwait(false);
+
+            var ssl = new SslStream(
+                tcp.GetStream(),
+                leaveInnerStreamOpen: false,
+                PinnedValidator.CreateCallback(expected));
+
+            await ssl.AuthenticateAsClientAsync(
+                new SslClientAuthenticationOptions
+                {
+                    TargetHost = "fsync",
+                    EnabledSslProtocols = SslProtocols.Tls13,
+                    ClientCertificates = new X509CertificateCollection { _identity.Certificate },
+                },
+                deadline.Token).ConfigureAwait(false);
+
+            // 校验回调已固定指纹；这里再取一次是为了拿到可展示的 PeerId，也防回调被绕过。
+            if (ssl.RemoteCertificate is not X509Certificate2 remote
+                || DeviceIdentity.DeriveDeviceId(remote) != expected)
+            {
+                ssl.Dispose();
+                return Fail(ConnectOutcome.IdentityMismatch);
+            }
+
+            connection = new PeerConnection(ssl, tcp, expected);
+            var outcome = await connection.HandshakeAsync(_localHello, deadline.Token).ConfigureAwait(false);
+            if (outcome != ConnectOutcome.Connected)
+            {
+                await connection.DisposeAsync().ConfigureAwait(false);
+                return Fail(outcome);
+            }
+
+            return new ConnectResult(ConnectOutcome.Connected, connection);
+        }
+        catch (Exception ex) when (IsTransportFailure(ex))
+        {
+            if (connection is not null)
+            {
+                await connection.DisposeAsync().ConfigureAwait(false);
+            }
+            else
+            {
+                tcp.Dispose();
+            }
+
+            return Fail(MapFailure(ex, ct.IsCancellationRequested));
+        }
+    }
+
+    /// <summary>
+    /// 接受一条入站连接。<paramref name="isTrusted"/> 为 null 表示任意对端证书都接受，
+    /// 由调用方在拿到 <see cref="PeerConnection.PeerId"/> 后自行决定去留；传入谓词则在 TLS 回调内拒绝。
+    /// </summary>
+    public async ValueTask<ConnectResult> AcceptAsync(Func<DeviceId, bool>? isTrusted, CancellationToken ct)
+    {
+        TcpClient tcp;
+        try
+        {
+            tcp = await _listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or SocketException)
+        {
+            return Fail(ConnectOutcome.Cancelled);
+        }
+
+        PeerConnection? connection = null;
+
+        try
+        {
+            var ssl = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false);
+
+            await ssl.AuthenticateAsServerAsync(
+                new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = _identity.Certificate,
+                    ClientCertificateRequired = true,
+                    EnabledSslProtocols = SslProtocols.Tls13,
+                    RemoteCertificateValidationCallback = (_, certificate, _, _) =>
+                        certificate is X509Certificate2 cert
+                        && (isTrusted is null || isTrusted(DeviceIdentity.DeriveDeviceId(cert))),
+                },
+                ct).ConfigureAwait(false);
+
+            if (ssl.RemoteCertificate is not X509Certificate2 remote)
+            {
+                ssl.Dispose();
+                return Fail(ConnectOutcome.IdentityMismatch);
+            }
+
+            var peerId = DeviceIdentity.DeriveDeviceId(remote);
+            connection = new PeerConnection(ssl, tcp, peerId);
+
+            var outcome = await connection.HandshakeAsync(_localHello, ct).ConfigureAwait(false);
+            if (outcome != ConnectOutcome.Connected)
+            {
+                await connection.DisposeAsync().ConfigureAwait(false);
+                return Fail(outcome);
+            }
+
+            return new ConnectResult(ConnectOutcome.Connected, connection);
+        }
+        catch (Exception ex) when (IsTransportFailure(ex))
+        {
+            if (connection is not null)
+            {
+                await connection.DisposeAsync().ConfigureAwait(false);
+            }
+            else
+            {
+                tcp.Dispose();
+            }
+
+            return Fail(MapFailure(ex, ct.IsCancellationRequested));
+        }
+    }
+
+    public void Dispose() => _listener.Stop();
+
+    private static ConnectResult Fail(ConnectOutcome outcome) => new(outcome, null);
+
+    /// <summary>TLS/握手阶段可能出现的可预期失败；其余异常照常上抛。</summary>
+    private static bool IsTransportFailure(Exception ex) =>
+        ex is IOException
+            or SocketException
+            or AuthenticationException
+            or OperationCanceledException
+            or InvalidProtocolBufferException;
+
+    private static ConnectOutcome MapFailure(Exception ex, bool cancelled) => ex switch
+    {
+        OperationCanceledException => cancelled ? ConnectOutcome.Cancelled : ConnectOutcome.Timeout,
+        SocketException => ConnectOutcome.Refused,
+        AuthenticationException => ConnectOutcome.IdentityMismatch,
+        InvalidProtocolBufferException => ConnectOutcome.ProtocolMismatch,
+        _ => ConnectOutcome.IdentityMismatch,
+    };
+
+    private static Hello BuildHello(DeviceIdentity identity, CapabilitySet capabilities, string? deviceName)
+    {
+        ArgumentNullException.ThrowIfNull(identity);
+        ArgumentNullException.ThrowIfNull(capabilities);
+
+        var hello = new Hello
+        {
+            DeviceName = deviceName ?? identity.DisplayId,
+            ClientName = "fsync",
+            ClientVersion = "0.0.1",
+            ProtoVersion = FrameWriter.Version,
+        };
+
+        hello.Capabilities.AddRange(capabilities.ToTokens());
+        return hello;
+    }
+}

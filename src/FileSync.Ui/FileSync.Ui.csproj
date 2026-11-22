@@ -1,0 +1,86 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    视图层：Avalonia 12 + TKCode.Arc。
+    依赖方向（docs/开发文档.md §13.4）：UI → Ui.Core → Ipc，绝不反向，
+    也绝不引用 Storage / Engine / Scanner / Transport / Protocol。
+  -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <RootNamespace>FileSync.Ui</RootNamespace>
+    <AssemblyName>FSync.Desktop</AssemblyName>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+    <!-- Debug 保留热重载；Release 才走 AOT（docs/UI设计文档.md §2.5）。 -->
+    <PublishAot Condition="'$(Configuration)' == 'Release'">true</PublishAot>
+    <OptimizationPreference Condition="'$(Configuration)' == 'Release'">Size</OptimizationPreference>
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <!-- Release 产物不带 pdb：AOT 的 pdb 有 130 MB，会把安装包撑大三倍。 -->
+    <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <AvaloniaResource Include="Assets/**" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="12.1.6" />
+    <PackageReference Include="Avalonia.Desktop" Version="12.1.6" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.1.6" />
+    <PackageReference Include="Avalonia.Fonts.Inter" Version="12.1.6" />
+    <PackageReference Include="TKCode.Arc" Version="1.3.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\FileSync.Ui.Core\FileSync.Ui.Core.csproj" />
+  </ItemGroup>
+
+  <!--
+    开发期把演示 daemon 复制到 UI 输出目录，首次启动时可自动拉起服务。
+
+    ⚠ 这里**不能**用 ProjectReference（哪怕 ReferenceOutputAssembly=false）：
+    UI 在 Release 下是 self-contained + AOT，而 Host 是普通框架依赖 exe，
+    NETSDK 会直接判死：
+        error NETSDK1150: 非自包含可执行文件不能由自包含可执行文件引用
+    改用 <MSBuild> 任务显式驱动 Host 的 Build，顺序有了、项目引用却没有，
+    AOT 发布因此不再经过 NETSDK1150 的检查（审计 P0-3）。
+    RemoveProperties 是必须的：否则 publish UI 时全局的 RuntimeIdentifier/SelfContained/OutDir
+    会被继承到 Host，产物落到 bin/<cfg>/net11.0/win-x64/，复制路径就落空。
+  -->
+  <Target Name="BuildDemoDaemon" BeforeTargets="Build" Condition="'$(DesignTimeBuild)' != 'true'">
+    <MSBuild Projects="$(MSBuildThisFileDirectory)..\FileSync.Host\FileSync.Host.csproj"
+             Targets="Build"
+             Properties="Configuration=$(Configuration)"
+             RemoveProperties="RuntimeIdentifier;SelfContained;PublishAot;PublishDir;OutDir;OutputPath;IntermediateOutputPath;BaseIntermediateOutputPath" />
+  </Target>
+
+  <Target Name="CopyDemoDaemon" AfterTargets="Build" DependsOnTargets="BuildDemoDaemon"
+          Condition="'$(Configuration)' == 'Debug'">
+    <ItemGroup>
+      <DemoDaemonFiles Include="$(MSBuildThisFileDirectory)..\FileSync.Host\bin\$(Configuration)\net11.0\FileSync.Host.*" />
+    </ItemGroup>
+    <Warning Text="未找到演示 daemon 产物，UI 将无法自动拉起服务：@(DemoDaemonFiles)"
+             Condition="'@(DemoDaemonFiles)' == ''" />
+    <Copy SourceFiles="@(DemoDaemonFiles)"
+          DestinationFolder="$(OutDir)"
+          SkipUnchangedFiles="true"
+          ContinueOnError="true" />
+  </Target>
+
+  <!--
+    Release 不打包 daemon：daemon 是独立 AOT 产物（out-aot-host / 安装目录），
+    由安装器放到 %ProgramFiles%\FSync\，UI 运行时按 DaemonLauncher 的候选路径查找。
+    这样 UI 的 AOT 单文件承诺不会被一个框架依赖的 exe 破坏（审计 P0-3 的后续约束）。
+  -->
+
+  <!--
+    AOT 会输出 130 MB 的 pdb；SkiaSharp / HarfBuzz 的 NuGet 包也自带 pb。
+    它们对最终用户零价值，却让产物从 50 MB 膨胀到 276 MB，全删。
+    DebugType=none 单独不够：ILLink 在 AOT 阶段仍会写一份。
+  -->
+  <Target Name="TrimPublishSymbols" AfterTargets="Publish">
+    <ItemGroup>
+      <PublishSymbols Include="$(PublishDir)*.pdb" />
+    </ItemGroup>
+    <Delete Files="@(PublishSymbols)" />
+  </Target>
+</Project>

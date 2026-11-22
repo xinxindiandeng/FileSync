@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Core 的自检：不引入测试框架，评审者打开就能跑。
+    覆盖"纯函数 + 值对象"——这类逻辑不该靠手点验证。
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>FileSync.Core.Tests</RootNamespace>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\FileSync.Core\FileSync.Core.csproj" />
+  </ItemGroup>
+</Project>

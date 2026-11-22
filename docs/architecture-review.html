@@ -1,0 +1,483 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FSync 架构评审 · v0.2.1</title>
+<style>
+  :root{
+    --bg:#ffffff; --bg-soft:#f7f8fa; --bg-card:#ffffff;
+    --ink:#14161a; --ink-2:#3f4550; --ink-3:#6b7280;
+    --line:#e5e7eb; --line-2:#d1d5db;
+    --blue:#2563eb; --blue-soft:#eff5ff;
+    --green:#15803d; --green-soft:#f0fdf4;
+    --amber:#b45309; --amber-soft:#fffbeb;
+    --red:#b91c1c; --red-soft:#fef2f2;
+    --mono:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",Menlo,monospace;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0; background:var(--bg); color:var(--ink);
+    font:15px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;
+    -webkit-font-smoothing:antialiased;
+  }
+  .wrap{max-width:1120px;margin:0 auto;padding:48px 28px 80px}
+  header.top{border-bottom:1px solid var(--line);padding-bottom:28px;margin-bottom:36px}
+  .kicker{font:600 12px/1 var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--ink-3);margin-bottom:14px}
+  h1{font-size:34px;line-height:1.25;margin:0 0 12px;letter-spacing:-.02em;font-weight:700}
+  .sub{color:var(--ink-2);font-size:16px;max-width:760px;margin:0 0 20px}
+  .badges{display:flex;flex-wrap:wrap;gap:8px}
+  .badge{
+    font:600 12px/1 var(--mono);padding:7px 10px;border-radius:6px;
+    background:var(--bg-soft);border:1px solid var(--line);color:var(--ink-2)
+  }
+  .badge.b{background:var(--blue-soft);border-color:#bfdbfe;color:#1d4ed8}
+  .badge.g{background:var(--green-soft);border-color:#bbf7d0;color:var(--green)}
+  .badge.a{background:var(--amber-soft);border-color:#fde68a;color:var(--amber)}
+
+  section{margin:0 0 52px}
+  h2{font-size:20px;margin:0 0 6px;letter-spacing:-.01em;display:flex;align-items:baseline;gap:10px}
+  h2 .n{font:600 12px/1 var(--mono);color:var(--blue);background:var(--blue-soft);border:1px solid #dbeafe;padding:5px 7px;border-radius:5px}
+  .lede{color:var(--ink-3);font-size:14px;margin:0 0 22px}
+
+  /* 目标指标 */
+  .metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));gap:12px}
+  .metric{border:1px solid var(--line);border-radius:10px;padding:14px 16px;background:var(--bg-card)}
+  .metric .v{font:700 22px/1.2 var(--mono);letter-spacing:-.02em}
+  .metric .k{font-size:12px;color:var(--ink-3);margin-top:6px}
+  .metric .c{font-size:11px;color:var(--ink-3);margin-top:2px;font-family:var(--mono)}
+
+  /* 架构图 */
+  .arch{display:grid;grid-template-columns:1fr 110px 1fr;gap:0;align-items:stretch}
+  .node{
+    border:1px solid var(--line-2);border-radius:12px;overflow:hidden;background:var(--bg-card);
+    box-shadow:0 1px 2px rgba(16,24,40,.04)
+  }
+  .node-h{
+    padding:9px 14px;background:var(--bg-soft);border-bottom:1px solid var(--line);
+    font:600 12px/1.4 var(--mono);color:var(--ink-2);display:flex;justify-content:space-between
+  }
+  .node-h em{font-style:normal;color:var(--ink-3);font-weight:400}
+  .layer{
+    padding:8px 14px;border-bottom:1px solid #f1f2f4;display:flex;justify-content:space-between;
+    align-items:baseline;gap:12px
+  }
+  .layer:last-child{border-bottom:0}
+  .layer b{font:600 13px/1.5 var(--mono);color:var(--ink)}
+  .layer span{font-size:12px;color:var(--ink-3);text-align:right}
+  .layer.core{background:#fcfcfd}
+  .layer.core b{color:var(--blue)}
+
+  .link{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px}
+  .link .lbl{font:600 10px/1.3 var(--mono);color:var(--ink-3);text-align:center}
+  .arrow{width:100%;height:1px;background:var(--line-2);position:relative}
+  .arrow::after{content:"";position:absolute;right:-1px;top:-3px;width:0;height:0;
+    border-left:7px solid var(--line-2);border-top:4px solid transparent;border-bottom:4px solid transparent}
+  .arrow::before{content:"";position:absolute;left:-1px;top:-3px;width:0;height:0;
+    border-right:7px solid var(--line-2);border-top:4px solid transparent;border-bottom:4px solid transparent}
+
+  /* 数据流 */
+  .flow{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;align-items:stretch}
+  .step{position:relative;border:1px solid var(--line);border-radius:9px;padding:12px 10px;background:var(--bg-card)}
+  .step .idx{font:700 10px/1 var(--mono);color:var(--blue);margin-bottom:7px}
+  .step .t{font-weight:600;font-size:13px;line-height:1.4;margin-bottom:5px}
+  .step .d{font-size:11.5px;color:var(--ink-3);line-height:1.5}
+
+  /* 表格 */
+  table{width:100%;border-collapse:collapse;font-size:13.5px;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+  th,td{text-align:left;padding:10px 13px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{background:var(--bg-soft);font-weight:600;font-size:12px;letter-spacing:.02em;color:var(--ink-2)}
+  tr:last-child td{border-bottom:0}
+  td code{font-family:var(--mono);font-size:12px;background:var(--bg-soft);padding:1px 5px;border-radius:4px;border:1px solid var(--line)}
+  .ok{color:var(--green);font-weight:600}
+  .warn{color:var(--amber);font-weight:600}
+  .no{color:var(--red);font-weight:600}
+
+  /* AOT 三栏 */
+  .three{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+  .col{border:1px solid var(--line);border-radius:10px;overflow:hidden}
+  .col-h{padding:9px 13px;font:600 12px/1.4 var(--mono);border-bottom:1px solid var(--line)}
+  .col.green .col-h{background:var(--green-soft);color:var(--green);border-bottom-color:#bbf7d0}
+  .col.amber .col-h{background:var(--amber-soft);color:var(--amber);border-bottom-color:#fde68a}
+  .col.red .col-h{background:var(--red-soft);color:var(--red);border-bottom-color:#fecaca}
+  .col ul{list-style:none;margin:0;padding:10px 13px}
+  .col li{font-size:12.5px;padding:4px 0;color:var(--ink-2);font-family:var(--mono)}
+  .col li::before{content:"·";margin-right:7px;color:var(--ink-3)}
+
+  /* 里程碑 */
+  .mile{position:relative;padding-left:26px}
+  .mile::before{content:"";position:absolute;left:6px;top:8px;bottom:8px;width:1px;background:var(--line-2)}
+  .m{position:relative;padding:11px 0 11px 0;border-bottom:1px dashed var(--line)}
+  .m:last-child{border-bottom:0}
+  .m::before{content:"";position:absolute;left:-24px;top:17px;width:9px;height:9px;border-radius:50%;
+    background:var(--bg);border:2px solid var(--line-2)}
+  .m.now::before{border-color:var(--blue);background:var(--blue)}
+  .m-h{display:flex;flex-wrap:wrap;align-items:baseline;gap:10px}
+  .m-h b{font:600 13px/1.4 var(--mono)}
+  .m-h .cost{margin-left:auto;font:600 12px/1 var(--mono);color:var(--ink-3)}
+  .m-d{font-size:13px;color:var(--ink-2);margin-top:3px}
+  .m-g{font-size:12px;color:var(--ink-3);margin-top:3px}
+
+  /* 决策卡 */
+  .dec{border:1px solid var(--line);border-radius:11px;padding:15px 17px;background:var(--bg-card);
+    display:flex;flex-direction:column}
+  .dec-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px;align-items:stretch}
+  .dec-h{display:flex;align-items:baseline;gap:9px;margin-bottom:6px}
+  .dec-h .id{font:700 10px/1 var(--mono);color:#fff;background:var(--ink);padding:4px 5px;border-radius:4px;white-space:nowrap}
+  .dec-h .t{font-weight:600;font-size:14.5px}
+  .dec-h .acc{margin-left:auto;font:600 9.5px/1 var(--mono);color:var(--green);background:var(--green-soft);
+    border:1px solid #bbf7d0;padding:3px 5px;border-radius:4px;letter-spacing:.04em;white-space:nowrap}
+  .dec-h .acc.d{color:var(--amber);background:var(--amber-soft);border-color:#fde68a}
+  .dec-q{font-size:12.5px;color:var(--ink-3);margin-bottom:9px}
+  .rec{display:flex;gap:8px;align-items:flex-start;font-size:13px;background:var(--blue-soft);border:1px solid #dbeafe;
+    border-radius:7px;padding:8px 10px;color:#1e3a8a}
+  .rec b{font-weight:700;flex:0 0 auto;white-space:nowrap}
+  .rec span{min-width:0}
+  .alt{font-size:12px;color:var(--ink-3);margin-top:auto;padding-top:9px}
+
+  /* 检查清单 */
+  .check{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px}
+  .ck{display:flex;gap:10px;align-items:flex-start;border:1px solid var(--line);border-radius:8px;padding:11px 13px;
+    font-size:13px;background:var(--bg-card);cursor:pointer;user-select:none}
+  .ck:hover{border-color:var(--line-2)}
+  .ck input{margin-top:3px;accent-color:var(--blue)}
+  .ck span{color:var(--ink-2)}
+
+  .note{border-left:2px solid var(--blue);padding:2px 0 2px 14px;color:var(--ink-2);font-size:13.5px;background:linear-gradient(90deg,var(--blue-soft),transparent 70%)}
+  footer{border-top:1px solid var(--line);padding-top:20px;color:var(--ink-3);font-size:12.5px}
+  @media (max-width:860px){
+    .arch{grid-template-columns:1fr;gap:14px}
+    .link{flex-direction:row;height:34px}
+    .arrow{width:1px;height:100%}
+    .arrow::after,.arrow::before{display:none}
+    .flow{grid-template-columns:repeat(2,1fr)}
+    .three{grid-template-columns:1fr}
+    h1{font-size:27px}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="top">
+  <div class="kicker">Architecture Baseline · v0.2</div>
+  <h1>FSync — 以 Native AOT 为第一约束的文件同步系统</h1>
+  <p class="sub">
+    无中心、双向、块级增量。骨架取自 Syncthing（版本向量 / 块索引交换 / 冲突双保留），
+    分块取自 Seafile（CDC），恢复模型取自 Nextcloud（本地 journal），
+    并用 Windows USN Journal 补齐开源实现在大目录上的短板。
+    <strong>8 项决策已冻结，可直接进入 M0。</strong>
+  </p>
+  <div class="badges">
+    <span class="badge g">决策已冻结 · 8/8 Accepted</span>
+    <span class="badge b">net11.0 · C# 15</span>
+    <span class="badge a">.NET 11 = STS（2028-11 EOL）</span>
+    <span class="badge">Native AOT · 单文件 ≤ 30 MB</span>
+    <span class="badge">首发 Windows x64 / arm64</span>
+    <span class="badge">v0.2 · 2026-11-22</span>
+  </div>
+</header>
+
+<section>
+  <h2><span class="n">01</span>可验收的目标（不是宣传语）</h2>
+  <p class="lede">以下数值是 M6 阶段逐项实测的对象；不达标就如实下调并在文档留痕，不改口径。</p>
+  <div class="metrics">
+    <div class="metric"><div class="v">≤ 8 min</div><div class="k">100 万文件首次扫描</div><div class="c">500 GB · NVMe · 8 线程</div></div>
+    <div class="metric"><div class="v">≤ 2 s</div><div class="k">变更端到端可见（p95）</div><div class="c">同 LAN · 1 Gbps</div></div>
+    <div class="metric"><div class="v">≤ 1.5 MB</div><div class="k">2 GB 文件中插 64 KB 的传输量</div><div class="c">CDC 分块的直接收益</div></div>
+    <div class="metric"><div class="v">≤ 400 MB</div><div class="k">100 万文件索引后常驻内存</div><div class="c">空闲 ≤ 120 MB</div></div>
+    <div class="metric"><div class="v">≤ 30 MB</div><div class="k">单文件 AOT 分发包</div><div class="c">含 SQLite 原生库</div></div>
+    <div class="metric"><div class="v">0</div><div class="k">半写文件 / 数据损坏</div><div class="c">任意时刻断电可自愈</div></div>
+  </div>
+</section>
+
+<section>
+  <h2><span class="n">02</span>总体结构</h2>
+  <p class="lede">单个 AOT 二进制承载三种入口；七层严格单向依赖，<code>Core</code> 零外部依赖，决策与 I/O 分离。</p>
+
+  <div class="arch">
+    <div class="node">
+      <div class="node-h"><span>设备 A · fsync.exe</span><em>AOT</em></div>
+      <div class="layer"><b>Host</b><span>组合根 / 生命周期 / IPC / Web UI</span></div>
+      <div class="layer"><b>Engine</b><span>状态机 · 需求计算 · 冲突 · journal</span></div>
+      <div class="layer"><b>Transport</b><span>mTLS · 连接 · 块流水线 · 背压</span></div>
+      <div class="layer"><b>Protocol</b><span>16B 帧 · protobuf 消息</span></div>
+      <div class="layer"><b>Scanner</b><span>USN Journal · FSW · 全量遍历</span></div>
+      <div class="layer"><b>Storage</b><span>SQLite 索引 · 原子写 · 版本库</span></div>
+      <div class="layer core"><b>Core</b><span>版本向量 · CDC · 路径防护</span></div>
+    </div>
+
+    <div class="link">
+      <div class="lbl">mTLS 1.3</div>
+      <div class="arrow"></div>
+      <div class="lbl">TCP 22000</div>
+      <div class="arrow"></div>
+      <div class="lbl">索引 ⇄ 块</div>
+    </div>
+
+    <div class="node">
+      <div class="node-h"><span>设备 B · fsync.exe</span><em>AOT</em></div>
+      <div class="layer"><b>Host</b><span>组合根 / 生命周期 / IPC / Web UI</span></div>
+      <div class="layer"><b>Engine</b><span>状态机 · 需求计算 · 冲突 · journal</span></div>
+      <div class="layer"><b>Transport</b><span>mTLS · 连接 · 块流水线 · 背压</span></div>
+      <div class="layer"><b>Protocol</b><span>16B 帧 · protobuf 消息</span></div>
+      <div class="layer"><b>Scanner</b><span>USN Journal · FSW · 全量遍历</span></div>
+      <div class="layer"><b>Storage</b><span>SQLite 索引 · 原子写 · 版本库</span></div>
+      <div class="layer core"><b>Core</b><span>版本向量 · CDC · 路径防护</span></div>
+    </div>
+  </div>
+
+  <p class="note" style="margin-top:18px">
+    没有 GUI 进程：GUI 框架在 AOT 下要么不支持（WPF），要么体积翻倍（Avalonia +40~60 MB）。
+    状态与操作走 <code>fsync status</code> / <code>fsync ui --port 8384</code>（127.0.0.1 only）。
+  </p>
+</section>
+
+<section>
+  <h2><span class="n">03</span>一次变更的生命周期</h2>
+  <p class="lede">从磁盘发生变化到对端文件可用，中间六步。任何一步崩溃都必须可恢复。</p>
+  <div class="flow">
+    <div class="step"><div class="idx">01</div><div class="t">变更捕获</div><div class="d">USN Journal 阻塞读；FSW 仅作降级兜底</div></div>
+    <div class="step"><div class="idx">02</div><div class="t">去抖 + 归一</div><div class="d">同 FileId 500 ms 合并；Reason 位掩码归一</div></div>
+    <div class="step"><div class="idx">03</div><div class="t">快筛 + 分块</div><div class="d">size+mtime+FileId 相同则跳过；FastCDC 切块</div></div>
+    <div class="step"><div class="idx">04</div><div class="t">写索引</div><div class="d">批量 5000/事务；version 向量 +1</div></div>
+    <div class="step"><div class="idx">05</div><div class="t">需求计算</div><div class="d">对端缺哪些块；本地已有同 hash 则零传输复用</div></div>
+    <div class="step"><div class="idx">06</div><div class="t">原子落盘</div><div class="d">temp → FlushFileBuffers → ReplaceFileW</div></div>
+  </div>
+  <p class="note" style="margin-top:18px">
+    三条不变量：目标文件永不为"部分内容"；索引版本只在文件完整落盘后前进；
+    重启时任何 <code>*.part</code> 要么可续传、要么可安全删除。
+  </p>
+</section>
+
+<section>
+  <h2><span class="n">04</span>关键取舍：抄谁、不抄谁</h2>
+  <p class="lede">四项机制在协议的不同层，彼此不冲突，因此可以组合。</p>
+  <table>
+    <thead>
+      <tr><th style="width:110px">来源</th><th style="width:230px">借鉴的机制</th><th>在本项目中的位置</th><th style="width:150px">明确不借</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><b>Syncthing</b></td><td>版本向量 · full/delta index · 块交换 · 冲突双保留 · 设备=证书指纹</td><td>协议骨架（<code>§7</code>）、冲突裁决（<code>§6.6</code>）</td><td class="no">固定块 · 周期全量 walk</td></tr>
+      <tr><td><b>Seafile</b></td><td>CDC 内容定义分块 · 块级去重</td><td>分块层（<code>§10.1</code>），解决"中间插入尾部全传"</td><td class="no">中心化块服务器</td></tr>
+      <tr><td><b>Nextcloud</b></td><td>本地 journal：把待办落盘，崩溃后续做</td><td>恢复层（<code>§6.9</code>），避免"启动即全盘扫描"</td><td class="no">Qt GUI · 服务端依赖</td></tr>
+      <tr><td><b>restic / borg</b></td><td>内容寻址：块 hash 即地址</td><td>存储层（<code>§5.2</code>），天然去重与校验</td><td class="no">快照备份模型 · 静态加密</td></tr>
+      <tr><td><b>rsync</b></td><td>弱/强双哈希快速比对</td><td>仅作思路参考</td><td class="no">在线 delta（P2P 下不成立）</td></tr>
+      <tr><td><b>rclone bisync</b></td><td>三方比对（local / remote / 上次状态）</td><td>删除判定（<code>§6.7</code>）</td><td class="no">依赖中心存储 · 手动 resync</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section>
+  <h2><span class="n">05</span>Native AOT 红线</h2>
+  <p class="lede">AOT 的破坏是静默的：JIT 下全绿的测试，发布后可能整片 500。因此新增任何依赖前先查这张表。</p>
+  <div class="three">
+    <div class="col green">
+      <div class="col-h">可直接用</div>
+      <ul>
+        <li>System.Text.Json（源生成）</li>
+        <li>System.CommandLine</li>
+        <li>Microsoft.Extensions.*（显式注册）</li>
+        <li>Google.Protobuf</li>
+        <li>Microsoft.Data.Sqlite</li>
+        <li>Kestrel Minimal API</li>
+        <li>LibraryImport / LoggerMessage</li>
+        <li>ArrayPool / Zstd</li>
+      </ul>
+    </div>
+    <div class="col amber">
+      <div class="col-h">需适配</div>
+      <ul>
+        <li>Dapper → Dapper.AOT</li>
+        <li>MessagePack → v3 源生成</li>
+        <li>Avalonia → CompiledBindings</li>
+        <li>DI → 禁程序集扫描</li>
+        <li>EventPipe → 改用自建 metrics</li>
+      </ul>
+    </div>
+    <div class="col red">
+      <div class="col-h">禁止</div>
+      <ul>
+        <li>Reflection.Emit / dynamic</li>
+        <li>EF Core 常规用法</li>
+        <li>AutoMapper / MediatR</li>
+        <li>MVC / SignalR / Blazor Server</li>
+        <li>Dokan / WinFsp（虚拟盘）</li>
+        <li>Newtonsoft 默认配置</li>
+      </ul>
+    </div>
+  </div>
+  <p class="note" style="margin-top:18px">
+    交叉编译不是配置问题而是 CI 拓扑问题：Windows 上不能产出 Linux 二进制
+    （<code>Cross-OS native compilation is not supported</code>），必须用 Linux runner 或 AOT 容器。
+    这条在 M0 就要落地，否则后期返工。
+  </p>
+</section>
+
+<section>
+  <h2><span class="n">06</span>里程碑（1 人全职，人日）</h2>
+  <p class="lede">合计 72 人日，含 +30% 不确定性后约 94。甘特图省略——这里只标"到哪一步才值得做 UI 和打包"。</p>
+  <div class="mile">
+    <div class="m now">
+      <div class="m-h"><b>M0</b><span class="cost">5 人日</span></div>
+      <div class="m-d">骨架 + AOT 门禁：七层 Solution、CI 三 RID、<code>--version</code> / <code>--selftest</code> 空壳</div>
+      <div class="m-g">验收：win-x64 产物 ≤ 25 MB；启动 &lt; 200 ms；CI 全绿</div>
+    </div>
+    <div class="m">
+      <div class="m-h"><b>M1</b><span class="cost">12 人日</span></div>
+      <div class="m-d">SQLite 索引、全量扫描、USN 增量、<code>fsync status</code></div>
+      <div class="m-g">验收：10 万文件 ≤ 60 s；USN 变更 1 s 内入索引；重启不重扫</div>
+    </div>
+    <div class="m">
+      <div class="m-h"><b>M2</b><span class="cost">10 人日</span></div>
+      <div class="m-d">帧编解码、mTLS、Hello/ClusterConfig/Index、CLI 配对</div>
+      <div class="m-g">验收：双端交换索引成功；非白名单设备被拒</div>
+    </div>
+    <div class="m">
+      <div class="m-h"><b>M3</b><span class="cost">15 人日</span></div>
+      <div class="m-d">块传输 + 信用窗口 + 原子落盘 + CDC</div>
+      <div class="m-g">验收：真实文件双向一致；断连续传；断电点注入全绿</div>
+    </div>
+    <div class="m">
+      <div class="m-h"><b>M4</b><span class="cost">8 人日</span></div>
+      <div class="m-d">墓碑、move 识别、冲突双保留、staggered 版本库</div>
+      <div class="m-g">验收：10 万文件目录改名 &lt; 1 s；冲突两端确定性收敛</div>
+    </div>
+    <div class="m">
+      <div class="m-h"><b>M5</b><span class="cost">12 人日</span></div>
+      <div class="m-d">mDNS / 静态地址、多 peer、中继（可选 E2E）</div>
+      <div class="m-g">验收：三端拓扑一致；NAT 后经中继可同步</div>
+    </div>
+    <div class="m">
+      <div class="m-h"><b>M6</b><span class="cost">10 人日</span></div>
+      <div class="m-d">性能达标、Web UI、安装包、诊断包</div>
+      <div class="m-g">验收：G1–G7 逐项实测并记录（不达标如实下调）</div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2><span class="n">07</span>决策记录 · 8 项已冻结</h2>
+  <p class="lede">2026-11-22 定稿，状态均为 Accepted。要推翻某条，请新开一条 ADR 说明理由与迁移成本，不要直接改这几条。</p>
+  <div class="dec-grid">
+
+    <div class="dec">
+      <div class="dec-h"><span class="id">ADR-001</span><span class="t">同步形态</span><span class="acc">Accepted</span></div>
+      <div class="dec-q">是"多设备双向"，还是其实只要"备份到 NAS"？</div>
+      <div class="rec"><b>双向 P2P</b><span>无中心，多设备对等。代价：必须实现版本向量与确定性冲突裁决。</span></div>
+      <div class="alt">否决：单向备份（≈45 人日）· 中心服务器（等于另一个项目）</div>
+    </div>
+
+    <div class="dec">
+      <div class="dec-h"><span class="id">ADR-002</span><span class="t">UI 形态</span><span class="acc">Accepted</span></div>
+      <div class="dec-q">能接受"没有桌面窗口、用浏览器看状态"吗？</div>
+      <div class="rec"><b>无 GUI 进程</b><span>daemon + CLI + 本地 Web UI。这是体积压到 30 MB 的前提。</span></div>
+      <div class="alt">否决：Avalonia 桌面（+40~60 MB）· 纯 CLI（运维体验差）</div>
+    </div>
+
+    <div class="dec">
+      <div class="dec-h"><span class="id">ADR-003</span><span class="t">分块策略</span><span class="acc">Accepted</span></div>
+      <div class="dec-q">"2 GB 文件中间插 64 KB"要不要只传 1 MB 级？</div>
+      <div class="rec"><b>FastCDC</b><span>per-folder 可切回固定块。代价：CPU 上升、索引 +20%。</span></div>
+      <div class="alt">否决：固定块（该场景退化为传整个尾部，G3 不达标）</div>
+    </div>
+
+    <div class="dec">
+      <div class="dec-h"><span class="id">ADR-004</span><span class="t">协议</span><span class="acc">Accepted</span></div>
+      <div class="dec-q">自研帧，还是用现成 gRPC？</div>
+      <div class="rec"><b>16B 帧 + protobuf</b><span>块传输要精确信用窗口，HTTP/2 流控粒度不适配。</span></div>
+      <div class="alt">否决：gRPC（吞吐与内存控制变差）· JSON/WS（不适合块数据）</div>
+    </div>
+
+    <div class="dec">
+      <div class="dec-h"><span class="id">ADR-005</span><span class="t">Runtime Async</span><span class="acc d">Deferred</span></div>
+      <div class="dec-q">.NET 11 的新执行模型要不要一开始就开？</div>
+      <div class="rec"><b>M6 再评估</b><span>只有吞吐 +10% 且测试全绿才启用。正确性优先于 5% 性能。</span></div>
+      <div class="alt">否决：一开始就开（关键路径引入难归因的偶发问题）</div>
+    </div>
+
+    <div class="dec">
+      <div class="dec-h"><span class="id">ADR-006</span><span class="t">持久化</span><span class="acc">Accepted</span></div>
+      <div class="dec-q">索引存哪里？</div>
+      <div class="rec"><b>SQLite + WAL</b><span>崩溃恢复成熟、AOT 已被 Aspire Dashboard 验证、SQL 可排查。</span></div>
+      <div class="alt">否决：LMDB/RocksDB（绑定麻烦）· 自研（崩溃恢复最容易出 P0）</div>
+    </div>
+
+    <div class="dec">
+      <div class="dec-h"><span class="id">ADR-007</span><span class="t">BEP 互通</span><span class="acc">Accepted</span></div>
+      <div class="dec-q">要不要与 Syncthing 协议兼容？</div>
+      <div class="rec"><b>不做兼容</b><span>只借鉴语义。否则要同时维护两套分块与索引语义。</span></div>
+      <div class="alt">否决：做 BEP 兼容（工作量翻倍，收益低）</div>
+    </div>
+
+    <div class="dec">
+      <div class="dec-h"><span class="id">ADR-008</span><span class="t">运行时基线</span><span class="acc">Accepted</span></div>
+      <div class="dec-q">能接受"非 LTS、每年跟版"吗？</div>
+      <div class="rec"><b>net11.0</b><span>但只用 .NET 10 已有 API（3 处例外），静态检查守住，回退 &lt; 3 人日。</span></div>
+      <div class="alt">否决：net10.0 LTS（放弃 Zstd / X25519 / AOT 接口调度优化）</div>
+    </div>
+
+  </div>
+  <p class="note" style="margin-top:18px">
+    这八条之外的一切——命名、目录结构、日志格式、UI 配色——都不是决策。
+    实现时按 §9 的规范自由处置，不需要再开会。
+  </p>
+</section>
+
+<section>
+  <h2><span class="n">08</span>下一步：M0 第一周</h2>
+  <p class="lede">
+    M0 不写同步逻辑，只把门禁立起来：能编译、能发布、能自检、CI 三个 RID 都跑得通。这周做错，后面每一步都要返工。
+  </p>
+  <table>
+    <thead>
+      <tr><th style="width:64px">Day</th><th style="width:380px">内容</th><th>当天结束时应能</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><b>1</b></td><td>Solution 七层 + 三个配置文件（props / packages / global.json）+ 依赖断言脚本</td><td><code>dotnet build</code> 通过，0 warning</td></tr>
+      <tr><td><b>2</b></td><td><code>--selftest</code> 五步 + <code>--inject-failure</code> 反证开关</td><td>JIT 下 selftest 绿、注入红</td></tr>
+      <tr><td><b>3</b></td><td>PublishAot 跑通 + 体积与冷启动测量脚本</td><td><code>fsync.exe --selftest</code> 绿</td></tr>
+      <tr><td><b>4</b></td><td>CI 三 RID 矩阵（win-x64 / win-arm64 / linux 容器）</td><td>三个产物都出得来</td></tr>
+      <tr><td><b>5</b></td><td>把五条 gate 写成 CI job</td><td>故意提交一个反射调用，能被 CI 拦下</td></tr>
+    </tbody>
+  </table>
+  <p class="note" style="margin-top:16px">
+    Day 5 那句"故意提交一个反射调用能被拦下"才是 M0 的真正验收 —— 门禁必须被证明有效，
+    而不是"配了就算有"。同理，<code>--selftest</code> 必须能变红，否则它只是个永远返回 0 的装饰品。
+  </p>
+  <div class="metrics" style="margin-top:14px">
+    <div class="metric"><div class="v">≤ 25 MB</div><div class="k">M0 体积阈值</div><div class="c">超出先查裁剪配置</div></div>
+    <div class="metric"><div class="v">≤ 200 ms</div><div class="k">冷启动（5 次中位数）</div><div class="c">fsync --version</div></div>
+    <div class="metric"><div class="v">0 个</div><div class="k">目录内多余 dll</div><div class="c">必须是单文件</div></div>
+  </div>
+</section>
+
+
+<section>
+  <h2><span class="n">09</span>M0 前自检</h2>
+  <p class="lede">8 项决策已冻结。下面是开工前应确认的边界与口径 —— 有异议现在提；开工后改动，成本按各 ADR 的"回退成本"算。</p>
+  <div class="check">
+    <label class="ck"><input type="checkbox"><span>目标场景优先级已确认：个人多设备 &gt; 内网团队盘 &gt; 离线隔离网</span></label>
+    <label class="ck"><input type="checkbox"><span>边界已确认：不做虚拟盘 / 不做实时协作 / 不做移动端</span></label>
+    <label class="ck"><input type="checkbox"><span>已核对 ADR-008 的 3 处 API 例外，团队接受每年跟版</span></label>
+    <label class="ck"><input type="checkbox"><span>确认不需要桌面窗口（ADR-002）；若确实需要，M4 之后再议</span></label>
+    <label class="ck"><input type="checkbox"><span>接受 CDC 默认（ADR-003）及索引 +20% 的代价</span></label>
+    <label class="ck"><input type="checkbox"><span>接受"冲突双保留、永不静默覆盖"的产品语义</span></label>
+    <label class="ck"><input type="checkbox"><span>已读 AOT 红线（尤其禁 EF Core / AutoMapper / DI 扫描）</span></label>
+    <label class="ck"><input type="checkbox"><span>本机已装 VS「使用 C++ 的桌面开发」工作负载 —— 缺它 Day 3 会卡在 link.exe</span></label>
+    <label class="ck"><input type="checkbox"><span>认可 M0 就把 CI 交叉编译矩阵搭好（Linux 产物需 Linux runner）</span></label>
+    <label class="ck"><input type="checkbox"><span>认可 72 人日是"1 人全职"口径，非团队并行后的日历时间</span></label>
+    <label class="ck"><input type="checkbox"><span>认可"指标不达标如实下调"的记录方式，而非改口径</span></label>
+    <label class="ck"><input type="checkbox"><span>确认首发只做 Windows（Linux/macOS 按 §2.2 优先级延后）</span></label>
+  </div>
+</section>
+
+<footer>
+  <div>主文档：<code>docs/架构开发文档.md</code>（1500 行 / 17 章，含 SQLite DDL、protobuf 定义、帧格式、ADR 全文、M0 开工清单）</div>
+  <div style="margin-top:6px">配套预研：<a href="aot-fork-preview.html" style="color:#2563eb;text-decoration:none;border-bottom:1px solid #bfdbfe">AOT 与非 AOT 的架构差异</a> —— 五处代码结构差异、6 个分岔点、8 条 ADR 的反事实判定</div>
+  <div style="margin-top:6px">本页仅作导航；一切以主文档为准。<b>Baseline v0.2.1 · 决策已冻结 · 2026-11-22</b></div>
+</footer>
+
+</div>
+</body>
+</html>

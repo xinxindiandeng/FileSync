@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    STOR：索引与落盘，只允许依赖 CORE。
+  -->
+  <PropertyGroup>
+    <RootNamespace>FileSync.Storage</RootNamespace>
+    <IsPackable>false</IsPackable>
+    <!-- LibraryImport 源生成器生成的 glue 代码使用指针；AOT 下这是常规配置。 -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\FileSync.Core\FileSync.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- ADR-006：ADO.NET + 手写 SQL；bundle_e_sqlite3 会带上 win-x64/arm64 原生库。 -->
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.0" />
+  </ItemGroup>
+</Project>

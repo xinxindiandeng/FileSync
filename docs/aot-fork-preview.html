@@ -1,0 +1,639 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FSync 预研 · AOT 与非 AOT 的架构差异</title>
+<style>
+  :root{
+    --bg:#ffffff; --bg-soft:#f7f8fa; --bg-card:#ffffff;
+    --ink:#14161a; --ink-2:#3f4550; --ink-3:#6b7280;
+    --line:#e5e7eb; --line-2:#d1d5db;
+    --blue:#2563eb; --blue-soft:#eff5ff;
+    --green:#15803d; --green-soft:#f0fdf4;
+    --amber:#b45309; --amber-soft:#fffbeb;
+    --red:#b91c1c; --red-soft:#fef2f2;
+    --mono:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",Menlo,monospace;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0; background:var(--bg); color:var(--ink);
+    font:15px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;
+    -webkit-font-smoothing:antialiased;
+  }
+  .wrap{max-width:1120px;margin:0 auto;padding:48px 28px 80px}
+  header.top{border-bottom:1px solid var(--line);padding-bottom:28px;margin-bottom:36px}
+  .kicker{font:600 12px/1 var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--ink-3);margin-bottom:14px}
+  h1{font-size:33px;line-height:1.28;margin:0 0 12px;letter-spacing:-.02em;font-weight:700}
+  .sub{color:var(--ink-2);font-size:16px;max-width:790px;margin:0 0 20px}
+  .badges{display:flex;flex-wrap:wrap;gap:8px}
+  .badge{font:600 12px/1 var(--mono);padding:7px 10px;border-radius:6px;
+    background:var(--bg-soft);border:1px solid var(--line);color:var(--ink-2)}
+  .badge.b{background:var(--blue-soft);border-color:#bfdbfe;color:#1d4ed8}
+  .badge.g{background:var(--green-soft);border-color:#bbf7d0;color:var(--green)}
+  .badge.a{background:var(--amber-soft);border-color:#fde68a;color:var(--amber)}
+
+  section{margin:0 0 52px}
+  h2{font-size:20px;margin:0 0 6px;letter-spacing:-.01em;display:flex;align-items:baseline;gap:10px}
+  h2 .n{font:600 12px/1 var(--mono);color:var(--blue);background:var(--blue-soft);border:1px solid #dbeafe;padding:5px 7px;border-radius:5px}
+  .lede{color:var(--ink-3);font-size:14px;margin:0 0 22px}
+  h3{font-size:15px;margin:26px 0 10px;letter-spacing:-.005em}
+
+  /* 结论卡 */
+  .verdict{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+  .vc{border:1px solid var(--line);border-radius:11px;padding:15px 17px;background:var(--bg-card)}
+  .vc .num{font:700 11px/1 var(--mono);color:var(--blue);letter-spacing:.08em;margin-bottom:9px}
+  .vc .h{font-weight:600;font-size:14px;margin-bottom:6px;line-height:1.45}
+  .vc .d{font-size:12.5px;color:var(--ink-3);line-height:1.6}
+
+  /* 三路线 */
+  .routes{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;align-items:stretch}
+  .rt{border:1px solid var(--line-2);border-radius:11px;overflow:hidden;background:var(--bg-card);display:flex;flex-direction:column}
+  .rt-h{padding:10px 14px;border-bottom:1px solid var(--line);background:var(--bg-soft)}
+  .rt-h .id{font:700 10px/1 var(--mono);color:#fff;background:var(--ink-3);padding:4px 5px;border-radius:4px;margin-right:7px;vertical-align:1px}
+  .rt-h b{font-size:13.5px}
+  .rt-h em{display:block;font-style:normal;font:400 11px/1.5 var(--mono);color:var(--ink-3);margin-top:5px}
+  .rt.pick{border-color:#93c5fd;box-shadow:0 0 0 3px rgba(37,99,235,.07)}
+  .rt.pick .rt-h{background:var(--blue-soft);border-bottom-color:#bfdbfe}
+  .rt.pick .rt-h .id{background:var(--blue)}
+  .rt-b{padding:12px 14px 14px}
+  .bar-row{margin-bottom:11px}
+  .bar-row .bl{display:flex;justify-content:space-between;align-items:baseline;font-size:11.5px;color:var(--ink-3);margin-bottom:4px}
+  .bar-row .bl b{font:600 12px/1 var(--mono);color:var(--ink)}
+  .track{height:5px;background:#eef0f3;border-radius:3px;overflow:hidden}
+  .fill{height:100%;border-radius:3px;background:#98a2b3}
+  .rt.pick .fill{background:var(--blue)}
+  .rt-b .foot{font-size:11.5px;color:var(--ink-3);border-top:1px dashed var(--line);padding-top:9px;margin-top:4px;line-height:1.55}
+
+  /* 分水岭 */
+  .divide{display:grid;grid-template-columns:1fr 132px 1fr;gap:0;align-items:stretch}
+  .panel{border:1px solid var(--line-2);border-radius:11px;overflow:hidden;background:var(--bg-card)}
+  .panel-h{padding:9px 13px;background:var(--bg-soft);border-bottom:1px solid var(--line);
+    font:600 11.5px/1.4 var(--mono);color:var(--ink-2)}
+  .panel-h em{font-style:normal;color:var(--ink-3);font-weight:400;display:block;margin-top:3px;font-family:inherit;font-size:11px}
+  .row{display:flex;align-items:baseline;gap:9px;padding:7px 13px;border-bottom:1px solid #f1f2f4;font-size:12.5px}
+  .row:last-child{border-bottom:0}
+  .row .m{font-family:var(--mono);font-size:12px;color:var(--ink)}
+  .row .s{margin-left:auto;font-size:11px;color:var(--ink-3);text-align:right;white-space:nowrap}
+  .panel.on .row .m{color:var(--ink-3);text-decoration:line-through;text-decoration-color:#d1d5db}
+  .mid{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:0 6px}
+  .mid .vt{font:700 10px/1.35 var(--mono);color:var(--ink-3);text-align:center;letter-spacing:.02em}
+  .mid .ar{width:1px;height:56px;background:linear-gradient(180deg,var(--line-2),var(--blue));position:relative}
+  .mid .ar::after{content:"";position:absolute;bottom:-1px;left:-4px;width:0;height:0;
+    border-top:7px solid var(--blue);border-left:4px solid transparent;border-right:4px solid transparent}
+
+  /* 表格 */
+  table{width:100%;border-collapse:collapse;font-size:13px;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+  th,td{text-align:left;padding:9px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{background:var(--bg-soft);font-weight:600;font-size:11.5px;letter-spacing:.02em;color:var(--ink-2)}
+  tr:last-child td{border-bottom:0}
+  td code{font-family:var(--mono);font-size:11.5px;background:var(--bg-soft);padding:1px 5px;border-radius:4px;border:1px solid var(--line)}
+  .ok{color:var(--green);font-weight:600}
+  .warn{color:var(--amber);font-weight:600}
+  .no{color:var(--red);font-weight:600}
+  .tag{display:inline-block;font:600 10px/1 var(--mono);padding:3px 5px;border-radius:4px;white-space:nowrap}
+  .tag.same{background:var(--bg-soft);border:1px solid var(--line);color:var(--ink-3)}
+  .tag.mid{background:var(--amber-soft);border:1px solid #fde68a;color:var(--amber)}
+  .tag.big{background:var(--red-soft);border:1px solid #fecaca;color:var(--red)}
+  .tag.live{background:var(--green-soft);border:1px solid #bbf7d0;color:var(--green)}
+
+  /* 分岔点 */
+  .forks{display:grid;grid-template-columns:repeat(2,1fr);gap:13px}
+  .fk{border:1px solid var(--line);border-radius:10px;padding:14px 15px;background:var(--bg-card)}
+  .fk-h{display:flex;align-items:baseline;gap:8px;margin-bottom:7px}
+  .fk-h .id{font:700 10px/1 var(--mono);color:#fff;background:var(--ink);padding:4px 5px;border-radius:4px;white-space:nowrap;flex:0 0 auto}
+  .fk-h .t{font-weight:600;font-size:13.5px;line-height:1.4;flex:1 1 auto;min-width:0}
+  .fk-h .rev{margin-left:auto;font:600 9.5px/1 var(--mono);padding:3px 5px;border-radius:4px;white-space:nowrap;flex:0 0 auto}
+  .rev.hi{color:var(--green);background:var(--green-soft);border:1px solid #bbf7d0}
+  .rev.md{color:var(--amber);background:var(--amber-soft);border:1px solid #fde68a}
+  .rev.lo{color:var(--red);background:var(--red-soft);border:1px solid #fecaca}
+  .fk .pair{font:11.5px/1.6 var(--mono);color:var(--ink-3);margin-bottom:7px}
+  .fk .pair b{color:var(--ink-2);font-weight:600}
+  .fk .eff{font-size:12.5px;color:var(--ink-2);line-height:1.6}
+
+  /* 失败模式 */
+  .fail{display:grid;grid-template-columns:1fr 1fr;gap:14px;align-items:start}
+  .fbox{border:1px solid var(--line);border-radius:10px;padding:14px 15px;background:var(--bg-card)}
+  .fbox .fh{font:600 12px/1.4 var(--mono);margin-bottom:9px}
+  .fbox.a .fh{color:var(--amber)}
+  .fbox.b .fh{color:var(--red)}
+  .fbox ul{margin:0;padding-left:16px}
+  .fbox li{font-size:12.5px;color:var(--ink-2);margin-bottom:5px;line-height:1.6}
+  pre{margin:12px 0 0;background:var(--bg-soft);border:1px solid var(--line);border-radius:8px;
+    padding:12px 14px;overflow-x:auto;font:12px/1.65 var(--mono);color:var(--ink-2)}
+  pre .c{color:var(--ink-3)}
+  pre .r{color:var(--red)}
+  .gate{display:grid;grid-template-columns:1fr 44px 1fr;gap:8px;align-items:stretch;margin-top:14px}
+  .gate .g{border:1px solid var(--line);border-radius:8px;padding:10px 12px;background:var(--bg-card);font-size:12.5px}
+  .gate .g b{display:block;font:600 10.5px/1.4 var(--mono);color:var(--ink-3);margin-bottom:3px;letter-spacing:.04em}
+  .gate .g.hi{border-color:#93c5fd;background:var(--blue-soft)}
+  .gate .ar2{text-align:center;color:var(--line-2);font-size:16px}
+
+  /* 成本 */
+  .cost{display:grid;grid-template-columns:1.15fr .85fr;gap:24px;align-items:start}
+  .cl{list-style:none;margin:0;padding:0}
+  .cl li{display:flex;align-items:baseline;gap:10px;padding:7px 0;border-bottom:1px dashed var(--line);font-size:12.8px}
+  .cl li:last-child{border-bottom:0}
+  .cl .w{flex:1;color:var(--ink-2)}
+  .cl .v{font:600 12.5px/1 var(--mono);white-space:nowrap;min-width:58px;text-align:right}
+  .cl .v.p{color:var(--red)}
+  .cl .v.n{color:var(--green)}
+  .sum{border:1px solid var(--line-2);border-radius:11px;padding:15px 17px;background:var(--bg-card)}
+  .sum .k{font:600 10.5px/1 var(--mono);color:var(--ink-3);letter-spacing:.06em;margin-bottom:8px}
+  .sum .big{font:700 27px/1.1 var(--mono);letter-spacing:-.02em}
+  .sum .note{font-size:12px;color:var(--ink-3);margin-top:8px;line-height:1.6}
+  .sum hr{border:0;border-top:1px solid var(--line);margin:13px 0}
+
+  .note-b{border-left:2px solid var(--blue);padding:2px 0 2px 14px;color:var(--ink-2);font-size:13.5px;
+    background:linear-gradient(90deg,var(--blue-soft),transparent 72%)}
+  .note-a{border-left:2px solid var(--amber);padding:10px 0 10px 14px;color:var(--ink-2);font-size:13.5px;
+    background:linear-gradient(90deg,var(--amber-soft),transparent 72%)}
+  .note-a b{color:var(--amber)}
+  footer{border-top:1px solid var(--line);padding-top:20px;color:var(--ink-3);font-size:12.5px}
+  @media (max-width:1000px){
+    .verdict,.routes,.divide,.forks,.fail,.cost{grid-template-columns:1fr}
+    .mid{flex-direction:row;height:48px}
+    .mid .ar{width:56px;height:1px;background:linear-gradient(90deg,var(--line-2),var(--blue))}
+    .mid .ar::after{left:auto;right:-1px;bottom:-4px;border-top:4px solid transparent;border-bottom:4px solid transparent;
+      border-left:7px solid var(--blue);border-right:0}
+    .gate{grid-template-columns:1fr}
+    .gate .ar2{transform:rotate(90deg)}
+    h1{font-size:26px}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="top">
+  <div class="kicker">Pre-study · Research Memo</div>
+  <h1>用 Native AOT 和不用，差的是开关还是架构？</h1>
+  <p class="sub">
+    逐层拆开七层架构，把"AOT 限制"从模糊印象变成可核对的清单：
+    <b>5 处代码结构差异 + 1 处交付差异 + 1 处门禁差异</b>。
+    8 条既有 ADR 里，只有 1 条真正被 AOT 逼出来；另有 1 条常被误算进来。
+  </p>
+  <div class="badges">
+    <span class="badge b">3 条路线 · A / B / C</span>
+    <span class="badge">6 个架构分岔点</span>
+    <span class="badge a">+13 ~ +18 人日</span>
+    <span class="badge">8 条 ADR 逐条判定</span>
+    <span class="badge g">含 2 天验证实验</span>
+  </div>
+</header>
+
+<section>
+  <h2><span class="n">01</span>先给结论</h2>
+  <p class="lede">这三条如果你只能记一条，记第二条。</p>
+  <div class="verdict">
+    <div class="vc">
+      <div class="num">结论 1</div>
+      <div class="h">差的不是开关，是五处代码结构</div>
+      <div class="d">组合根、序列化、持久化、扩展点、可诊断性。方向一致：把<strong>运行期发现</strong>前移到<strong>编译期</strong>。</div>
+    </div>
+    <div class="vc">
+      <div class="num">结论 2</div>
+      <div class="h">AOT 只砍掉一条设计自由度：GUI</div>
+      <div class="d">其余 7 条 ADR 与它无关。"AOT 限制架构"这个说法，程度被普遍高估了。</div>
+    </div>
+    <div class="vc">
+      <div class="num">结论 3</div>
+      <div class="h">真正的代价是永久税 + 失败模式变化</div>
+      <div class="d">每加一个依赖都要先查兼容性；更危险的是"静默做错事"——不像崩溃，像正常工作。</div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2><span class="n">02</span>三条路线，不是两个选项</h2>
+  <p class="lede">
+    "不用 AOT"其实是两种东西：只带自己的 DLL（靠目标机装运行时），和自带运行时。
+    它们在体积与启动上差 10 倍，混着说会得出错误结论。条形长度越短越好。
+  </p>
+  <div class="routes">
+    <div class="rt">
+      <div class="rt-h">
+        <span class="id">A</span><b>框架依赖 + JIT</b>
+        <em>dotnet build 直接跑</em>
+      </div>
+      <div class="rt-b">
+        <div class="bar-row">
+          <div class="bl"><span>分发体积</span><b>~5 MB</b></div>
+          <div class="track"><div class="fill" style="width:8%"></div></div>
+        </div>
+        <div class="bar-row">
+          <div class="bl"><span>冷启动</span><b>~275 ms</b></div>
+          <div class="track"><div class="fill" style="width:92%"></div></div>
+        </div>
+        <div class="bar-row">
+          <div class="bl"><span>稳态 RSS</span><b>~78 MB</b></div>
+          <div class="track"><div class="fill" style="width:92%"></div></div>
+        </div>
+        <div class="foot">另需目标机预装 <b>~75 MB</b> 运行时。反射全量可用，热重载可用，内循环最快。</div>
+      </div>
+    </div>
+    <div class="rt">
+      <div class="rt-h">
+        <span class="id">B</span><b>自包含 + R2R + 裁剪</b>
+        <em>SelfContained + PublishReadyToRun + PublishTrimmed</em>
+      </div>
+      <div class="rt-b">
+        <div class="bar-row">
+          <div class="bl"><span>分发体积</span><b>~55 MB</b></div>
+          <div class="track"><div class="fill" style="width:92%"></div></div>
+        </div>
+        <div class="bar-row">
+          <div class="bl"><span>冷启动</span><b>~200 ms</b></div>
+          <div class="track"><div class="fill" style="width:67%"></div></div>
+        </div>
+        <div class="bar-row">
+          <div class="bl"><span>稳态 RSS</span><b>~72 MB</b></div>
+          <div class="track"><div class="fill" style="width:85%"></div></div>
+        </div>
+        <div class="foot">零运行时依赖，但保留 JIT（可再优化热点）。<b>是 K3 的兜底路线</b>：功能不变，只涨体积。</div>
+      </div>
+    </div>
+    <div class="rt pick">
+      <div class="rt-h">
+        <span class="id">C</span><b>Native AOT</b>
+        <em>PublishAot（当前方案）</em>
+      </div>
+      <div class="rt-b">
+        <div class="bar-row">
+          <div class="bl"><span>分发体积</span><b>~22 MB</b></div>
+          <div class="track"><div class="fill" style="width:37%"></div></div>
+        </div>
+        <div class="bar-row">
+          <div class="bl"><span>冷启动</span><b>~60 ms</b></div>
+          <div class="track"><div class="fill" style="width:20%"></div></div>
+        </div>
+        <div class="bar-row">
+          <div class="bl"><span>稳态 RSS</span><b>~38 MB</b></div>
+          <div class="track"><div class="fill" style="width:45%"></div></div>
+        </div>
+        <div class="foot">三项都赢。<b>代价在别处</b>：稳态吞吐略降（−0~25%，看负载）、无热重载、可诊断性受限。</div>
+      </div>
+    </div>
+  </div>
+  <div class="note-a" style="margin-top:16px">
+    <b>口径声明</b>：以上体积/启动/RSS 是按本项目依赖集（SQLite + Kestrel + protobuf）推算的区间中点，
+    <b>不是实测值</b>。    唯一有外部实测支撑的是吞吐差：公开的 AOT/JIT 对照基准（如 dotLLM 的 AOT 文档）报告 AOT 在 CPU 密集 + 接口分发重的负载上
+    比 dynamic PGO 慢 10–40%。本项目主路径是 I/O 等待，热点是哈希与 CDC 的内层 Span 循环，
+    所以我给 −0~−3% 的<strong>推断</strong>——并在 §06 的验证实验里用真数据替换它。
+  </div>
+</section>
+
+<section>
+  <h2><span class="n">03</span>分水岭：运行期元编程</h2>
+  <p class="lede">
+    非 AOT 架构有一个从不写下来的假设：<b>运行时可以发现类型、构造类型、生成代码</b>。
+    这个假设渗透进五个地方，平时看不见——直到你按下 PublishAot。
+  </p>
+  <div class="divide">
+    <div class="panel">
+      <div class="panel-h">路线 A / B · 开放世界
+        <em>编译期不需要知道全部类型</em>
+      </div>
+      <div class="row"><span class="m">Assembly.GetTypes()</span><span class="s">扫描注册</span></div>
+      <div class="row"><span class="m">Type.GetType("X, Y")</span><span class="s">配置写类型名</span></div>
+      <div class="row"><span class="m">MakeGenericType</span><span class="s">泛型仓储</span></div>
+      <div class="row"><span class="m">DispatchProxy / Castle</span><span class="s">AOP 拦截</span></div>
+      <div class="row"><span class="m">Expression.Compile</span><span class="s">动态映射</span></div>
+      <div class="row"><span class="m">Assembly.LoadFrom</span><span class="s">插件 / 热补丁</span></div>
+    </div>
+    <div class="mid">
+      <div class="vt">六项<br>能力<br>受限<br>或消失</div>
+      <div class="ar"></div>
+      <div class="vt">被迫<br>前移</div>
+    </div>
+    <div class="panel on">
+      <div class="panel-h">路线 C · 封闭世界
+        <em>程序集闭包在编译期确定</em>
+      </div>
+      <div class="row"><span class="m">显式注册清单</span><span class="s">必须记得加一行</span></div>
+      <div class="row"><span class="m">枚举 + switch</span><span class="s">配置只能选值</span></div>
+      <div class="row"><span class="m">手工特化</span><span class="s">泛型要编译期可见</span></div>
+      <div class="row"><span class="m">显式装饰 / 中间件</span><span class="s">装配写死在代码里</span></div>
+      <div class="row"><span class="m">源生成</span><span class="s">契约变成可 diff 的产物</span></div>
+      <div class="row"><span class="m">单二进制</span><span class="s">插件只能推到进程外</span></div>
+    </div>
+  </div>
+  <p class="note-b" style="margin-top:18px">
+    所以真正的分水岭不是"AOT 还是 JIT"，而是<b>你的架构是否依赖运行时元编程</b>。
+    依赖 → 只能走 A/B；不依赖 → C 除了构建时间几乎免费。
+  </p>
+</section>
+
+<section>
+  <h2><span class="n">04</span>七层里，哪几层真的会变形</h2>
+  <p class="lede">判定标准是"是否改变代码结构"，而不是"是否报错"。报错是最轻的后果。</p>
+  <table>
+    <thead>
+      <tr><th style="width:118px">层</th><th>非 AOT 的典型形态</th><th>AOT 下的形态</th><th style="width:104px">判定</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>Core</code></td>
+        <td>值对象、纯函数、版本向量比较</td>
+        <td>完全相同</td>
+        <td><span class="tag same">无差异</span></td>
+      </tr>
+      <tr>
+        <td><code>Protocol</code></td>
+        <td>反射序列化，一行 <code>Serialize</code></td>
+        <td>源生成上下文 / 手写帧读写</td>
+        <td><span class="tag mid">变形</span></td>
+      </tr>
+      <tr>
+        <td><code>Storage</code></td>
+        <td>EF Core / Dapper 动态映射</td>
+        <td>手写 SQL + <code>SqliteDataReader</code> → record</td>
+        <td><span class="tag mid">变形</span></td>
+      </tr>
+      <tr>
+        <td><code>Scanner</code></td>
+        <td>P/Invoke + 回调</td>
+        <td>相同（<code>LibraryImport</code> 而非 <code>DllImport</code>）</td>
+        <td><span class="tag same">几乎无差异</span></td>
+      </tr>
+      <tr>
+        <td><code>Transport</code></td>
+        <td>gRPC / HTTP2 库</td>
+        <td>相同 —— <b>gRPC 官方完全支持 AOT</b></td>
+        <td><span class="tag live">无差异</span></td>
+      </tr>
+      <tr>
+        <td><code>Engine</code></td>
+        <td>策略类由配置反射构造</td>
+        <td>配置选枚举 + switch 分支</td>
+        <td><span class="tag mid">轻度变形</span></td>
+      </tr>
+      <tr>
+        <td><code>Host</code></td>
+        <td><code>AddClasses().FromAssembly()</code> 扫描</td>
+        <td>逐行显式注册，清单持续增长</td>
+        <td><span class="tag big">变形最明显</span></td>
+      </tr>
+      <tr>
+        <td>UI</td>
+        <td>WPF / Avalonia / Blazor</td>
+        <td>Minimal API + 静态资源</td>
+        <td><span class="tag big">决定性差异</span></td>
+      </tr>
+    </tbody>
+  </table>
+
+  <div class="note-a" style="margin-top:18px">
+    <b>一处必须更正的既有假设</b>：讨论 ADR-004（自定义帧 vs gRPC）时，曾隐含把"gRPC 在 AOT 下不可用"
+    当成理由。<b>查证后不成立</b>——ASP.NET Core 官方兼容性表把 gRPC 列为"完全支持"，
+    MVC / SignalR / Blazor Server 才是不支持。<br>
+    所以这条决策不能靠 AOT 辩护，真正的理由只剩三条：P2P 不需要 HTTP/2 的请求-响应语义；
+    块数据面要的是裸字节流 + 信用窗口；16B 帧让"帧边界"在代码里显式可见，便于 fuzz。
+    <b>结论不变，理由要换。</b>
+  </div>
+</section>
+
+<section>
+  <h2><span class="n">05</span>六个架构分岔点</h2>
+  <p class="lede">
+    这六处改配置搞不定，必须改代码结构。右上角标的是<b>可逆性</b>——它决定 AOT 决策的风险敞口有多大。
+  </p>
+  <div class="forks">
+    <div class="fk">
+      <div class="fk-h"><span class="id">F1</span><span class="t">组合根：运行期发现 → 编译期清单</span><span class="rev hi">可逆 高</span></div>
+      <div class="pair"><b>非 AOT</b> <code>services.Scan(...FromAssemblyOf&lt;Engine&gt;())</code><br><b>AOT</b> <code>AddSingleton&lt;IIndexStore, SqliteIndexStore&gt;()</code> × N</div>
+      <div class="eff">代价是"新增服务必须记得加一行"，否则运行时 <code>null</code>。对策不是忍着：加 <code>check-di.sh</code> 断言每个实现都被注册，让漂移在 CI 变红。这是 AOT 逼出来的正面约束——依赖图第一次变成可读的。</div>
+    </div>
+    <div class="fk">
+      <div class="fk-h"><span class="id">F2</span><span class="t">序列化：契约从推断到生成</span><span class="rev hi">可逆 高</span></div>
+      <div class="pair"><b>非 AOT</b> 属性名改了不报错，静默改协议<br><b>AOT</b> <code>[JsonSerializable]</code> 上下文，改属性 = 编译期可见</div>
+      <div class="eff">线格式第一次成为可 diff 的产物，可以拿 golden file 做兼容性回归。代价是每个消息类型要动两处（定义 + 上下文注册）。</div>
+    </div>
+    <div class="fk">
+      <div class="fk-h"><span class="id">F3</span><span class="t">持久化：ORM 退化为手写 SQL</span><span class="rev md">可逆 中</span></div>
+      <div class="pair"><b>非 AOT</b> <code>db.Files.Where(f =&gt; f.ParentId == id)</code><br><b>AOT</b> <code>SELECT ... WHERE parent_id = $p</code></div>
+      <div class="eff">6 张表的索引库，手写 SQL 的总量通常少于配 EF Core 的 DbContext + 迁移 + 编译查询。意外收益：N+1 与延迟加载在物理上不可能发生。</div>
+    </div>
+    <div class="fk">
+      <div class="fk-h"><span class="id">F4</span><span class="t">扩展点：插件 → 封闭枚举</span><span class="rev lo">可逆 低</span></div>
+      <div class="pair"><b>非 AOT</b> 配置写类型名，反射构造，加个 DLL 就扩展<br><b>AOT</b> 只能选枚举；插件要扩展必须推到进程外</div>
+      <div class="eff">这里有个真张力：AOT 靠静态可达性省体积，而"配置选实现"让所有实现都可达——<b>裁剪因此失效</b>。三条出路：编译期 <code>#if</code> 多版本 / 只留一个实现 / 插件走进程 + IPC。</div>
+    </div>
+    <div class="fk">
+      <div class="fk-h"><span class="id">F5</span><span class="t">交付：单文件带来三个硬约束</span><span class="rev hi">可逆 高</span></div>
+      <div class="pair"><b>整包替换</b> 20 MB/次 &nbsp;·&nbsp; <b>不可热补丁</b> 无 Load &nbsp;·&nbsp; <b>运行中被锁</b></div>
+      <div class="eff">升级必须 <code>versions\1.3.0\</code> 落地 → <code>current</code> 指针切换 → 重启。<b>这是 AOT 新增的一个真实设计</b>，M6 要多一个"升级"里程碑项，而不是"打个 MSI 就完事"。</div>
+    </div>
+    <div class="fk">
+      <div class="fk-h"><span class="id">F6</span><span class="t">可诊断性：事后附加 → 事前埋点</span><span class="rev lo">可逆 低</span></div>
+      <div class="pair"><b>非 AOT</b> 附加调试、dotnet-trace、热重载、dump<br><b>AOT</b> EventPipe 受限、需符号数据、dump 难处理</div>
+      <div class="eff">可观测性从"上线后加"变成"设计时就得有一等公民位置"。这就是为什么度量必须从 M1 开始埋——AOT 下补观测比 JIT 下贵得多。</div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2><span class="n">06</span>最被低估的一节：失败模式的拓扑变了</h2>
+  <p class="lede">它不改代码，改流程的形状。而且这是我认为本项目最该担心的风险——比体积和性能都重要。</p>
+  <div class="fail">
+    <div class="fbox a">
+      <div class="fh">非 AOT · 局部、响亮</div>
+      <ul>
+        <li>失败在运行时，第一次走到那条路径时发生</li>
+        <li><code>NullReferenceException</code>，栈精确指向方法</li>
+        <li>覆盖到就绿，测试可以兜住</li>
+        <li>用户碰到就炸，日志里有痕迹</li>
+      </ul>
+    </div>
+    <div class="fbox b">
+      <div class="fh">AOT · 全局、静默</div>
+      <ul>
+        <li>失败可能发生在<b>发布时</b>（分析器），或运行时<b>不报错</b></li>
+        <li>空集合、<code>null</code>、默认值、绑定不上——<b>不抛异常</b></li>
+        <li>JIT 下全绿的测试，AOT 下可能全错</li>
+        <li>可能三个月后才在某个分支上炸</li>
+      </ul>
+    </div>
+  </div>
+  <pre><span class="c">// JIT 下完美工作</span>
+var opts = JsonSerializer.Deserialize&lt;FolderOptions&gt;(json)!;
+
+<span class="c">// AOT 下：如果 FolderOptions 没进 JsonSerializerContext —— 不报错，返回全默认值</span>
+<span class="c">//         → 同步根目录变成 ""，引擎"正常"启动，然后什么都不做。</span>
+<span class="r">//         对同步工具，"静默地不同步"比崩溃危险得多：用户以为有备份。</span></pre>
+  <div class="gate">
+    <div class="g"><b>非 AOT 的 CI 终点</b>单测通过</div>
+    <div class="ar2">→</div>
+    <div class="g hi"><b>AOT 的 CI 终点</b>发布产物 <code>--selftest</code> 通过 —— 唯一可信的那条线</div>
+  </div>
+</section>
+
+<section>
+  <h2><span class="n">07</span>反事实：如果现在放弃 AOT</h2>
+  <p class="lede">把 v0.2 的 8 条 ADR 逐条过一遍。这个练习比任何论证都有说服力。</p>
+  <table>
+    <thead>
+      <tr><th style="width:64px">ADR</th><th>决策</th><th style="width:126px">去掉 AOT 后</th><th>说明</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>001</code></td><td>双向 P2P</td><td><span class="tag same">不变</span></td><td>与 AOT 完全无关</td></tr>
+      <tr><td><code>002</code></td><td>无 GUI（daemon + CLI + Web）</td><td><span class="tag big">失效</span></td><td>Avalonia 可用（体积不再是约束），甚至能回 WPF。<b>唯一一条真正被 AOT 逼出来的决策</b></td></tr>
+      <tr><td><code>003</code></td><td>FastCDC 分块</td><td><span class="tag same">不变</span></td><td>与 AOT 无关</td></tr>
+      <tr><td><code>004</code></td><td>自定义 16B 帧 + protobuf</td><td><span class="tag mid">弱化为可选</span></td><td>gRPC 官方完全支持 AOT——AOT 从来不是这条的理由（见 §04 更正）</td></tr>
+      <tr><td><code>005</code></td><td>Runtime Async 留到 M6</td><td><span class="tag same">不变</span></td><td>runtime-async 本身支持 AOT</td></tr>
+      <tr><td><code>006</code></td><td>SQLite + 手写 SQL</td><td><span class="tag mid">可换 EF Core</span></td><td>省 3–5 人日；代价是启动 +30~60 ms、内存 +10~20 MB、N+1 回归</td></tr>
+      <tr><td><code>007</code></td><td>不与 Syncthing BEP 互通</td><td><span class="tag same">不变</span></td><td>与 AOT 无关</td></tr>
+      <tr><td><code>008</code></td><td><code>net11.0</code> 但只用 .NET 10 API</td><td><span class="tag same">不变</span></td><td>不再需要 API 白名单；AOT 反而更需要锁 SDK</td></tr>
+    </tbody>
+  </table>
+  <p class="note-b" style="margin-top:18px">
+    读数：8 条里 <b>6 条与 AOT 无关</b>，1 条可换更省事的实现，<b>只有 1 条（UI）由 AOT 决定</b>。
+    AOT 没有把架构绑死，它只砍掉了 GUI 和几条便利路径。若走非 AOT，多出来的不是"免费架构"，
+    而是一个 GUI（+8~12 人日）和一个运行时分发问题（+2 人日）。
+  </p>
+</section>
+
+<section>
+  <h2><span class="n">08</span>成本核算（诚实版）</h2>
+  <p class="lede">口径：1 名熟悉 C# 的工程师全职 1 人日，含自测。目标线是 v0.2 的 72 人日 / 上限 94。</p>
+  <div class="cost">
+    <div>
+      <h3 style="margin-top:0">AOT 相对路线 A 的增量</h3>
+      <ul class="cl">
+        <li><span class="w">交叉编译 CI 矩阵 + AOT 容器（M0 就要做）</span><span class="v p">+2</span></li>
+        <li><span class="w">序列化源生成（每个消息类型两处改动）</span><span class="v p">+2</span></li>
+        <li><span class="w">手写 SQL 映射 + 迁移阶梯（6 张表）</span><span class="v p">+4</span></li>
+        <li><span class="w">显式 DI 注册清单 + 防漂移脚本</span><span class="v p">+1</span></li>
+        <li><span class="w">AOT 静默失效的排查与返工（最大不确定性）</span><span class="v p">+3 ~ +8</span></li>
+        <li><span class="w">自建 metrics / 状态快照（替代 EventPipe）</span><span class="v p">+3</span></li>
+        <li><span class="w">崩溃符号与诊断包</span><span class="v p">+1</span></li>
+        <li style="border-top:1px solid var(--line);margin-top:4px"><span class="w">运行时分发 / 版本冲突处理（省下）</span><span class="v n">−2</span></li>
+        <li><span class="w">产物体积优化（省下）</span><span class="v n">−1</span></li>
+      </ul>
+    </div>
+    <div class="sum">
+      <div class="k">净差（不含 GUI 取舍）</div>
+      <div class="big">+13 ~ +18</div>
+      <div class="note">占 72 人日的 <b>18% ~ 25%</b>。</div>
+      <hr>
+      <div class="k">若把"不做 GUI"也算作收益</div>
+      <div class="big">+1 ~ +10</div>
+      <div class="note">但这是产品取舍，不宜当工程收益记账。</div>
+      <hr>
+      <div class="k">加 30% 不确定性后</div>
+      <div class="big">89 ~ 95</div>
+      <div class="note">对照 v0.2 的上限 94：<b>区间不变</b>，AOT 的成本已经包含在现有预算里，不需要额外申请。</div>
+    </div>
+  </div>
+  <p class="note-a" style="margin-top:18px">
+    <b>但真正的成本不是人日，是一笔永久税</b>：每引入一个新依赖，都要先查 AOT 兼容性。
+    它不随时间消失，只随依赖数量增长。唯一的对冲是<b>把依赖数量按住</b>——
+    v0.2 的依赖清单本来就短（SQLite / protobuf / System.CommandLine / Kestrel），
+    不是审美偏好，是为了让这笔税可支付。
+  </p>
+</section>
+
+<section>
+  <h2><span class="n">09</span>什么条件下结论会翻转</h2>
+  <p class="lede">预研的价值一半在结论，一半在写清楚 flip 条件。四条 kill criteria。</p>
+  <table>
+    <thead>
+      <tr><th style="width:52px">#</th><th>触发条件</th><th style="width:120px">判定</th><th>应对</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>K1</code></td><td>产品必须要桌面窗口（托盘 + 右键菜单 + 进度条）</td><td><span class="tag big">冲突</span></td><td>改走路线 B（Avalonia +45 MB）。ADR-002 需新开 ADR 推翻，不改原文</td></tr>
+      <tr><td><code>K2</code></td><td>需要"用户自己写扩展"（脚本 / 插件 / 自定义后端）</td><td><span class="tag mid">冲突</span></td><td>插件走<b>进程外</b>（F4 出路 ③），不改 AOT</td></tr>
+      <tr><td><code>K3</code></td><td>M3 前发现某必需库不兼容，替代成本 &gt; 15 人日</td><td><span class="tag mid">超阈值</span></td><td>降级路线 B，功能不变，体积 45–65 MB</td></tr>
+      <tr><td><code>K4</code></td><td>目标机已统一预装 .NET 11（企业管控环境）</td><td><span class="tag same">收益骤降</span></td><td>走路线 A，省 16–21 人日；仍建议保留"静态可达"的编码约束</td></tr>
+    </tbody>
+  </table>
+  <p class="note-b" style="margin-top:18px">
+    <b>K4 需要你回答</b>，因为它决定这份文档的结论强度：这个工具最终是
+    <b>分发给不受控的用户/客户</b>（→ AOT 收益极高），还是<b>内网几十台自己人用</b>
+    （→ 路线 A 更省）。v0.2 按"AOT 优先"设计，隐含假设是前者。
+    如果实际是后者，72 人日里约 15 人日可以省下——但省下的是工程时间，不是产品能力。
+  </p>
+</section>
+
+<section>
+  <h2><span class="n">10</span>两天的对照实验：把估算变数据</h2>
+  <p class="lede">
+    预研不该停在估算区间。M0 之前花 2 天做 spike，同一份代码两个 publish profile，
+    唯一变量是 <code>PublishAot</code>。
+  </p>
+  <table>
+    <thead>
+      <tr><th>指标</th><th>怎么测</th><th style="width:210px">Go / No-Go 阈值</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>产物大小</td><td><code>ls -l</code> 单文件</td><td>AOT ≤ 26 MB（留 4 MB 余量到 G5）</td></tr>
+      <tr><td>冷启动</td><td>进程起 → 打印 <code>ready</code>，10 次取中位数</td><td>AOT ≤ 100 ms</td></tr>
+      <tr><td>稳态 RSS</td><td>跑 5 分钟后 WorkingSet</td><td>AOT ≤ 50 MB</td></tr>
+      <tr><td>SQLite 写 10 万行</td><td>批量事务 + Stopwatch</td><td>两者差 ≤ 10%</td></tr>
+      <tr><td>JSON 1 MB × 1000</td><td><b>BenchmarkDotNet</b>（别用 Stopwatch，会测到 Tier-0）</td><td>AOT 差 ≤ 30%</td></tr>
+      <tr><td>发布耗时</td><td><code>time dotnet publish</code></td><td>AOT ≤ 5 min（超了说明依赖太重）</td></tr>
+    </tbody>
+  </table>
+  <p class="note-b" style="margin-top:16px">
+    最小可用集必须包含四个不确定性最大的东西，缺一个结论就不可信：<b>SQLite 原生库打包</b>、
+    <b>Kestrel + StaticFiles</b>、<b>JSON 源生成</b>、<b>FastCDC 的 Span 内层循环</b>（唯一可能被 PGO 拉开差距的热点）。
+    实验结论要落成 <code>docs/spike/aot-vs-jit-2026-11.md</code> 提交进仓库；
+    <b>估算替换掉时要保留原估算</b>——这样半年后能看出当初错在哪。
+  </p>
+</section>
+
+<section>
+  <h2><span class="n">11</span>建议</h2>
+  <p class="lede">维持 ADR-008 不变。理由不是"更快"——它不是。</p>
+  <div class="verdict">
+    <div class="vc">
+      <div class="num">理由一 · 强</div>
+      <div class="h">单文件 22 MB、零运行时依赖</div>
+      <div class="d">这是"分发给不受控用户"的前提。若 K4 为真（内网已装运行时），这条强度降为中。</div>
+    </div>
+    <div class="vc">
+      <div class="num">理由二 · 中</div>
+      <div class="h">40–80 ms 冷启动</div>
+      <div class="d">让"CLI 每次新进程"的形态成立，而不是养一个必须常驻才能响应的客户端。</div>
+    </div>
+    <div class="vc">
+      <div class="num">理由三 · 中</div>
+      <div class="h">无 JIT → 无 RWX 页、无 Assembly.Load</div>
+      <div class="d">对一个暴露 22000 端口的守护进程，这是实打实的攻击面收敛，不是纸面收益。</div>
+    </div>
+  </div>
+
+  <h3>ADR-009（提案，待批准）· 执行模型分轨</h3>
+  <table>
+    <tbody>
+      <tr><th style="width:110px">Status</th><td>Proposed —— 本次预研唯一建议新增的决策，不推翻任何既有 ADR</td></tr>
+      <tr><th>Context</th><td>Native AOT 项目在本地运行时本来就是 JIT 的。若团队据此认为"测试绿了就能发"，会把 §06 的静默失败直接放到用户机器上</td></tr>
+      <tr><th>Decision</th><td>① 开发与单测一律 <code>dotnet test</code>（JIT）；② <b>唯一可信的验证是真发布产物 + <code>--selftest</code>，每 PR 跑</b>；③ 所有库项目 <code>IsAotCompatible=true</code>，让分析器在 build 期红；④ 任何"仅 JIT 能过"的路径<b>视为缺陷</b>，不视为环境差异</td></tr>
+      <tr><th>代价</th><td>每 PR 多 2–4 min（M0 实测后固化）；CI 必须缓存 AOT 中间产物，否则反馈时长不可接受</td></tr>
+      <tr><th>回退成本</th><td><b>零</b>。这是流程约束，不写进代码</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section>
+  <h2><span class="n">12</span>一句话回答"到底差在哪"</h2>
+  <table>
+    <tbody>
+      <tr><th style="width:190px">差几个编译开关</th><td>一个（<code>PublishAot</code>）</td></tr>
+      <tr><th>差几处代码结构</th><td>五处（F1–F3、F6，加 F4 的扩展点形态）</td></tr>
+      <tr><th>差几条 ADR</th><td>一条（UI）；另一条（协议）常被误算进来</td></tr>
+      <tr><th>差多少工作量</th><td>+13 ~ +18 人日（不含 GUI 取舍），已落在现有 94 人日区间内</td></tr>
+      <tr><th>最该担心的</th><td>不是体积，不是性能，是<b>"静默做错事"</b></td></tr>
+      <tr><th>最该先做的</th><td>§10 那两天的对照实验</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<footer>
+  <div>主文档：<code>docs/AOT架构差异预研.md</code>（477 行，12 节）· 上游基线：<code>docs/架构开发文档.md</code> v0.2</div>
+  <div style="margin-top:6px">本页仅作评审导航；一切以主文档为准。v0.1 · 2026-11-22</div>
+</footer>
+
+</div>
+</body>
+</html>

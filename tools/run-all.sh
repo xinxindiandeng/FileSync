@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# run-all.sh —— 一条命令跑完全部门禁（CI 的唯一入口）。
+#
+# 用法：
+#   bash tools/run-all.sh          # 全量（含 AOT 发布，约 1–2 分钟）
+#   bash tools/run-all.sh --fast   # 跳过 AOT 发布（改代码时用这个）
+#
+# 覆盖：构建、6 个自检程序、daemon --selftest、5 道静态门禁、AOT 门禁。
+# 不覆盖：UI 的 AOT 发布（体积大、耗时长，单独由 tools/check-aot-ui.sh 跑）；
+#         真实两机同步（Engine 尚未接通，见 docs/项目进度审计.md）。
+#
+# 判定纪律：每个测试不只判退出码，还判 **PASS 条数下限**。
+# 只判退出码会被"零项检查"喂饱（探针骨架被改坏时 failed=0 照样成立）。
+set -u
+. "$(dirname "$0")/lib.sh"
+
+FAST=0
+if [ "${1:-}" = "--fast" ]; then
+  FAST=1
+fi
+
+export TMP="${TMP:-$ROOT/out/tmp}"
+export TEMP="$TMP"
+export MSYS_NO_PATHCONV=1
+mkdir -p "$TMP" "$ROOT/out" 2>/dev/null || true
+
+printf '== run-all (fast=%s) ==\n' "$FAST"
+
+if ! command -v dotnet >/dev/null 2>&1; then
+  bad "找不到 dotnet" "把 SDK 放进 PATH"
+  MIN_CHECKS=1
+  summary
+fi
+
+# ⚠ 同 check-aot：设了 MSYS_NO_PATHCONV=1 之后，POSIX 绝对路径会被 dotnet 当成开关（MSB1001）。
+# 统一 cd 到仓库根 + 相对路径，脚本在 Git Bash 与纯 Windows 下行为一致。
+cd "$ROOT" || exit 1
+
+BUILD_LOG="$ROOT/out/run-all-build.log"
+if dotnet build "FSync.slnx" -v m > "$BUILD_LOG" 2>&1; then
+  WARN="$(grep -cE 'warning [A-Z]+[0-9]+' "$BUILD_LOG" || true)"
+  if [ "$WARN" -eq 0 ]; then
+    ok "dotnet build（0 警告）"
+  else
+    bad "dotnet build 有 $WARN 条警告" "$(grep -E 'warning [A-Z]+[0-9]+' "$BUILD_LOG" | head -2 | tr '\n' ' ')"
+  fi
+else
+  bad "dotnet build 失败" "$(grep -E 'error [A-Z]+[0-9]+' "$BUILD_LOG" | head -3 | tr '\n' ' ')"
+  MIN_CHECKS=2
+  summary
+fi
+
+# name|dll|PASS 下限（下限 = 当前值留约 5% 余量；删减检查项必须有意为之并同步改这里）
+TESTS="
+Core|tests/FileSync.Core.Tests/bin/Debug/net11.0/FileSync.Core.Tests.dll|140
+Protocol|tests/FileSync.Protocol.Tests/bin/Debug/net11.0/FileSync.Protocol.Tests.dll|42
+Scanner|tests/FileSync.Scanner.Tests/bin/Debug/net11.0/FileSync.Scanner.Tests.dll|54
+Storage|tests/FileSync.Storage.Tests/bin/Debug/net11.0/FileSync.Storage.Tests.dll|130
+Transport|tests/FileSync.Transport.Tests/bin/Debug/net11.0/FileSync.Transport.Tests.dll|38
+Ui.Core|tests/FileSync.Ui.Core.SelfCheck/bin/Debug/net11.0/FileSync.Ui.Core.SelfCheck.dll|28
+"
+
+for row in $TESTS; do
+  name="${row%%|*}"
+  rest="${row#*|}"
+  dll="${rest%%|*}"
+  min="${rest##*|}"
+
+  if [ ! -f "$ROOT/$dll" ]; then
+    bad "$name: 找不到测试产物" "$dll"
+    continue
+  fi
+
+  LOG="$ROOT/out/test-$name.log"
+  dotnet "$dll" > "$LOG" 2>&1
+  code=$?
+  pass="$(grep -cE '^[[:space:]]*PASS' "$LOG" || true)"
+
+  if [ "$code" -eq 0 ] && [ "$pass" -ge "$min" ]; then
+    ok "$name：$pass 条通过"
+  else
+    bad "$name：exit=$code PASS=$pass（下限 $min）" "$(grep -E 'FAIL' "$LOG" | head -2 | tr '\n' ' ')"
+  fi
+done
+
+SELF_LOG="$ROOT/out/test-host-selftest.log"
+dotnet "src/FileSync.Host/bin/Debug/net11.0/FileSync.Host.dll" --selftest > "$SELF_LOG" 2>&1
+self_code=$?
+self_pass="$(grep -c '^PASS' "$SELF_LOG" || true)"
+if [ "$self_code" -eq 0 ] && [ "$self_pass" -ge 9 ]; then
+  ok "daemon --selftest：$self_pass 项通过"
+else
+  bad "daemon --selftest：exit=$self_code PASS=$self_pass（下限 9）" "$(grep '^FAIL' "$SELF_LOG" | head -2 | tr '\n' ' ')"
+fi
+
+GATES="check-layers check-ui-deps check-ui-tokens check-banned check-deps"
+if [ "$FAST" -eq 0 ]; then
+  GATES="$GATES check-aot"
+fi
+
+for gate in $GATES; do
+  GLOG="$ROOT/out/gate-$gate.log"
+  if bash "$ROOT/tools/$gate.sh" > "$GLOG" 2>&1 && grep -q '^RESULT=PASS' "$GLOG"; then
+    ok "$gate"
+  else
+    bad "$gate" "$(grep -E '^  FAIL' "$GLOG" | head -3 | tr '\n' ' ')"
+  fi
+done
+
+MIN_CHECKS="${MIN_CHECKS:-12}"
+summary

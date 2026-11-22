@@ -1,0 +1,881 @@
+using System.Diagnostics;
+using FileSync.Core;
+using FileSync.Storage;
+using Microsoft.Data.Sqlite;
+
+// 自检入口：所有断言都在这里，失败即非零退出码。
+var failures = 0;
+var checks = 0;
+
+void Check(string name, bool condition)
+{
+    checks++;
+    if (condition)
+    {
+        Console.WriteLine($"  PASS  {name}");
+        return;
+    }
+
+    failures++;
+    Console.WriteLine($"  FAIL  {name}");
+}
+
+void Throws<T>(string name, Action action) where T : Exception
+{
+    checks++;
+    try
+    {
+        action();
+    }
+    catch (T)
+    {
+        Console.WriteLine($"  PASS  {name}");
+        return;
+    }
+    catch (Exception ex)
+    {
+        failures++;
+        Console.WriteLine($"  FAIL  {name}（抛了 {ex.GetType().Name}）");
+        return;
+    }
+
+    failures++;
+    Console.WriteLine($"  FAIL  {name}（没有抛异常）");
+}
+
+// 确定性伪随机数据：xorshift，不依赖 Random，失败可复现。
+static byte[] MakeData(int length, uint seed)
+{
+    var data = new byte[length];
+    var state = seed == 0 ? 0x9E3779B9u : seed;
+    for (var i = 0; i < data.Length; i++)
+    {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        data[i] = (byte)state;
+    }
+
+    return data;
+}
+
+// junction 不需要管理员权限，但要求 NTFS；创建失败时由调用方决定如何断言。
+static bool TryMakeJunction(string link, string target)
+{
+    try
+    {
+        using var process = Process.Start(new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{link}\" \"{target}\"")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        });
+        if (process is null)
+        {
+            return false;
+        }
+
+        // 必须先读走输出再等待，否则子进程可能因管道写满而卡住。
+        _ = process.StandardOutput.ReadToEnd();
+        _ = process.StandardError.ReadToEnd();
+        process.WaitForExit();
+        return process.ExitCode == 0 && Directory.Exists(link);
+    }
+    catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+    {
+        return false;
+    }
+}
+
+// 独立连接：用来验证 IndexStore 关闭后磁盘上的真实状态（WAL/版本号/表结构）。
+static SqliteConnection OpenRaw(string path)
+{
+    var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+    {
+        DataSource = path,
+        Pooling = false,
+    }.ToString());
+    connection.Open();
+    return connection;
+}
+
+static object? Scalar(SqliteConnection connection, string sql)
+{
+    using var command = connection.CreateCommand();
+    command.CommandText = sql;
+    return command.ExecuteScalar();
+}
+
+// 直接写 entry 表：M02 只读，用 SQL 造数据比等 M03 的批量写更早覆盖查询契约。
+static void InsertEntry(
+    SqliteConnection connection,
+    SqliteTransaction transaction,
+    long id,
+    long parentId,
+    string name,
+    bool deleted,
+    long seq,
+    byte[]? fsFileId,
+    byte[] version)
+{
+    using var command = connection.CreateCommand();
+    command.Transaction = transaction;
+    command.CommandText = """
+        INSERT INTO entry(id, parent_id, name, type, size, mtime_utc, fs_file_id, version, deleted, seq, block_size)
+        VALUES($id, $parent, $name, 0, 10, 0, $fid, $ver, $deleted, $seq, 3)
+        """;
+    command.Parameters.AddWithValue("$id", id);
+    command.Parameters.AddWithValue("$parent", parentId);
+    command.Parameters.AddWithValue("$name", name);
+    command.Parameters.AddWithValue("$fid", (object?)fsFileId ?? DBNull.Value);
+    command.Parameters.AddWithValue("$ver", version);
+    command.Parameters.AddWithValue("$deleted", deleted ? 1 : 0);
+    command.Parameters.AddWithValue("$seq", seq);
+    command.ExecuteNonQuery();
+}
+
+static void InsertBlock(
+    SqliteConnection connection,
+    SqliteTransaction transaction,
+    long entryId,
+    int index,
+    long offset,
+    int length,
+    byte[] hash)
+{
+    using var command = connection.CreateCommand();
+    command.Transaction = transaction;
+    command.CommandText = "INSERT INTO block(entry_id, idx, off, len, hash) VALUES($e, $i, $o, $l, $h)";
+    command.Parameters.AddWithValue("$e", entryId);
+    command.Parameters.AddWithValue("$i", index);
+    command.Parameters.AddWithValue("$o", offset);
+    command.Parameters.AddWithValue("$l", length);
+    command.Parameters.AddWithValue("$h", hash);
+    command.ExecuteNonQuery();
+}
+
+// M03 的输入行。version 用真实编码，避免"测试能过、真数据解不开"。
+static EntryRow MakeEntry(long id, long parentId, string name, long seq = 0, bool deleted = false)
+{
+    var version = FileVersion.Encode(new FileVersion(VersionVector.Empty, 0));
+    return new EntryRow(id, parentId, name, 0, 10, 0, null, version, deleted, seq == 0 ? id : seq, 3);
+}
+
+// 全部测试在一个临时目录里跑，退出时整体删除（失败也删，避免污染 %TEMP%）。
+var root = Path.Join(Path.GetTempPath(), "fsync-storage-selftest-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(root);
+
+try
+{
+    var tempDir = Path.Join(root, AtomicWriter.TempDirectoryName);
+    Directory.CreateDirectory(tempDir);
+
+    Console.WriteLine("== 分段写（乱序） ==");
+    var partPath = Path.Join(tempDir, "1.0badc0de.part");
+    using (var part = await PartWriter.OpenAsync(partPath, 10, default))
+    {
+        await part.WriteAtAsync(5, new byte[] { 5, 6, 7, 8, 9 }, 1, default);
+        Check("只收到后半段时未完成", !part.IsComplete);
+
+        await part.WriteAtAsync(0, new byte[] { 0, 1, 2, 3, 4 }, 0, default);
+        Check("乱序收齐后完成", part.IsComplete);
+
+        Throws<InvalidOperationException>(
+            "越界写抛异常",
+            () => part.WriteAtAsync(8, new byte[5], 2, default).GetAwaiter().GetResult());
+
+        await part.WriteAtAsync(0, new byte[] { 9, 9, 9, 9, 9 }, 0, default);
+        Check("重复写同一区间仍完成", part.IsComplete);
+    }
+
+    Check("乱序写内容落到正确偏移", File.ReadAllBytes(partPath).SequenceEqual(new byte[] { 9, 9, 9, 9, 9, 5, 6, 7, 8, 9 }));
+
+    Console.WriteLine("== 提交分支 ==");
+    var firstTemp = Path.Join(tempDir, "7.deadbeef.part");
+    File.WriteAllBytes(firstTemp, [1, 2, 3]);
+    var target = Path.Join(root, "target.bin");
+
+    Check("首次提交（目标不存在）→ Committed",
+        await AtomicWriter.CommitAsync(firstTemp, target, default) == CommitOutcome.Committed);
+    Check("目标内容正确", File.ReadAllBytes(target).SequenceEqual(new byte[] { 1, 2, 3 }));
+    Check("提交后临时文件消失", !File.Exists(firstTemp));
+
+    var secondTemp = Path.Join(tempDir, "8.deadbeef.part");
+    File.WriteAllBytes(secondTemp, [4, 5, 6, 7]);
+    Check("已存在目标 → Replace → Committed",
+        await AtomicWriter.CommitAsync(secondTemp, target, default) == CommitOutcome.Committed);
+    Check("内容被替换", File.ReadAllBytes(target).SequenceEqual(new byte[] { 4, 5, 6, 7 }));
+    Check("替换后临时文件消失", !File.Exists(secondTemp));
+
+    var directoryTarget = Path.Join(root, "adir");
+    Directory.CreateDirectory(directoryTarget);
+    var thirdTemp = Path.Join(tempDir, "9.deadbeef.part");
+    File.WriteAllBytes(thirdTemp, [1]);
+    Check("目标是目录 → TargetIsDirectory",
+        await AtomicWriter.CommitAsync(thirdTemp, directoryTarget, default) == CommitOutcome.TargetIsDirectory);
+    Check("临时文件不存在 → Failed",
+        await AtomicWriter.CommitAsync(Path.Join(tempDir, "missing.part"), Path.Join(root, "x.bin"), default)
+        == CommitOutcome.Failed);
+
+    Throws<OperationCanceledException>(
+        "已取消 → 抛 OCE",
+        () => AtomicWriter.CommitAsync(thirdTemp, target, new CancellationToken(canceled: true)).GetAwaiter().GetResult());
+
+    Console.WriteLine("== 落盘不变量 ==");
+    var okState = new CommitState(
+        Path.Join(tempDir, "1.aaaaaaaa.part"), Path.Join(root, "ok.bin"), 10, 10, TempDurable: true, VersionAdvanced: true);
+    AtomicWriter.AssertInvariants(okState);
+    Check("合法状态不抛", true);
+    Throws<InvalidOperationException>("长度不完整 → 抛", () => AtomicWriter.AssertInvariants(okState with { ActualSize = 9 }));
+    Throws<InvalidOperationException>(
+        "版本前进但数据未落盘 → 抛",
+        () => AtomicWriter.AssertInvariants(okState with { TempDurable = false }));
+    Throws<InvalidOperationException>(
+        "跨卷 → 抛",
+        () => AtomicWriter.AssertInvariants(okState with { DestinationPath = @"\\server\share\ok.bin" }));
+    Throws<InvalidOperationException>(
+        "空路径 → 抛",
+        () => AtomicWriter.AssertInvariants(okState with { TempPath = "" }));
+
+    Console.WriteLine("== 孤儿清理 ==");
+    var sweepRoot = Path.Join(root, "sweep");
+    var sweepTmp = Path.Join(sweepRoot, AtomicWriter.TempDirectoryName);
+    Directory.CreateDirectory(sweepTmp);
+    File.WriteAllBytes(Path.Join(sweepTmp, "11.aaaaaaaa.part"), [1]);
+    File.WriteAllBytes(Path.Join(sweepTmp, "12.bbbbbbbb.part"), [1]);
+    File.WriteAllBytes(Path.Join(sweepTmp, "junk.part"), [1]);
+    File.WriteAllText(Path.Join(sweepTmp, "keep.txt"), "x");
+
+    Check("清理返回删除数", AtomicWriter.SweepOrphans(sweepRoot, new HashSet<long> { 11 }) == 2);
+    Check("活跃 entryId 的 .part 保留", File.Exists(Path.Join(sweepTmp, "11.aaaaaaaa.part")));
+    Check("无记录的 .part 被删", !File.Exists(Path.Join(sweepTmp, "12.bbbbbbbb.part")));
+    Check("非 .part 文件不动", File.Exists(Path.Join(sweepTmp, "keep.txt")));
+    Check("没有临时目录 → 0", AtomicWriter.SweepOrphans(Path.Join(root, "nothing"), new HashSet<long>()) == 0);
+
+    Console.WriteLine("== 块映射 ==");
+    var mapRoot = Path.Join(root, "maps");
+    Directory.CreateDirectory(mapRoot);
+
+    Check("文件不存在 → Missing",
+        (await BlockMapBuilder.BuildAsync(Path.Join(mapRoot, "nope.bin"), default)).IsMissing);
+
+    var emptyPath = Path.Join(mapRoot, "empty.bin");
+    await File.WriteAllBytesAsync(emptyPath, []);
+    var emptyMap = await BlockMapBuilder.BuildAsync(emptyPath, default);
+    Check("空文件 → 空块表且版本 1", emptyMap.IsEmpty && emptyMap.Size == 0 && emptyMap.CdcVersion == 1);
+
+    var smallData = MakeData(300 * 1024, 7);
+    var smallPath = Path.Join(mapRoot, "small.bin");
+    await File.WriteAllBytesAsync(smallPath, smallData);
+    var smallMap = await BlockMapBuilder.BuildAsync(smallPath, default);
+    Check("小文件整文件单块",
+        smallMap.Blocks.Count == 1 && smallMap.Blocks[0].Offset == 0 && smallMap.Blocks[0].Size == smallData.Length);
+    Check("小文件哈希等于 SHA-256", smallMap.Blocks[0].Hash == BlockHasher.Compute(smallData));
+    Check("小文件 CDC 版本 1", smallMap.CdcVersion == 1 && smallMap.Size == smallData.Length);
+
+    var bigData = MakeData(3 * 1024 * 1024, 11);
+    var bigPath = Path.Join(mapRoot, "big.bin");
+    await File.WriteAllBytesAsync(bigPath, bigData);
+    var bigMap = await BlockMapBuilder.BuildAsync(bigPath, default);
+    var bigParams = CdcParams.ForFileSize(bigData.Length);
+
+    Check("3 MiB 切成多块", bigMap.Blocks.Count > 1);
+    Check("3 MiB CDC 版本 2", bigMap.CdcVersion == 2);
+
+    var contiguous = true;
+    long covered = 0;
+    foreach (var block in bigMap.Blocks)
+    {
+        if (block.Offset != covered || block.Size <= 0 || block.Size > bigParams.Max)
+        {
+            contiguous = false;
+        }
+
+        covered += block.Size;
+    }
+
+    Check("块首尾相接、长度不超 Max、总和等于文件大小", contiguous && covered == bigMap.Size);
+    Check("非末尾块不小于 Min",
+        bigMap.Blocks.Take(bigMap.Blocks.Count - 1).All(b => b.Size >= bigParams.Min));
+    Check("每块哈希可复算",
+        bigMap.Blocks.All(b => BlockHasher.Compute(bigData.AsSpan((int)b.Offset, b.Size)) == b.Hash));
+
+    using (var exclusive = new FileStream(smallPath, FileMode.Open, FileAccess.Read, FileShare.None))
+    {
+        Check("被独占打开 → Locked", (await BlockMapBuilder.BuildAsync(smallPath, default)).IsLocked);
+    }
+
+    using (var handle = File.OpenHandle(smallPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+    {
+        var fromHandle = await BlockMapBuilder.BuildFromHandleAsync(handle, smallData.Length, default);
+        Check("句柄入口与路径入口一致",
+            fromHandle.Blocks.Count == 1 && fromHandle.Blocks[0].Hash == smallMap.Blocks[0].Hash);
+    }
+
+    Throws<OperationCanceledException>(
+        "已取消 → 抛 OCE",
+        () => BlockMapBuilder.BuildAsync(smallPath, new CancellationToken(canceled: true)).GetAwaiter().GetResult());
+
+    Console.WriteLine("== 路径实现化 ==");
+    var probePath = Path.Join(root, "probe.txt");
+    File.WriteAllText(probePath, "p");
+    string canonicalRoot;
+    using (var handle = File.OpenHandle(probePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+    {
+        var finalPath = PathRealizer.GetFinalPath(handle);
+        Check("GetFinalPath 去掉 \\\\?\\ 前缀且文件存在",
+            !finalPath.StartsWith(@"\\?\") && File.Exists(finalPath));
+        canonicalRoot = Path.GetDirectoryName(finalPath)!;
+        Check("根内路径 → EnsureUnderRoot true", PathRealizer.EnsureUnderRoot(canonicalRoot, finalPath));
+    }
+
+    Check("普通路径无重解析点",
+        !PathRealizer.HasReparsePointInChain(root, "probe.txt", out var offender) && offender.Length == 0);
+    Check("不存在的段 → 无重解析点", !PathRealizer.HasReparsePointInChain(root, "nothere/deep.txt", out _));
+    Check("非法相对路径 → 按风险拒绝", PathRealizer.HasReparsePointInChain(root, "a/../b", out _));
+
+    // P0-2 的关键用例：字符串层会放行，只有句柄层能发现"根内的链接指向根外"。
+    var linkRoot = Path.Join(Path.GetTempPath(), "fsync-link-root-" + Guid.NewGuid().ToString("N"));
+    var linkTarget = Path.Join(Path.GetTempPath(), "fsync-link-target-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(linkRoot);
+    Directory.CreateDirectory(linkTarget);
+    File.WriteAllText(Path.Join(linkTarget, "secret.txt"), "outside");
+    var junction = Path.Join(linkRoot, "jlink");
+    try
+    {
+        var made = TryMakeJunction(junction, linkTarget);
+        Check("junction 创建成功（P0-2 前置）", made);
+        if (made)
+        {
+            const string rel = "jlink/secret.txt";
+            Check("字符串层放行 junction 路径", PathGuard.Check(rel) == PathCheck.Ok);
+
+            using var handle = File.OpenHandle(
+                PathGuard.Join(linkRoot, rel), FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            var finalPath = PathRealizer.GetFinalPath(handle);
+            Check("句柄层解析出根外目标", !PathRealizer.EnsureUnderRoot(linkRoot, finalPath));
+            Check("重解析点链检查命中",
+                PathRealizer.HasReparsePointInChain(linkRoot, rel, out var chainOffender)
+                && chainOffender.EndsWith("jlink", StringComparison.OrdinalIgnoreCase));
+        }
+    }
+    finally
+    {
+        // 先删 junction（只删链接，不动目标），再删两个目录，避免误删链接指向的内容。
+        try
+        {
+            Directory.Delete(junction);
+        }
+        catch (DirectoryNotFoundException)
+        {
+        }
+
+        Directory.Delete(linkRoot, recursive: true);
+        Directory.Delete(linkTarget, recursive: true);
+    }
+
+    Console.WriteLine("== 版本库快照 ==");
+    var versionFolder = Path.Join(root, "vfolder");
+    Directory.CreateDirectory(Path.Join(versionFolder, "docs"));
+    var source = Path.Join(versionFolder, "docs", "report.xlsx");
+    File.WriteAllText(source, "v1");
+
+    var clockNow = new DateTimeOffset(2026, 11, 22, 3, 15, 2, TimeSpan.Zero);
+    var versioner = new Versioner(versionFolder, new FixedClock(clockNow));
+
+    Check("策略关闭 → null",
+        await versioner.SnapshotAsync(
+            new VersionRequest("f1", "docs/report.xlsx", 0x7f3a1c02, VersionStrategy.Off), default) is null);
+    Check("非法相对路径 → 空串",
+        await versioner.SnapshotAsync(
+            new VersionRequest("f1", "docs/../report.xlsx", 0x7f3a1c02, VersionStrategy.Staggered), default) == "");
+    Check("源文件不存在 → null",
+        await versioner.SnapshotAsync(
+            new VersionRequest("f1", "docs/none.txt", 1, VersionStrategy.Staggered), default) is null);
+
+    var snapshot = await versioner.SnapshotAsync(
+        new VersionRequest("f1", "docs/report.xlsx", 0x7f3a1c02, VersionStrategy.Staggered), default);
+    Check("快照返回存在的路径", !string.IsNullOrEmpty(snapshot) && File.Exists(snapshot));
+    Check("快照在 .fsync-versions/<folder>/<路径> 下",
+        snapshot!.StartsWith(versioner.VersionRoot) && snapshot.Contains(Path.Join("f1", "docs", "report.xlsx")));
+    Check("文件名 = 时间戳 + 设备短 ID + 扩展名",
+        Path.GetFileName(snapshot) == "20261122-031502Z-000000007f3a1c02.xlsx");
+    Check("快照内容与原文件一致", File.ReadAllText(snapshot) == "v1");
+
+    var duplicate = await versioner.SnapshotAsync(
+        new VersionRequest("f1", "docs/report.xlsx", 0x7f3a1c02, VersionStrategy.Staggered), default);
+    Check("同秒重名自动加序号", duplicate is not null && duplicate != snapshot && duplicate.Contains("-2."));
+
+    Console.WriteLine("== 版本库列表 ==");
+    File.WriteAllText(source, "v2");
+    await versioner.SnapshotAsync(
+        new VersionRequest("f1", "docs/report.xlsx", 0x7f3a1c02, VersionStrategy.Staggered, clockNow.AddHours(1)),
+        default);
+
+    var listed = await versioner.ListAsync("f1", "docs/report.xlsx", default);
+    Check("列表包含全部版本", listed.Count == 3);
+    Check("列表按时间倒序", listed[0].CreatedUtc == clockNow.AddHours(1));
+    Check("列表解析出设备短 ID", listed[0].DeviceShort == 0x7f3a1c02);
+    Check("不存在的文件 → 空列表",
+        (await versioner.ListAsync("f1", "docs/none.txt", default)).Count == 0);
+
+    Console.WriteLine("== 版本库修剪 ==");
+    var now = new DateTimeOffset(2026, 11, 22, 12, 0, 0, TimeSpan.Zero);
+    TimeSpan[] offsets =
+    [
+        TimeSpan.Zero,
+        TimeSpan.FromMinutes(-10),
+        TimeSpan.FromMinutes(-20),
+        TimeSpan.FromHours(-3),
+        TimeSpan.FromDays(-2),
+        TimeSpan.FromDays(-40),
+        TimeSpan.FromDays(-100),
+    ];
+
+    var simpleRoot = Path.Join(root, "prune-simple");
+    Directory.CreateDirectory(simpleRoot);
+    var simpleSource = Path.Join(simpleRoot, "a.txt");
+    File.WriteAllText(simpleSource, "x");
+    var simple = new Versioner(simpleRoot, new FixedClock(now));
+    foreach (var offset in offsets)
+    {
+        await simple.SnapshotAsync(
+            new VersionRequest("f9", "a.txt", 1, new VersionStrategy(VersionStrategyKind.Simple), now + offset),
+            default);
+    }
+
+    Check("simple 只删超出 N 的版本",
+        await simple.PruneAsync("f9", new VersionStrategy(VersionStrategyKind.Simple, KeepRecent: 2), default)
+        == offsets.Length - 2);
+    Check("simple 修剪后剩 2 个", (await simple.ListAsync("f9", "a.txt", default)).Count == 2);
+
+    var staggerRoot = Path.Join(root, "prune-stagger");
+    Directory.CreateDirectory(staggerRoot);
+    var staggerSource = Path.Join(staggerRoot, "a.txt");
+    File.WriteAllText(staggerSource, "x");
+    var stagger = new Versioner(staggerRoot, new FixedClock(now));
+    foreach (var offset in offsets)
+    {
+        await stagger.SnapshotAsync(
+            new VersionRequest("f9", "a.txt", 1, VersionStrategy.Staggered, now + offset), default);
+    }
+
+    // 同一小时槽只留最新：-10m/-20m 与 now 同槽 → 删 2；-3h、-2d、-40d 各自独立槽 → 留；-100d 超出 12 周 → 删。
+    Check("staggered 按槽修剪", await stagger.PruneAsync("f9", VersionStrategy.Staggered, default) == 3);
+    Check("staggered 修剪后剩 4 个", (await stagger.ListAsync("f9", "a.txt", default)).Count == 4);
+    Check("Off 不修剪", await stagger.PruneAsync("f9", VersionStrategy.Off, default) == 0);
+
+    Console.WriteLine("== 索引连接与迁移 ==");
+    var dbPath = Path.Join(root, "index.db");
+    using (var store = IndexStore.Open(dbPath))
+    {
+        store.Migrate();
+        store.Migrate(); // 幂等：第二次是 no-op
+        Check("Migrate 可重复执行", true);
+
+        using var tx = store.BeginImmediate();
+        var writeConnection = tx.Connection!;
+
+        Check("journal_mode = wal", Scalar(writeConnection, "PRAGMA journal_mode") is "wal");
+        Check("foreign_keys 已开启", Convert.ToInt64(Scalar(writeConnection, "PRAGMA foreign_keys")) == 1);
+
+        using (var insert = writeConnection.CreateCommand())
+        {
+            insert.Transaction = tx;
+            insert.CommandText =
+                "INSERT INTO folder(id, label, local_path, type, block_policy, index_id) " +
+                "VALUES ('f1', '测试', 'C:\\x', 0, 3, x'0000000000000001')";
+            insert.ExecuteNonQuery();
+        }
+
+        tx.Rollback();
+        Check("BEGIN IMMEDIATE 的事务可回滚", Convert.ToInt64(
+            Scalar(writeConnection, "SELECT COUNT(*) FROM folder")) == 0);
+    }
+
+    using (var raw = OpenRaw(dbPath))
+    {
+        Check("user_version = 当前版本",
+            Convert.ToInt64(Scalar(raw, "PRAGMA user_version")) == Migrator.CurrentVersion);
+
+        var tables = new HashSet<string>(StringComparer.Ordinal);
+        var indexes = new HashSet<string>(StringComparer.Ordinal);
+        using (var command = raw.CreateCommand())
+        {
+            command.CommandText = "SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'";
+            using var reader = command.ExecuteReader();
+            while (reader.Read())
+            {
+                (reader.GetString(0) == "table" ? tables : indexes).Add(reader.GetString(1));
+            }
+        }
+
+        Check("V1 表齐全", new[]
+        {
+            "entry", "block", "folder", "peer_folder_state", "journal", "conflict", "path_cache",
+        }.All(tables.Contains));
+        Check("关键索引齐全", new[] { "ix_entry_seq", "ix_entry_fsid", "ix_entry_parent", "ix_block_hash8" }
+            .All(indexes.Contains));
+        Check("V2 增加 last_error 列", Convert.ToInt64(
+            Scalar(raw, "SELECT COUNT(*) FROM pragma_table_info('journal') WHERE name = 'last_error'")) == 1);
+    }
+
+    var futureDb = Path.Join(root, "future.db");
+    using (var raw = OpenRaw(futureDb))
+    using (var command = raw.CreateCommand())
+    {
+        command.CommandText = "PRAGMA user_version = 999";
+        command.ExecuteNonQuery();
+    }
+
+    using (var future = IndexStore.Open(futureDb))
+    {
+        Throws<StorageException>("库版本高于程序 → 拒绝启动", future.Migrate);
+    }
+
+    Throws<StorageException>(
+        "目录不存在 → StorageException",
+        () => IndexStore.Open(Path.Join(root, "no-such-dir", "x.db")));
+
+    Console.WriteLine("== 索引查询 ==");
+    var queryDb = Path.Join(root, "query.db");
+    using (var store = IndexStore.Open(queryDb))
+    {
+        store.Migrate();
+        var version = FileVersion.Encode(new FileVersion(VersionVector.Empty, 0));
+        var fileId = new byte[16];
+        fileId[0] = 7;
+
+        using (var tx = store.BeginImmediate())
+        {
+            var connection = tx.Connection!;
+            InsertEntry(connection, tx, 1, 0, "root", false, 1, null, version);
+            InsertEntry(connection, tx, 2, 1, "a.txt", false, 2, fileId, version);
+            InsertEntry(connection, tx, 3, 1, "b.txt", true, 3, null, version);
+            InsertEntry(connection, tx, 4, 2, "a.txt", false, 4, null, version);
+            tx.Commit();
+        }
+
+        var byName = await store.GetByParentName(1, "a.txt", default);
+        Check("按父 + 名命中", byName is { Id: 2, ParentId: 1, Deleted: false });
+        Check("同名不同父互不串", (await store.GetByParentName(2, "a.txt", default))?.Id == 4);
+        Check("按父 + 名未命中 → null", await store.GetByParentName(1, "none.txt", default) is null);
+
+        var byId = await store.GetById(3, default);
+        Check("按 id 命中且 deleted 正确", byId is { Id: 3, Deleted: true });
+        Check("按 id 未命中 → null", await store.GetById(999, default) is null);
+
+        Check("按 FileId 命中", (await store.GetByFileId(fileId, default))?.Id == 2);
+        Check("按 FileId 未命中 → null", await store.GetByFileId(new byte[16], default) is null);
+
+        var delta = await store.GetDelta(1, 2, default);
+        Check("delta 按 seq 升序且受 limit 限制",
+            delta.Count == 2 && delta[0].Id == 2 && delta[1].Id == 3);
+        Check("delta 从中间取到尾部",
+            (await store.GetDelta(3, 10, default)).Select(r => r.Id).SequenceEqual(new long[] { 4 }));
+        Check("delta limit 0 → 空", (await store.GetDelta(0, 0, default)).Count == 0);
+
+        Check("子项默认排除删除",
+            (await store.GetChildren(1, false, default)).Select(r => r.Id).SequenceEqual(new long[] { 2 }));
+        Check("includeDeleted 返回全部", (await store.GetChildren(1, true, default)).Count == 2);
+
+        var hashA = new byte[32];
+        Array.Fill(hashA, (byte)0xAA);
+        hashA[8] = 1;
+        var hashB = (byte[])hashA.Clone();
+        hashB[8] = 2;
+        var hashC = new byte[32];
+        Array.Fill(hashC, (byte)0xBB);
+
+        using (var tx = store.BeginImmediate())
+        {
+            var connection = tx.Connection!;
+            InsertBlock(connection, tx, 2, 0, 0, 5, hashA);
+            InsertBlock(connection, tx, 2, 1, 5, 5, hashB);
+            InsertBlock(connection, tx, 4, 0, 0, 7, hashC);
+            tx.Commit();
+        }
+
+        var hits = await store.FindByHashPrefix(BlockHash.From(hashA).Prefix64, default);
+        Check("前缀预筛命中同前缀两块", hits.Count == 2);
+        Check("前缀结果带定位信息", hits.All(h => h.EntryId == 2) && hits.Any(h => h.Offset == 5 && h.Length == 5));
+        Check("前缀结果保留完整 hash 供复核", hits.Any(h => h.Hash == BlockHash.From(hashB)));
+        Check("前缀无命中 → 空列表",
+            (await store.FindByHashPrefix(0x0102030405060708, default)).Count == 0);
+    }
+
+    Console.WriteLine("== 批量写入 ==");
+    var batchDb = Path.Join(root, "batch.db");
+    using (var store = IndexStore.Open(batchDb))
+    {
+        store.Migrate();
+        var writer = new EntryBatchWriter(store);
+
+        await writer.Add(MakeEntry(1, 0, "one"), default);
+        Check("未满一批不落盘", await store.GetById(1, default) is null);
+        Check("缓冲计数正确", writer.PendingCount == 1);
+
+        await writer.FlushAsync(default);
+        Check("Flush 后可见", (await store.GetById(1, default))?.Name == "one");
+        Check("写入层分配 seq", (await store.GetById(1, default))?.Seq == 1);
+        Check("Flush 后缓冲清空", writer.PendingCount == 0);
+
+        await writer.Add(MakeEntry(1, 0, "one-updated"), default);
+        await writer.FlushAsync(default);
+        Check("同 id 再写是更新且 seq 前进",
+            (await store.GetById(1, default))?.Name == "one-updated"
+            && (await store.GetById(1, default))?.Seq == 2
+            && (await store.GetDelta(0, 10, default)).Count == 1);
+
+        await writer.Add(MakeEntry(1, 0, "one-meta"), advanceSeq: false, ct: default);
+        await writer.FlushAsync(default);
+        var meta = await store.GetById(1, default);
+        Check("MetadataOnly 写行但不推进 seq", meta?.Name == "one-meta" && meta.Seq == 2);
+
+        for (var i = 2; i <= 5001; i++)
+        {
+            await writer.Add(MakeEntry(i, 0, $"n{i}"), default);
+        }
+
+        Check("满 5000 条自动提交且缓冲清空",
+            writer.PendingCount == 0 && (await store.GetDelta(0, 6000, default)).Count == 5001);
+
+        using (var tx = store.BeginImmediate())
+        {
+            var connection = tx.Connection!;
+            using var command = connection.CreateCommand();
+            command.Transaction = tx;
+            command.CommandText =
+                "INSERT INTO entry(id, parent_id, name, type, size, mtime_utc, version, deleted, seq, block_size) " +
+                "VALUES(9001, 0, 'dup', 0, 1, 0, x'01', 0, 9001, 3)";
+            command.ExecuteNonQuery();
+            tx.Commit();
+        }
+
+        await writer.Add(MakeEntry(9002, 0, "dup"), default);
+        Throws<StorageException>(
+            "唯一约束冲突 → StorageException",
+            () => writer.FlushAsync(default).AsTask().GetAwaiter().GetResult());
+        Check("失败后缓冲保留", writer.PendingCount == 1);
+        Check("失败事务已回滚", await store.GetById(9002, default) is null);
+
+        // 清掉冲突行后原样重试：证明"缓冲保留可重试"不是一句注释。
+        using (var tx = store.BeginImmediate())
+        {
+            var connection = tx.Connection!;
+            using var command = connection.CreateCommand();
+            command.Transaction = tx;
+            command.CommandText = "DELETE FROM entry WHERE id = 9001";
+            command.ExecuteNonQuery();
+            tx.Commit();
+        }
+
+        await writer.FlushAsync(default);
+        Check("清理冲突后重试成功",
+            (await store.GetById(9002, default))?.Name == "dup" && writer.PendingCount == 0);
+    }
+
+    Console.WriteLine("== Journal ==");
+    var journalDb = Path.Join(root, "journal.db");
+    using (var store = IndexStore.Open(journalDb))
+    {
+        store.Migrate();
+        var journal = new JournalStore(store);
+
+        var id1 = await journal.EnqueueAsync(
+            new JournalItem(0, "f1", 10, JournalAction.Push, JournalState.Pending, 0, 0, new byte[] { 1, 2 }),
+            default);
+        var id2 = await journal.EnqueueAsync(
+            new JournalItem(0, "f1", 11, JournalAction.Pull, JournalState.Pending, 0, 0, null),
+            default);
+        var futureId = await journal.EnqueueAsync(
+            new JournalItem(0, "f1", 12, JournalAction.Delete, JournalState.Pending, 0,
+                DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeMilliseconds(), null),
+            default);
+
+        Check("Enqueue 返回递增 id", id1 > 0 && id2 == id1 + 1 && futureId == id2 + 1);
+
+        var claimed = await journal.ClaimAsync(10, default);
+        Check("Claim 只取到期项", claimed.Count == 2 && claimed.All(i => i.State == JournalState.Inflight));
+        Check("Claim 保留 payload",
+            claimed[0].Id == id1 && claimed[0].Payload!.SequenceEqual(new byte[] { 1, 2 }));
+        Check("Claim 是原子的（第二次为空）", (await journal.ClaimAsync(10, default)).Count == 0);
+
+        await journal.SettleAsync(id1, JournalState.Done, null, null, default);
+        await journal.SettleAsync(id2, JournalState.Failed, "boom", TimeSpan.FromHours(1), default);
+        Check("Done 与退避中的项都不领取", (await journal.ClaimAsync(10, default)).Count == 0);
+
+        using (var raw = OpenRaw(journalDb))
+        {
+            Check("Failed 退回 Pending 且 attempts=1",
+                Convert.ToInt64(Scalar(raw, $"SELECT attempts FROM journal WHERE id = {id2}")) == 1
+                && Convert.ToInt64(Scalar(raw, $"SELECT state FROM journal WHERE id = {id2}")) == 0);
+            Check("错误信息已持久化",
+                Scalar(raw, $"SELECT last_error FROM journal WHERE id = {id2}") as string == "boom");
+        }
+
+        // 把退避时间拨到过去，继续制造失败；真实运行时是等 1 小时。
+        using (var raw = OpenRaw(journalDb))
+        using (var command = raw.CreateCommand())
+        {
+            command.CommandText = $"UPDATE journal SET not_before = 0 WHERE id = {id2}";
+            command.ExecuteNonQuery();
+        }
+
+        // attempts 从 1 继续失败到 5：第 5 次结算应转死信。
+        for (var attempt = 2; attempt <= 5; attempt++)
+        {
+            var again = await journal.ClaimAsync(10, default);
+            Check($"第 {attempt} 次仍可领取", again.Count == 1 && again[0].Id == id2);
+            await journal.SettleAsync(id2, JournalState.Failed, "boom", null, default);
+        }
+
+        Check("5 次后转死信且不可领取", (await journal.ClaimAsync(10, default)).Count == 0);
+
+        using (var raw = OpenRaw(journalDb))
+        {
+            Check("死信状态 Failed 且 attempts=5",
+                Convert.ToInt64(Scalar(raw, $"SELECT state FROM journal WHERE id = {id2}")) == 3
+                && Convert.ToInt64(Scalar(raw, $"SELECT attempts FROM journal WHERE id = {id2}")) == 5);
+        }
+
+        using (var raw = OpenRaw(journalDb))
+        using (var command = raw.CreateCommand())
+        {
+            command.CommandText = $"UPDATE journal SET not_before = 0 WHERE id = {futureId}";
+            command.ExecuteNonQuery();
+        }
+
+        var due = await journal.ClaimAsync(10, default);
+        Check("not_before 到期后可领取", due.Count == 1 && due[0].Id == futureId);
+        await journal.SettleAsync(futureId, JournalState.Done, null, null, default);
+        await journal.SettleAsync(999999, JournalState.Done, null, null, default);
+        Check("Settle 不存在的 id 是 no-op", true);
+    }
+
+    Console.WriteLine("== 文件异常与隔离 ==");
+    var failureDb = Path.Join(root, "failure.db");
+    using (var store = IndexStore.Open(failureDb))
+    {
+        store.Migrate();
+
+        using (var raw = OpenRaw(failureDb))
+        {
+            Check("V3 增加 entry.stale/blocked", Convert.ToInt64(Scalar(raw,
+                "SELECT COUNT(*) FROM pragma_table_info('entry') WHERE name IN ('stale','blocked')")) == 2);
+            Check("file_failure 表存在", Convert.ToInt64(Scalar(raw,
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='file_failure'")) == 1);
+        }
+
+        Check("拒绝访问 → AccessDenied",
+            FileFailureClassifier.Classify(new UnauthorizedAccessException(), FailurePhase.Scan).Code
+            == ErrorCode.AccessDenied);
+        Check("共享冲突 → SharingViolation",
+            FileFailureClassifier.Classify(
+                new IOException("lock", unchecked((int)0x80070020)), FailurePhase.Hash).Code
+            == ErrorCode.SharingViolation);
+        Check("文件消失 → FileVanished",
+            FileFailureClassifier.Classify(new FileNotFoundException(), FailurePhase.Fetch).Code
+            == ErrorCode.FileVanished);
+        Check("路径过长 → PathTooLong",
+            FileFailureClassifier.Classify(new PathTooLongException(), FailurePhase.Commit).Code
+            == ErrorCode.PathTooLong);
+        Check("未知异常 → Unknown",
+            FileFailureClassifier.Classify(new InvalidOperationException(), FailurePhase.Rename).Code
+            == ErrorCode.Unknown);
+
+        var failureStore = new FailureStore(store);
+        var denied = new FileFailure("f1", "docs/a.txt", ErrorCode.AccessDenied, FailurePhase.Scan, 0, 42, "access denied");
+        Check("首次记录返回 id", await failureStore.RecordAsync(denied, default) > 0);
+
+        var list = await failureStore.ListAsync("f1", null, 10, default);
+        Check("永久错误进 Quarantined 且 attempts=1",
+            list.Count == 1 && list[0].State == FailureState.Quarantined && list[0].Attempts == 1);
+        Check("永久错误不排下次重试", list[0].NextRetryUtc is null);
+        Check("file_id/detail 已持久化", list[0].FileId == 42 && list[0].Detail == "access denied");
+
+        await failureStore.RecordAsync(denied, default);
+        list = await failureStore.ListAsync("f1", null, 10, default);
+        Check("重复失败只增 attempts", list.Count == 1 && list[0].Attempts == 2);
+
+        await failureStore.RecordAsync(
+            new FileFailure("f1", "docs/b.txt", ErrorCode.SharingViolation, FailurePhase.Hash, 0), default);
+        var pending = await failureStore.ListAsync("f1", FailureState.Pending, 10, default);
+        Check("瞬时错误进 Pending 且有下次重试时间",
+            pending.Count == 1 && pending[0].NextRetryUtc > 0);
+        Check("按状态筛选生效",
+            (await failureStore.ListAsync("f1", FailureState.Quarantined, 10, default)).Count == 1);
+
+        await failureStore.RecordAsync(
+            new FileFailure("f1", "docs/a.txt", ErrorCode.SharingViolation, FailurePhase.Hash, 0), default);
+        Check("同路径不同码各占一行", (await failureStore.ListAsync("f1", null, 10, default)).Count == 3);
+
+        Throws<ArgumentException>(
+            "非法相对路径 → ArgumentException",
+            () => failureStore.RecordAsync(
+                new FileFailure("f1", "../x", ErrorCode.IoFailure, FailurePhase.Scan, 0), default));
+
+        using (var tx = store.BeginImmediate())
+        {
+            var connection = tx.Connection!;
+            InsertEntry(connection, tx, 500, 0, "a.txt", false, 1, null,
+                FileVersion.Encode(new FileVersion(VersionVector.Empty, 0)));
+            using var command = connection.CreateCommand();
+            command.Transaction = tx;
+            command.CommandText = "INSERT INTO path_cache(entry_id, full_path) VALUES(500, 'docs/a.txt')";
+            command.ExecuteNonQuery();
+            tx.Commit();
+        }
+
+        new StaleMarker(store).MarkStale("f1", "docs/a.txt", true);
+        using (var raw = OpenRaw(failureDb))
+        {
+            Check("MarkStale 置 stale=1",
+                Convert.ToInt64(Scalar(raw, "SELECT stale FROM entry WHERE id = 500")) == 1);
+        }
+
+        Check("Resolve 删除该路径全部失败记录",
+            await failureStore.ResolveAsync("f1", "docs/a.txt", default) == 2);
+        Check("Resolve 幂等", await failureStore.ResolveAsync("f1", "docs/a.txt", default) == 0);
+        using (var raw = OpenRaw(failureDb))
+        {
+            Check("Resolve 清 stale 与 blocked", Convert.ToInt64(
+                Scalar(raw, "SELECT stale + blocked FROM entry WHERE id = 500")) == 0);
+        }
+
+        await failureStore.RecordAsync(
+            new FileFailure("f2", "old.txt", ErrorCode.AccessDenied, FailurePhase.Scan, 0), default);
+        using (var raw = OpenRaw(failureDb))
+        using (var command = raw.CreateCommand())
+        {
+            command.CommandText = "UPDATE file_failure SET state = 'Resolved', last_seen_utc = 1 WHERE folder_id = 'f2'";
+            command.ExecuteNonQuery();
+        }
+
+        Check("Sweep 清理已回归的旧行", await failureStore.SweepAsync(TimeSpan.FromHours(1), default) == 1);
+        Check("未回归的行不被清扫",
+            (await failureStore.ListAsync("f1", null, 10, default)).Count == 1);
+    }
+}
+finally
+{
+    try
+    {
+        Directory.Delete(root, recursive: true);
+    }
+    catch (IOException)
+    {
+        // 临时目录清理失败不影响结论。
+    }
+}
+
+Console.WriteLine();
+Console.WriteLine(failures == 0 ? $"全部通过：{checks} 项检查" : $"失败 {failures} / {checks} 项检查");
+return failures == 0 ? 0 : 1;
+
+// 固定时钟：修剪窗口与默认时间戳都从 TimeProvider 取，测试才能复现。
+internal sealed class FixedClock(DateTimeOffset utcNow) : TimeProvider
+{
+    public override DateTimeOffset GetUtcNow() => utcNow;
+}

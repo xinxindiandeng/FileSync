@@ -1,0 +1,21 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/FileSync.Core/FileSync.Core.csproj" />
+    <Project Path="src/FileSync.Ipc/FileSync.Ipc.csproj" />
+    <Project Path="src/FileSync.Protocol/FileSync.Protocol.csproj" />
+    <Project Path="src/FileSync.Scanner/FileSync.Scanner.csproj" />
+    <Project Path="src/FileSync.Storage/FileSync.Storage.csproj" />
+    <Project Path="src/FileSync.Transport/FileSync.Transport.csproj" />
+    <Project Path="src/FileSync.Ui.Core/FileSync.Ui.Core.csproj" />
+    <Project Path="src/FileSync.Ui/FileSync.Ui.csproj" />
+    <Project Path="src/FileSync.Host/FileSync.Host.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/FileSync.Core.Tests/FileSync.Core.Tests.csproj" />
+    <Project Path="tests/FileSync.Protocol.Tests/FileSync.Protocol.Tests.csproj" />
+    <Project Path="tests/FileSync.Scanner.Tests/FileSync.Scanner.Tests.csproj" />
+    <Project Path="tests/FileSync.Storage.Tests/FileSync.Storage.Tests.csproj" />
+    <Project Path="tests/FileSync.Transport.Tests/FileSync.Transport.Tests.csproj" />
+    <Project Path="tests/FileSync.Ui.Core.SelfCheck/FileSync.Ui.Core.SelfCheck.csproj" />
+  </Folder>
+</Solution>

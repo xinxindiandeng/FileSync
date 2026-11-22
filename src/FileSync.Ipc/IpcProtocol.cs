@@ -1,0 +1,110 @@
+namespace FileSync.Ipc;
+
+/// <summary>
+/// 协议常量集中处。管道名、版本、方法名、事件名、能力位都在这里，
+/// 这样 UI 与服务端不会各写一份字符串而悄悄漂移。
+/// </summary>
+public static class IpcProtocol
+{
+    /// <summary>命名管道名称。ACL 按当前用户隔离，因此不需要 token。</summary>
+    public const string PipeName = "fsync.ui.v1";
+
+    /// <summary>完整管道路径，供 NamedPipeClientStream 使用。</summary>
+    public const string PipePath = @"\\.\pipe\" + PipeName;
+
+    /// <summary>当前协议主版本。</summary>
+    public const int Version = 1;
+
+    /// <summary>单行帧上限：1 MB。超出即断开，防内存被打爆。</summary>
+    public const int MaxFrameBytes = 1024 * 1024;
+
+    /// <summary>方法名常量。新增方法必须同时进 Caps。</summary>
+    public static class Methods
+    {
+        public const string Hello = "hello";
+        public const string StatusGet = "status.get";
+        public const string FoldersList = "folders.list";
+        public const string FoldersGet = "folders.get";
+        public const string FoldersFailures = "folders.failures";
+        public const string FoldersPause = "folders.pause";
+        public const string FoldersResume = "folders.resume";
+        public const string FoldersRescan = "folders.rescan";
+        public const string ConflictsList = "conflicts.list";
+        public const string ConflictsExplain = "conflicts.explain";
+        public const string ConflictsResolve = "conflicts.resolve";
+        public const string PeersList = "peers.list";
+        public const string PeersAdd = "peers.add";
+        public const string PeersRemove = "peers.remove";
+        public const string EventsQuery = "events.query";
+        public const string SettingsGet = "settings.get";
+        public const string SettingsUpdate = "settings.update";
+        public const string DiagnosticsBundle = "diagnostics.bundle";
+        public const string DaemonShutdown = "daemon.shutdown";
+        public const string Subscribe = "subscribe";
+    }
+
+    /// <summary>事件名常量。</summary>
+    public static class Events
+    {
+        public const string Status = "status";
+        public const string FolderProgress = "folder.progress";
+        public const string FolderState = "folder.state";
+        public const string ConflictsChanged = "conflicts.changed";
+        public const string PeerState = "peer.state";
+        public const string EventNew = "event.new";
+    }
+
+    /// <summary>能力位。老 daemon 缺失某位时，UI 隐藏对应功能而不是点了报错。</summary>
+    public static class Caps
+    {
+        public const string FoldersFailures = "folders.failures";
+        public const string ConflictsResolve = "conflicts.resolve";
+        public const string PeersManage = "peers.manage";
+        public const string SettingsUpdate = "settings.update";
+        public const string Diagnostics = "diagnostics.bundle";
+        public const string DaemonShutdown = "daemon.shutdown";
+    }
+
+    /// <summary>所有能力位（新版 daemon 全支持）。</summary>
+    public static readonly string[] AllCaps =
+    [
+        Caps.FoldersFailures,
+        Caps.ConflictsResolve,
+        Caps.PeersManage,
+        Caps.SettingsUpdate,
+        Caps.Diagnostics,
+        Caps.DaemonShutdown,
+    ];
+}
+
+/// <summary>
+/// 版本协商。规则（docs/开发文档.md §19.6）：
+/// 取双方都支持的最高版本；没有交集返回 null，由 UI 显示专用页。
+/// </summary>
+public static class IpcVersion
+{
+    /// <summary>返回最高公共版本；无交集返回 null。</summary>
+    public static int? Negotiate(ReadOnlySpan<int> client, ReadOnlySpan<int> server)
+    {
+        // 版本数组很小（个位数），双重循环比排序后归并更短也更不容易写错。
+        var best = -1;
+        foreach (var c in client)
+        {
+            foreach (var s in server)
+            {
+                if (c == s && c > best)
+                {
+                    best = c;
+                }
+            }
+        }
+
+        return best < 0 ? null : best;
+    }
+
+    /// <summary>版本对应的能力位。老版本返回空集，而不是抛异常。</summary>
+    public static string[] ToCaps(int version) => version >= 1 ? IpcProtocol.AllCaps : [];
+
+    /// <summary>UI 用它决定某个功能显示还是隐藏。</summary>
+    public static bool Require(string[] caps, string cap) => Array.IndexOf(caps, cap) >= 0;
+}

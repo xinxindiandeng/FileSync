@@ -1,0 +1,83 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:vm="using:FileSync.Ui.Core.ViewModels"
+             xmlns:arc="https://github.com/AIDotNet/TKCode.Arc"
+             mc:Ignorable="d"
+             d:DesignWidth="900" d:DesignHeight="640"
+             x:Class="FileSync.Ui.Views.PeersView"
+             x:DataType="vm:PeersViewModel">
+
+    <Grid RowDefinitions="Auto,Auto,Auto,*,Auto" RowSpacing="12">
+
+        <Grid ColumnDefinitions="*,Auto">
+            <StackPanel Spacing="3">
+                <TextBlock Text="已配对的设备" Classes="h2" />
+                <TextBlock Text="同步只会在已确认指纹的设备之间发生。" Classes="muted" />
+            </StackPanel>
+            <Button Grid.Column="1" Content="添加设备" Classes="ghost"
+                    Command="{Binding ToggleAddCommand}" VerticalAlignment="Top" />
+        </Grid>
+
+        <!-- 添加表单 -->
+        <Border Grid.Row="1" Classes="card" IsVisible="{Binding IsAddFormOpen}">
+            <StackPanel Spacing="10">
+                <TextBlock Text="添加设备" Classes="section" />
+                <Grid ColumnDefinitions="*,*" RowDefinitions="Auto,Auto" RowSpacing="10">
+                    <StackPanel Grid.Row="0" Grid.Column="0" Spacing="4" Margin="0,0,8,0">
+                        <TextBlock Text="设备 ID" Classes="label" />
+                        <TextBox Text="{Binding NewDeviceId, Mode=TwoWay}" PlaceholderText="例如 LAPTOP-2B9C" />
+                    </StackPanel>
+                    <StackPanel Grid.Row="0" Grid.Column="1" Spacing="4" Margin="8,0,0,0">
+                        <TextBlock Text="地址（可选）" Classes="label" />
+                        <TextBox Text="{Binding NewAddress, Mode=TwoWay}" PlaceholderText="192.168.1.30:8443" />
+                    </StackPanel>
+                    <StackPanel Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="2" Spacing="4">
+                        <TextBlock Text="指纹（请逐字核对）" Classes="label" />
+                        <TextBox Text="{Binding NewFingerprint, Mode=TwoWay}"
+                                 PlaceholderText="对方设备展示的指纹" />
+                    </StackPanel>
+                </Grid>
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <arc:Button Content="确认添加" Classes="primary" Command="{Binding AddCommand}" />
+                    <TextBlock Text="{Binding StatusText}" Classes="muted" VerticalAlignment="Center" />
+                </StackPanel>
+            </StackPanel>
+        </Border>
+
+        <TextBlock Grid.Row="2" Text="还没有配对设备。" Classes="muted" IsVisible="{Binding IsEmpty}" />
+
+        <ScrollViewer Grid.Row="3">
+            <ItemsControl ItemsSource="{Binding Peers}">
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="vm:PeerItemViewModel">
+                        <Border Classes="card" Margin="0,0,0,10">
+                            <Grid ColumnDefinitions="*,Auto">
+                                <StackPanel Spacing="5">
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <TextBlock Text="{Binding Name}" FontWeight="SemiBold" />
+                                        <Border Classes="chip" Padding="6,1" VerticalAlignment="Center">
+                                            <TextBlock Text="{Binding StateText}" FontSize="11" />
+                                        </Border>
+                                    </StackPanel>
+                                    <TextBlock Text="{Binding Address}" Classes="muted" />
+                                    <StackPanel Orientation="Horizontal" Spacing="16">
+                                        <TextBlock Text="{Binding LatencyText}" Classes="label" />
+                                        <TextBlock Text="{Binding RateText}" Classes="label" />
+                                        <TextBlock Text="{Binding Protocol}" Classes="label" />
+                                        <TextBlock Text="{Binding LastHandshakeText}" Classes="label" />
+                                    </StackPanel>
+                                </StackPanel>
+                                <Button Grid.Column="1" Content="移除" Classes="danger"
+                                        Command="{Binding RemoveCommand}" VerticalAlignment="Center" />
+                            </Grid>
+                        </Border>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+        </ScrollViewer>
+
+        <TextBlock Grid.Row="4" Text="{Binding StatusText}" Classes="muted" />
+    </Grid>
+</UserControl>

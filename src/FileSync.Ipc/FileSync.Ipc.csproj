@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    契约层：UI 与 daemon 共用的唯一通信定义。
+    设计约束（docs/开发文档.md §19）：
+      1. 不引用任何同步域项目（避免契约被实现绑架）；
+      2. 只用 BCL；序列化走 System.Text.Json 源生成，AOT 安全。
+  -->
+  <PropertyGroup>
+    <RootNamespace>FileSync.Ipc</RootNamespace>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+</Project>

@@ -1,0 +1,14 @@
+<Project>
+  <!--
+    全仓统一构建约定。
+    只放"每个项目都必须一致"的属性，避免各 csproj 各写一份后慢慢漂移。
+  -->
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Deterministic>true</Deterministic>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+  </PropertyGroup>
+</Project>

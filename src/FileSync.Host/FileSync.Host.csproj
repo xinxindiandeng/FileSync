@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    演示用 daemon：实现 UI 侧契约的服务端。
+    真实产品中这里是 Engine / Storage / Scanner / Transport 的组合根；
+    本仓库第一版只提供"能让 UI 完整跑起来"的示例数据与推送。
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>FileSync.Host</RootNamespace>
+    <AssemblyName>FileSync.Host</AssemblyName>
+    <!--
+      架构 §1.2：daemon 与 UI 是两个 AOT 产物。这里显式写死，避免"只在命令行加 -p:PublishAot"
+      导致 CI 少一个参数就产出 JIT 产物（审计差异 #2）。
+      Debug 的 dotnet build 不受影响：PublishAot 只改变 publish 阶段与 AOT 分析器。
+    -->
+    <PublishAot>true</PublishAot>
+    <IsAotCompatible>true</IsAotCompatible>
+    <OptimizationPreference>Size</OptimizationPreference>
+    <StripSymbols>true</StripSymbols>
+    <!-- 单文件交付物不需要 pdb；保留它会多出 17 MB。 -->
+    <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\FileSync.Ipc\FileSync.Ipc.csproj" />
+  </ItemGroup>
+
+  <!-- 单文件交付：pdb 对最终用户无价值，发布后清掉（DebugType=none 对 AOT 不完全生效）。 -->
+  <Target Name="TrimPublishSymbols" AfterTargets="Publish">
+    <ItemGroup>
+      <PublishSymbols Include="$(PublishDir)*.pdb" />
+    </ItemGroup>
+    <Delete Files="@(PublishSymbols)" />
+  </Target>
+</Project>

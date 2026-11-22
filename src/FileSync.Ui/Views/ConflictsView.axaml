@@ -1,0 +1,81 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:vm="using:FileSync.Ui.Core.ViewModels"
+             xmlns:arc="https://github.com/AIDotNet/TKCode.Arc"
+             mc:Ignorable="d"
+             d:DesignWidth="900" d:DesignHeight="640"
+             x:Class="FileSync.Ui.Views.ConflictsView"
+             x:DataType="vm:ConflictsViewModel">
+
+    <Grid RowDefinitions="*,Auto">
+        <ScrollViewer VerticalScrollBarVisibility="Auto">
+            <StackPanel Spacing="14">
+
+                <TextBlock Text="没有待处理的冲突。" Classes="muted" IsVisible="{Binding IsEmpty}" />
+                <TextBlock Text="{Binding StatusText}" Classes="muted" />
+
+                <ItemsControl ItemsSource="{Binding Items}">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate x:DataType="vm:ConflictItemViewModel">
+                            <Border Classes="card" Margin="0,0,0,12">
+                                <StackPanel Spacing="12">
+
+                                    <Grid ColumnDefinitions="*,Auto">
+                                        <StackPanel Spacing="3">
+                                            <TextBlock Text="{Binding Path}" Classes="h2"
+                                                       TextTrimming="CharacterEllipsis" />
+                                            <TextBlock Text="{Binding DetectedText}" Classes="label" />
+                                        </StackPanel>
+                                        <Border Grid.Column="1" Classes="chip" VerticalAlignment="Top">
+                                            <TextBlock Text="需要裁决" FontSize="12"
+                                                       Foreground="{DynamicResource DangerBrush}" />
+                                        </Border>
+                                    </Grid>
+
+                                    <!-- 本地 vs 远端 -->
+                                    <Grid ColumnDefinitions="*,*">
+                                        <Border Grid.Column="0" Classes="chip" Padding="12" Margin="0,0,8,0">
+                                            <StackPanel Spacing="4">
+                                                <TextBlock Text="{Binding LocalDevice}" Classes="section" />
+                                                <TextBlock Text="{Binding LocalMeta}" Classes="label" />
+                                                <TextBlock Text="{Binding LocalHash}" Classes="label"
+                                                           FontFamily="Consolas" />
+                                            </StackPanel>
+                                        </Border>
+                                        <Border Grid.Column="1" Classes="chip" Padding="12" Margin="8,0,0,0">
+                                            <StackPanel Spacing="4">
+                                                <TextBlock Text="{Binding RemoteDevice}" Classes="section" />
+                                                <TextBlock Text="{Binding RemoteMeta}" Classes="label" />
+                                                <TextBlock Text="{Binding RemoteHash}" Classes="label"
+                                                           FontFamily="Consolas" />
+                                            </StackPanel>
+                                        </Border>
+                                    </Grid>
+
+                                    <StackPanel Spacing="4">
+                                        <TextBlock Text="{Binding Reason}" />
+                                        <TextBlock Text="{Binding Suggestion}" Classes="muted" />
+                                    </StackPanel>
+
+                                    <TextBlock Text="{Binding ErrorText}" Foreground="{DynamicResource DangerBrush}"
+                                               IsVisible="{Binding HasError}" TextWrapping="Wrap" />
+
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <arc:Button Content="保留本地" Classes="primary"
+                                                    Command="{Binding KeepLocalCommand}" />
+                                        <Button Content="保留远端" Classes="ghost"
+                                                Command="{Binding KeepRemoteCommand}" />
+                                        <Button Content="两份都保留" Classes="ghost"
+                                                Command="{Binding KeepBothCommand}" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </StackPanel>
+        </ScrollViewer>
+    </Grid>
+</UserControl>
