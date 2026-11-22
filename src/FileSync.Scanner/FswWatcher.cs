@@ -213,8 +213,9 @@ public sealed class FswWatcher : IDisposable
             return null;
         }
 
-        if (string.Equals(relative, ScanOptions.Default.SyncDirName, StringComparison.OrdinalIgnoreCase)
-            || relative.StartsWith(ScanOptions.Default.SyncDirName + "/", StringComparison.OrdinalIgnoreCase))
+        // 内部目录（.fsync / .fsync-versions / .fsync-trash）任何层级都不产生事件：
+        // 它们是本程序自己写的，回声进索引就会变成"我自己改了自己的文件"。
+        if (ScanOptions.IsInternalPath(relative))
         {
             return null;
         }

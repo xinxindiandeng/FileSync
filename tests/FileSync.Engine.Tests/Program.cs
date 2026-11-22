@@ -456,6 +456,31 @@ try
             cAfter is { Type: EntryType.Directory } && cAfter.Id == cBefore.Id);
         Check("类型变化：旧块被清空（否则目录行会挂着文件的块区间）",
             cAfter is not null && BlockCount(scanStore, cAfter.Id) == 0);
+
+        // ---- 快照带墓碑（ENGN-M04 的删除面）----
+        // 这一段的判据是"推出去的索引里有没有墓碑"，两个方向都要看：
+        //   · 默认不带（恢复/自查只看活条目）；
+        //   · 带了就必须连**被删目录的子项**一起带 —— 少了它，对端永远删不空那个目录。
+        var liveSnapshot = await IndexSnapshot.BuildAsync(scanStore, folderRow, provider: null, default);
+        Check("快照默认不含墓碑",
+            liveSnapshot.Files.All(f => !f.Row.Deleted) && liveSnapshot.Directories.All(d => !d.Row.Deleted));
+
+        var aRow = await scanStore.GetByParentName(folderRow.RootEntryId, "a.txt".AsSpan(), default);
+        var tombVersion = FileVersion.Encode(new FileVersion(VersionVector.Empty.Increment(9), 0));
+        Check("前置：a.txt 写成墓碑", await scanStore.MarkDeletedAsync(aRow!.Id, tombVersion, default));
+        Check("前置：sub 整棵子树写成墓碑", await scanStore.MarkDeletedSubtreeAsync(subId, 9, default) == 2);
+
+        var withTombstones = await IndexSnapshot.BuildAsync(
+            scanStore, folderRow, provider: null, default, includeTombstones: true);
+
+        Check("快照带墓碑：a.txt 在且标记为删除",
+            withTombstones.TryGetFile("a.txt", out var aTomb) && aTomb.Row.Deleted);
+        Check("快照带墓碑：活文件只剩 b-renamed.txt",
+            withTombstones.Files.Count(f => !f.Row.Deleted) == 1);
+        Check("快照带墓碑：被删目录本身在目录列表里",
+            withTombstones.Directories.Any(d => d.Path == "sub" && d.Row.Deleted));
+        Check("快照带墓碑：被删目录的子项也要发出去（否则对端删不空）",
+            withTombstones.Directories.Any(d => d.Path == "sub/c.txt"));
     }
 }
 finally
@@ -577,6 +602,104 @@ try
 catch (IOException)
 {
     // 句柄释放延迟。
+}
+
+// ---------- 删除保护（ENGN-M06）----------
+// 判据是"该拦的拦住、不该拦的不拦"，尤其是两处容易写反的边界：
+//   1. 小目录（<50 条）删过半要拦 —— 架构 §6.7 的 max(100,5%) 在这里等于永不触发；
+//   2. 批准是一次性的，不是常驻开关。
+Console.WriteLine("== 删除保护（ENGN-M06） ==");
+{
+    var policy = DeletePolicy.Default;
+    // 这条不是凑数：`new DeletePolicy()` 在 struct 上取的是"全零默认值"，不是主构造函数的可选默认值。
+    // 少了这条断言，默认阈值会静默变成 (0, 0)，保护还在但判据全错。
+    Check("默认阈值是 10 条 / 5%", policy.MinAbsolute == 10 && Math.Abs(policy.Ratio - 0.05) < 1e-12);
+    Check("大目录删 40/1000 放行", DeleteGuard.Evaluate(40, 1000, policy) == DeleteDecision.Allow);
+    Check("大目录删 60/1000 要确认", DeleteGuard.Evaluate(60, 1000, policy) == DeleteDecision.RequireConfirmation);
+    Check("小目录删 6/10 要确认（过半）", DeleteGuard.Evaluate(6, 10, policy) == DeleteDecision.RequireConfirmation);
+    Check("小目录删 5/10 放行", DeleteGuard.Evaluate(5, 10, policy) == DeleteDecision.Allow);
+    Check("删 0 条放行", DeleteGuard.Evaluate(0, 0, policy) == DeleteDecision.Allow);
+    Check("总数为 0 却要删 → 拒绝", DeleteGuard.Evaluate(1, 0, policy) == DeleteDecision.Reject);
+    Check("要删的比索引还多 → 拒绝", DeleteGuard.Evaluate(11, 10, policy) == DeleteDecision.Reject);
+    Check("负数输入 → 拒绝", DeleteGuard.Evaluate(-1, 10, policy) == DeleteDecision.Reject);
+
+    var nan = DeleteGuard.Evaluate(11, 1000, new DeletePolicy(10, double.NaN));
+    Check("NaN 比例退化为绝对底线（不静默放行）", nan == DeleteDecision.RequireConfirmation);
+    Check("阈值 = max(绝对线, 比例线)", policy.Threshold(1000) == 50 && policy.Threshold(100) == 10);
+
+    var guard = new DeleteGuard();
+    Check("未批准时 60/100 要确认", guard.Check("f1", 60, 1000) == DeleteDecision.RequireConfirmation);
+    guard.RecordApproval("f1", 60);
+    Check("批准后同数量放行", guard.Check("f1", 60, 1000) == DeleteDecision.Allow);
+    Check("批准数量不够仍然要确认", guard.Check("f1", 61, 1000) == DeleteDecision.RequireConfirmation);
+    Check("消费批准成功", guard.TryConsumeApproval("f1", 60));
+    Check("批准是一次性的", guard.Check("f1", 60, 1000) == DeleteDecision.RequireConfirmation);
+    Check("另一个文件夹不受影响", guard.PeekApproval("f2") == 0);
+}
+
+// ---------- 删除执行（ENGN-M04 删除面）----------
+Console.WriteLine("== 删除执行（进版本库后删） ==");
+var delRoot = Path.Join(Path.GetTempPath(), "fsync-engine-delete-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(delRoot);
+
+try
+{
+    Directory.CreateDirectory(Path.Join(delRoot, "keep"));
+    Directory.CreateDirectory(Path.Join(delRoot, "empty"));
+    File.WriteAllText(Path.Join(delRoot, "a.txt"), "hello fsync");
+    File.WriteAllText(Path.Join(delRoot, "keep", "b.txt"), "keep me");
+    File.WriteAllText(Path.Join(delRoot, "dry.txt"), "untouched");
+
+    var deleter = new DeleteExecutor(new DeleteOptions(delRoot, DeviceShort: 0x7f3a));
+
+    var report = await deleter.ExecuteAsync("f1", ["a.txt"], dryRun: false, default);
+    var only = report.Items[0];
+    Check("文件删除成功", only.Status == DeleteStatus.Deleted && !File.Exists(Path.Join(delRoot, "a.txt")));
+    Check("删除前进了版本库（内容还在）",
+        only.BackupPath is not null
+        && File.Exists(only.BackupPath)
+        && File.ReadAllText(only.BackupPath) == "hello fsync");
+
+    var again = await deleter.ExecuteAsync("f1", ["a.txt"], dryRun: false, default);
+    Check("重复删除报 Missing（幂等）", again.Items[0].Status == DeleteStatus.Missing);
+
+    var nonEmpty = await deleter.ExecuteAsync("f1", ["keep"], dryRun: false, default);
+    Check("非空目录不动（Deferred）",
+        nonEmpty.Items[0].Status == DeleteStatus.Deferred && File.Exists(Path.Join(delRoot, "keep", "b.txt")));
+
+    var emptyDir = await deleter.ExecuteAsync("f1", ["empty"], dryRun: false, default);
+    Check("空目录直接删掉", emptyDir.Items[0].Status == DeleteStatus.Deleted && !Directory.Exists(Path.Join(delRoot, "empty")));
+
+    var escape = await deleter.ExecuteAsync("f1", ["../escape.txt"], dryRun: false, default);
+    Check("越界路径拒绝执行", escape.Items[0].Status == DeleteStatus.Failed);
+
+    var dry = await deleter.ExecuteAsync("f1", ["dry.txt"], dryRun: true, default);
+    Check("预演不动磁盘",
+        dry.Items[0].Status == DeleteStatus.WouldDelete
+        && File.Exists(Path.Join(delRoot, "dry.txt"))
+        && dry.Items[0].BackupPath is null);
+
+    var off = new DeleteExecutor(new DeleteOptions(delRoot, 1, VersionStrategy.Off));
+    var noBackup = await off.ExecuteAsync("f1", ["dry.txt"], dryRun: false, default);
+    Check("关掉版本库仍能删，但没有副本",
+        noBackup.Items[0].Status == DeleteStatus.Deleted && noBackup.Items[0].BackupPath is null);
+}
+catch (Exception ex)
+{
+    failures++;
+    checks++;
+    Console.WriteLine($"  FAIL  删除执行用例异常：{ex.GetType().Name} {ex.Message}");
+}
+finally
+{
+    try
+    {
+        Directory.Delete(delRoot, recursive: true);
+    }
+    catch (IOException)
+    {
+        // 句柄释放延迟。
+    }
 }
 
 Console.WriteLine(failures == 0 ? $"全部通过：{checks} 项检查" : $"失败 {failures} / {checks} 项");

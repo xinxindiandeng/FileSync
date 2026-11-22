@@ -88,8 +88,17 @@ public readonly record struct NeedTally(int All, int Partial, int None, int Conf
     public int Total => All + Partial + None + Conflict + Push + Deleted + Unreadable;
 }
 
-/// <summary>选择结果：要传的条目 + 分类计数。</summary>
-public sealed record TransferSelection(IReadOnlyList<TransferItem> Items, NeedTally Tally);
+/// <summary>
+/// 选择结果：要传的条目 + 分类计数 + 要删的路径。
+/// <see cref="Deletions"/> 只包含 **<c>RemoteDeleted</c>** 的路径 —— 即"对端有墓碑、本地有内容且本地没有更新"。
+/// 本地墓碑压过远端内容（<c>DeletePropagate</c>）不进这里：那是"把删除推出去"，属于推送通路，
+/// 与"删本地"是两件不同的事，混在一个列表里迟早会把方向搞反。
+/// </summary>
+public sealed record TransferSelection(IReadOnlyList<TransferItem> Items, NeedTally Tally)
+{
+    /// <summary>本轮应删除的本地相对路径（升序）。</summary>
+    public IReadOnlyList<string> Deletions { get; init; } = [];
+}
 
 /// <summary>
 /// 传输编排的两半之一（ENGN-M04）：**决定传什么、从谁那里传**。
@@ -127,6 +136,7 @@ public static class TransferPlanner
 
         var needs = NeedCalculator.CalculateAll(local, entries);
         var items = new List<TransferItem>();
+        var deletions = new List<string>();
         var all = 0;
         var partial = 0;
         var none = 0;
@@ -193,6 +203,7 @@ public static class TransferPlanner
 
                 case NeedKind.RemoteDeleted:
                     deleted++;
+                    deletions.Add(file.Path);
                     break;
 
                 default:
@@ -201,9 +212,13 @@ public static class TransferPlanner
             }
         }
 
+        deletions.Sort(StringComparer.Ordinal);
         return new TransferSelection(
             items,
-            new NeedTally(all, partial, none, conflict, push, deleted, unreadable));
+            new NeedTally(all, partial, none, conflict, push, deleted, unreadable))
+        {
+            Deletions = deletions,
+        };
     }
 
     /// <summary>

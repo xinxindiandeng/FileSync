@@ -100,6 +100,23 @@ if (pullHost is not null)
             ArgValue(args, "--db"),
             configPath,
             int.TryParse(limitText, out var limit) ? limit : 0,
+            json,
+            args.Contains("--allow-deletes")),
+        CancellationToken.None);
+}
+
+// 显式删除确认（离线命令）：把"用户确认这个路径已删除"变成一条墓碑。
+//   fsyncd --delete <相对路径> [--folder <id>|--path <目录>] [--db] [--config] [--json]
+var deletePath = ArgValue(args, "--delete");
+if (deletePath is not null)
+{
+    return await PeerCommand.DeleteAsync(
+        new PeerDeleteRequest(
+            deletePath,
+            ArgValue(args, "--folder"),
+            ArgValue(args, "--path"),
+            ArgValue(args, "--db"),
+            configPath,
             json),
         CancellationToken.None);
 }
@@ -111,7 +128,8 @@ if (args.Length > 0)
     Console.WriteLine("      FileSync.Host --scan-all [--db] [--config] [--json]");
     Console.WriteLine("      FileSync.Host --folders [--db] [--config] [--json]");
     Console.WriteLine("      FileSync.Host --serve [--folder <id>|--path <目录>] [--port <端口>] [--bind <地址>] [--id-file <路径>] [--once]");
-    Console.WriteLine("      FileSync.Host --pull <主机> --peer-id <Base32> --into <目录> [--port <端口>] [--folder <id>] [--limit-kbps N] [--json]");
+    Console.WriteLine("      FileSync.Host --pull <主机> --peer-id <Base32> --into <目录> [--port] [--folder <id>] [--limit-kbps N] [--allow-deletes] [--json]");
+    Console.WriteLine("      FileSync.Host --delete <相对路径> [--folder <id>|--path <目录>] [--db] [--config] [--json]");
     Console.WriteLine($"      默认配置：{ConfigLoader.DefaultPath}");
     return 2;
 }

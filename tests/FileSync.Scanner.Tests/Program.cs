@@ -196,6 +196,45 @@ try
             && byPath["a.txt"].ParentFileId != 0);
     }
 
+    Console.WriteLine("== 内部目录忽略（.fsync* 前缀边界） ==");
+    var internalRoot = Path.Combine(Path.GetTempPath(), "fsync-scan-internal-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(Path.Combine(internalRoot, ".fsync-versions"));
+    Directory.CreateDirectory(Path.Combine(internalRoot, ".fsync-trash"));
+    Directory.CreateDirectory(Path.Combine(internalRoot, "sub", ".fsync-versions"));
+    Directory.CreateDirectory(Path.Combine(internalRoot, ".fsync2"));
+    File.WriteAllText(Path.Combine(internalRoot, ".fsync-versions", "f.txt"), "v");
+    File.WriteAllText(Path.Combine(internalRoot, ".fsync-trash", "g.txt"), "t");
+    File.WriteAllText(Path.Combine(internalRoot, "sub", ".fsync-versions", "h.txt"), "v");
+    File.WriteAllText(Path.Combine(internalRoot, ".fsync2", "keep.txt"), "k");
+    File.WriteAllText(Path.Combine(internalRoot, "ok.txt"), "o");
+
+    try
+    {
+        var filtered = await CollectAsync(scanner, internalRoot, ScanOptions.Default);
+        var paths = filtered.Select(e => e.RelativePath).ToList();
+
+        // 版本库落在同步根里（`.fsync-versions/<folder>/...`）。扫描器若只认 `.fsync`，
+        // 第一次"删除前备份"就会把版本库当业务内容推给所有设备 —— 这不是理论风险，是必然。
+        Check("版本库目录被跳过", paths.All(p => !p.Contains(".fsync-versions", StringComparison.Ordinal)));
+        Check("垃圾桶目录被跳过", paths.All(p => !p.Contains(".fsync-trash", StringComparison.Ordinal)));
+        Check("嵌套的内部目录也被跳过",
+            !paths.Contains("sub/.fsync-versions") && !paths.Contains("sub/.fsync-versions/h.txt"));
+        Check("前缀必须停在分隔符（.fsync2 是用户目录）",
+            paths.Contains(".fsync2") && paths.Contains(".fsync2/keep.txt"));
+        Check("普通文件仍在", paths.Contains("ok.txt"));
+    }
+    finally
+    {
+        try
+        {
+            Directory.Delete(internalRoot, recursive: true);
+        }
+        catch (IOException)
+        {
+            // 句柄释放延迟。
+        }
+    }
+
     junctionCreated = CreateJunction(link, Path.Combine(root, "sub"));
     Check("junction 创建成功（环境要求）", junctionCreated);
 

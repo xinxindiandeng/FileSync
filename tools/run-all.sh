@@ -5,9 +5,10 @@
 #   bash tools/run-all.sh          # 全量（含 AOT 发布，约 1–2 分钟）
 #   bash tools/run-all.sh --fast   # 跳过 AOT 发布（改代码时用这个）
 #
-# 覆盖：构建、7 个自检程序、daemon --selftest、7 道静态门禁、端到端传输、AOT 门禁。
+# 覆盖：构建、7 个自检程序、daemon --selftest、8 道静态门禁、端到端传输与删除、AOT 门禁。
 # 不覆盖：UI 的 AOT 发布（体积大、耗时长，单独由 tools/check-aot-ui.sh 跑）；
-#         跨机器网络（check-transfer 走回环）；冲突/删除传播（ENGN-M05/M06 未落地）。
+#         跨机器网络（check-transfer/check-delete 走回环）；冲突编排（ENGN-M05 未落地）；
+#         断点续传（STOR-M04/M07 的恢复路径未接）。
 #
 # 判定纪律：每个测试不只判退出码，还判 **PASS 条数下限**。
 # 只判退出码会被"零项检查"喂饱（探针骨架被改坏时 failed=0 照样成立）。
@@ -53,10 +54,10 @@ fi
 # name|dll|PASS 下限（下限 = 当前值留约 5% 余量；删减检查项必须有意为之并同步改这里）
 TESTS="
 Core|tests/FileSync.Core.Tests/bin/Debug/net11.0/FileSync.Core.Tests.dll|165
-Engine|tests/FileSync.Engine.Tests/bin/Debug/net11.0/FileSync.Engine.Tests.dll|72
+Engine|tests/FileSync.Engine.Tests/bin/Debug/net11.0/FileSync.Engine.Tests.dll|103
 Protocol|tests/FileSync.Protocol.Tests/bin/Debug/net11.0/FileSync.Protocol.Tests.dll|42
-Scanner|tests/FileSync.Scanner.Tests/bin/Debug/net11.0/FileSync.Scanner.Tests.dll|54
-Storage|tests/FileSync.Storage.Tests/bin/Debug/net11.0/FileSync.Storage.Tests.dll|152
+Scanner|tests/FileSync.Scanner.Tests/bin/Debug/net11.0/FileSync.Scanner.Tests.dll|59
+Storage|tests/FileSync.Storage.Tests/bin/Debug/net11.0/FileSync.Storage.Tests.dll|164
 Transport|tests/FileSync.Transport.Tests/bin/Debug/net11.0/FileSync.Transport.Tests.dll|50
 Ui.Core|tests/FileSync.Ui.Core.SelfCheck/bin/Debug/net11.0/FileSync.Ui.Core.SelfCheck.dll|28
 "
@@ -94,7 +95,7 @@ else
   bad "daemon --selftest：exit=$self_code PASS=$self_pass（下限 18）" "$(grep '^FAIL' "$SELF_LOG" | head -2 | tr '\n' ' ')"
 fi
 
-GATES="check-layers check-ui-deps check-ui-tokens check-banned check-deps check-index check-config check-transfer"
+GATES="check-layers check-ui-deps check-ui-tokens check-banned check-deps check-index check-config check-transfer check-delete"
 if [ "$FAST" -eq 0 ]; then
   GATES="$GATES check-aot"
 fi

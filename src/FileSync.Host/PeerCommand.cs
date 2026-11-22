@@ -48,7 +48,7 @@ internal static class PeerCommand
             using var store = IndexStore.Open(db);
             store.Migrate();
 
-            var folder = await ResolveFolderAsync(store, config, request).ConfigureAwait(false);
+            var folder = await ResolveFolderAsync(store, config, request.FolderId, request.Path).ConfigureAwait(false);
             if (folder is null)
             {
                 Console.Error.WriteLine("找不到要服务的同步根：给 --folder <id>，或先跑一次 --scan <目录>");
@@ -63,22 +63,39 @@ internal static class PeerCommand
 
             Console.WriteLine($"构建索引快照：{folder.Id} → {folder.LocalPath}（首次会按需计算块哈希）");
             var started = DateTimeOffset.Now;
+
+            // 必须带墓碑：不带就等于告诉对端"这些文件我这儿没有"，删除永远传不出去（还会被拉回来）。
             var snapshot = await IndexSnapshot
-                .BuildAsync(store, folder, new BlockMapProvider(store), ct)
+                .BuildAsync(store, folder, new BlockMapProvider(store), ct, includeTombstones: true)
                 .ConfigureAwait(false);
 
             var blocked = 0;
+            var tombstones = 0;
             foreach (var file in snapshot.Files)
             {
+                if (file.Row.Deleted)
+                {
+                    tombstones++;
+                    continue;
+                }
+
                 if (file.Map.IsMissing || file.Map.IsLocked)
                 {
                     blocked++;
                 }
             }
 
+            foreach (var dir in snapshot.Directories)
+            {
+                if (dir.Row.Deleted)
+                {
+                    tombstones++;
+                }
+            }
+
             Console.WriteLine(
-                $"快照：文件 {snapshot.Files.Count}，目录 {snapshot.Directories.Count}，字节 {snapshot.TotalBytes}，" +
-                $"不可读 {blocked}，耗时 {(DateTimeOffset.Now - started).TotalMilliseconds:F0} ms");
+                $"快照：文件 {snapshot.Files.Count - tombstones}，目录 {snapshot.Directories.Count}，字节 {snapshot.TotalBytes}，" +
+                $"不可读 {blocked}，墓碑 {tombstones}，耗时 {(DateTimeOffset.Now - started).TotalMilliseconds:F0} ms");
 
             using var identity = DeviceIdentity.LoadOrCreate(IdentityPath(request.ConfigPath));
             var listen = new IPEndPoint(ParseBind(request.Bind), request.Port);
@@ -261,10 +278,39 @@ internal static class PeerCommand
                 return 7;
             }
 
-            var remote = IndexInbox.ToRemote(batches, out var dirs, out var remoteEntries);
-            Console.WriteLine($"对端索引：批 {batches.Length}，条目 {remoteEntries}，其中文件 {remote.Count}，目录 {dirs.Count}");
+            var remote = IndexInbox.ToRemote(batches, out var dirs, out var dirTombstones, out var remoteEntries);
 
-            var local = await IndexSnapshot.BuildAsync(store, folder, provider: null, ct).ConfigureAwait(false);
+            // 墓碑带版本与类型：写回本地索引时"目录墓碑"必须仍是目录，否则它会在下一轮被当成文件。
+            var tombstoneWrites = new Dictionary<string, (byte[] Version, int Type)>(StringComparer.OrdinalIgnoreCase);
+            var liveRemoteFiles = 0;
+            foreach (var file in remote)
+            {
+                if (file.Entry.Deleted)
+                {
+                    tombstoneWrites[file.Path] = (FileVersion.Encode(file.Entry.Version), EntryType.File);
+                }
+                else
+                {
+                    liveRemoteFiles++;
+                }
+            }
+
+            foreach (var dir in dirTombstones)
+            {
+                tombstoneWrites[dir.Path] = (dir.VersionBytes, EntryType.Directory);
+            }
+
+            var remoteTombstones = tombstoneWrites.Count;
+
+            Console.WriteLine(
+                $"对端索引：批 {batches.Length}，条目 {remoteEntries}，其中文件 {liveRemoteFiles}，" +
+                $"目录 {dirs.Count}，墓碑 {remoteTombstones}（目录 {dirTombstones.Count}）");
+
+            // 本地视图也要带墓碑：否则"我有墓碑、对端有内容"会被判成"本地缺失"，
+            // 于是把对端的内容又拉回来（删除作废），与"内容赢"的语义看似一致、实际方向相反。
+            var local = await IndexSnapshot
+                .BuildAsync(store, folder, provider: null, ct, includeTombstones: true)
+                .ConfigureAwait(false);
             var view = BuildLocalView(local);
 
             var selection = TransferPlanner.Select(remote, view);
@@ -285,8 +331,67 @@ internal static class PeerCommand
             var dirsCreated = executor.EnsureDirectories(dirs.Select(d => d.Path));
             var report = await executor.ExecuteAsync(plan, ct).ConfigureAwait(false);
 
-            // 落库：目录全部写（空目录也是内容），文件只写提交成功的那些。
-            var writes = new List<RemoteEntryWrite>(dirs.Count + report.CommittedCount);
+            // ── 删除：对端墓碑 + 本地有内容 + 本地没更新 → 删本地（先埋进版本库）──
+            // 顺序在传输之后：删目录可能把刚建好的空目录去掉，反过来则会让"传进来的文件"落进一个已被删的父目录。
+            // 之所以还要按"深→浅"排：目录只有在子项都删完之后才变空，浅的排前面就永远是 Deferred。
+            var deletions = new List<string>(selection.Deletions);
+            foreach (var dir in dirTombstones)
+            {
+                deletions.Add(dir.Path);
+            }
+
+            deletions.Sort(static (a, b) =>
+            {
+                var depth = Depth(b).CompareTo(Depth(a));
+                return depth != 0 ? depth : string.CompareOrdinal(a, b);
+            });
+
+            var deleteReport = DeleteReport.Empty;
+            var deleteDecision = DeleteDecision.Allow;
+
+            if (deletions.Count > 0)
+            {
+                // 分母必须是**文件 + 目录**：删除清单里既有文件也有目录，
+                // 只数文件会让"删 1 个文件 + 1 个空目录"在只剩 1 个文件时被判成"要删的比索引还多"（Reject）。
+                var liveEntries = 0;
+                foreach (var file in local.Files)
+                {
+                    if (!file.Row.Deleted)
+                    {
+                        liveEntries++;
+                    }
+                }
+
+                foreach (var dir in local.Directories)
+                {
+                    if (!dir.Row.Deleted)
+                    {
+                        liveEntries++;
+                    }
+                }
+
+                var guard = new DeleteGuard();
+                if (request.AllowDeletes)
+                {
+                    // 显式放行 = 用户确认"这一批删这些"，批准随本轮消费掉。
+                    guard.RecordApproval(folder.Id, deletions.Count);
+                }
+
+                deleteDecision = guard.Check(folder.Id, deletions.Count, liveEntries);
+                var dryRun = deleteDecision != DeleteDecision.Allow;
+                var deleter = new DeleteExecutor(new DeleteOptions(target, identity.Id.Short));
+                deleteReport = await deleter.ExecuteAsync(folder.Id, deletions, dryRun, ct).ConfigureAwait(false);
+
+                if (dryRun)
+                {
+                    Console.Error.WriteLine(
+                        $"删除被保护拦住（{deleteDecision}）：待删 {deletions.Count} / 索引 {liveEntries} 条。" +
+                        "确认无误后加 --allow-deletes 再跑一次。");
+                }
+            }
+
+            // 落库：目录全部写（空目录也是内容），文件只写提交成功的那些，墓碑写"确实删掉的 + 已经不存在的"。
+            var writes = new List<RemoteEntryWrite>(dirs.Count + report.CommittedCount + deleteReport.Items.Count);
             foreach (var dir in dirs)
             {
                 writes.Add(new RemoteEntryWrite(dir.Path, EntryType.Directory, 0, dir.MtimeUtcTicks, dir.VersionBytes, false, []));
@@ -309,6 +414,25 @@ internal static class PeerCommand
                     outcome.Item.Blocks));
             }
 
+            var tombstonesWritten = 0;
+            foreach (var outcome in deleteReport.Items)
+            {
+                // 只落"真删了"与"本来就没有"的：Deferred（目录非空）与 Failed 的条目**必须保持活行**，
+                // 否则索引说它没了、磁盘上还在，下一轮就会把它当"新增"再推回去。
+                if (outcome.Status is not (DeleteStatus.Deleted or DeleteStatus.Missing))
+                {
+                    continue;
+                }
+
+                if (!tombstoneWrites.TryGetValue(outcome.Path, out var tombstone))
+                {
+                    continue;
+                }
+
+                writes.Add(new RemoteEntryWrite(outcome.Path, tombstone.Type, 0, 0, tombstone.Version, true, []));
+                tombstonesWritten++;
+            }
+
             var applied = await store.ApplyRemoteAsync(folder.Id, folder.RootEntryId, writes, ct).ConfigureAwait(false);
 
             // 传完就关：读循环的循环条件是"连接 Active"，不主动关就要一直等对端先断。
@@ -320,21 +444,152 @@ internal static class PeerCommand
                 Console.Error.WriteLine($"失败：{failure.Path}（{failure.Status}）{failure.Detail}");
             }
 
+            foreach (var failure in deleteReport.Failures)
+            {
+                Console.Error.WriteLine($"取消失败：{failure.Path}（{failure.Status}）{failure.Detail}");
+            }
+
             if (request.Json)
             {
+                var backedUp = 0;
+                foreach (var item in deleteReport.Items)
+                {
+                    if (item.BackupPath is not null)
+                    {
+                        backedUp++;
+                    }
+                }
+
+                var blockedDeletes = deleteDecision == DeleteDecision.Allow ? 0 : deletions.Count;
+
                 Console.WriteLine(
                     $"{{\"peer\":\"{Esc(connection.PeerId.ToBase32())}\",\"folder\":\"{Esc(folder.Id)}\"," +
-                    $"\"remote\":{remote.Count},\"remoteDirs\":{dirs.Count}," +
+                    $"\"remote\":{liveRemoteFiles},\"remoteDirs\":{dirs.Count},\"tombstones\":{remoteTombstones}," +
                     $"\"need\":{selection.Tally.All + selection.Tally.Partial},\"none\":{selection.Tally.None}," +
                     $"\"files\":{report.CommittedCount},\"blocks\":{report.Blocks},\"bytes\":{report.Bytes},\"dirs\":{dirsCreated}," +
                     $"\"failed\":{report.Failures.Count}," +
-                    $"\"added\":{applied.Added},\"updated\":{applied.Updated},\"unchanged\":{applied.Unchanged}}}");
-                return report.Failures.Count == 0 ? 0 : 7;
+                    $"\"added\":{applied.Added},\"updated\":{applied.Updated},\"unchanged\":{applied.Unchanged}," +
+                    $"\"deleted\":{deleteReport.Deleted},\"wouldDelete\":{deleteReport.WouldDelete}," +
+                    $"\"blockedDeletes\":{blockedDeletes},\"backedUp\":{backedUp},\"deferred\":{deleteReport.Deferred}," +
+                    $"\"tombstonesWritten\":{tombstonesWritten}}}");
+                return report.Failures.Count == 0 && deleteReport.Failed == 0 ? 0 : 7;
             }
 
             Console.WriteLine($"传输：文件 {report.CommittedCount}，块 {report.Blocks}，字节 {report.Bytes}，失败 {report.Failures.Count}");
             Console.WriteLine($"落库：新增 {applied.Added}，更新 {applied.Updated}，未变 {applied.Unchanged}");
-            return report.Failures.Count == 0 ? 0 : 7;
+            if (deletions.Count > 0)
+            {
+                Console.WriteLine(
+                    $"删除：已删 {deleteReport.Deleted}，预演 {deleteReport.WouldDelete}，挂起 {deleteReport.Deferred}，" +
+                    $"失败 {deleteReport.Failed}，墓碑入库 {tombstonesWritten}");
+            }
+
+            return report.Failures.Count == 0 && deleteReport.Failed == 0 ? 0 : 7;
+        }
+        catch (StorageException ex)
+        {
+            Console.Error.WriteLine($"索引失败：{ex.Message}");
+            return 4;
+        }
+    }
+
+    /// <summary>
+    /// 把"用户确认这个路径已删除"写成墓碑（<c>--delete</c>）。
+    ///
+    /// 与扫描的分工：扫描**永远不写墓碑** —— 全量扫描分不清"真删了"和"这个子目录没读权限"，
+    /// 一次 ACL 故障就会变成"全盘删除同步到所有设备"。所以删除意图必须由显式动作确认：
+    /// 本命令（CLI）、UI 的"解决冲突/确认删除"、或 USN（`SCAN-M02`，可靠来源）。
+    ///
+    /// 它要求**磁盘上确实已经没有这个路径**：还在就拒绝。反过来（磁盘有、索引没有）才是"新增"，
+    /// 应该走扫描。两条路混在一起，会出现"我把文件误删了"和"我误把索引删了"分不清的局面。
+    /// </summary>
+    public static async Task<int> DeleteAsync(PeerDeleteRequest request, CancellationToken ct)
+    {
+        Span<char> scratch = stackalloc char[PathGuard.MaxTotalChars];
+        if (!PathGuard.TryNormalize(request.RelativePath, scratch, out var written) || written == 0)
+        {
+            Console.Error.WriteLine($"路径非法：{PathGuard.SanitizeForLog(request.RelativePath)}");
+            return 2;
+        }
+
+        var relative = scratch[..written].ToString();
+
+        var (db, config, code) = await TryOpenStoreAsync(request.DbPath, request.ConfigPath).ConfigureAwait(false);
+        if (code != 0)
+        {
+            return code;
+        }
+
+        try
+        {
+            using var store = IndexStore.Open(db);
+            store.Migrate();
+
+            var folder = await ResolveFolderAsync(store, config, request.FolderId, request.Path).ConfigureAwait(false);
+            if (folder is null)
+            {
+                Console.Error.WriteLine("找不到同步根：给 --folder <id> 或 --path <目录>");
+                return 2;
+            }
+
+            var snapshot = await IndexSnapshot.BuildAsync(store, folder, provider: null, ct).ConfigureAwait(false);
+
+            var full = PathGuard.Join(folder.LocalPath, relative);
+            if (File.Exists(full) || Directory.Exists(full))
+            {
+                Console.Error.WriteLine($"磁盘上仍然存在：{PathGuard.SanitizeForLog(relative)}（本命令只确认已经发生的删除）");
+                return 8;
+            }
+
+            using var identity = DeviceIdentity.LoadOrCreate(IdentityPath(request.ConfigPath));
+
+            long entryId;
+            var kind = "file";
+            var writtenCount = 0;
+
+            if (snapshot.TryGetFile(relative, out var file))
+            {
+                entryId = file.Row.Id;
+                var bumped = FileVersion.TryDecode(file.Row.Version, out var version)
+                    ? FileVersion.Encode(new FileVersion(version.Vector.Increment(identity.Id.Short), version.MtimeUtcTicks))
+                    : FileVersion.Encode(new FileVersion(VersionVector.Empty, 0));
+
+                if (!await store.MarkDeletedAsync(entryId, bumped, ct).ConfigureAwait(false))
+                {
+                    Console.Error.WriteLine("这条已经是墓碑（幂等：没有新墓碑要写）");
+                    return 0;
+                }
+
+                writtenCount = 1;
+            }
+            else if (snapshot.TryGetDirectory(relative, out var dir))
+            {
+                // 目录必须整棵子树写墓碑：只写目录行的话，子行还"活着"，
+                // 下一轮会被当成"新增"推回来 —— 表现成删除的目录里文件一个个自己长回来。
+                entryId = dir.Row.Id;
+                kind = "dir";
+                writtenCount = await store.MarkDeletedSubtreeAsync(entryId, identity.Id.Short, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                Console.Error.WriteLine($"索引里没有这条：{PathGuard.SanitizeForLog(relative)}");
+                return 3;
+            }
+
+            var tombstones = await store.CountTombstonesAsync(folder.Id, ct).ConfigureAwait(false);
+
+            if (request.Json)
+            {
+                Console.WriteLine(
+                    $"{{\"folder\":\"{Esc(folder.Id)}\",\"path\":\"{Esc(relative)}\",\"kind\":\"{kind}\"," +
+                    $"\"written\":{writtenCount},\"tombstones\":{tombstones}}}");
+            }
+            else
+            {
+                Console.WriteLine($"已写墓碑：{relative}（{kind}×{writtenCount}）；文件夹 {folder.Id} 现有墓碑 {tombstones} 条");
+            }
+
+            return 0;
         }
         catch (StorageException ex)
         {
@@ -434,6 +689,7 @@ internal static class PeerCommand
                 MtimeUtc = ToUnixSeconds(dir.Row.MtimeUtc),
                 MtimeNs = ToNanos(dir.Row.MtimeUtc),
                 BlockSize = (uint)Math.Max(0, dir.Row.BlockSize),
+                Deleted = dir.Row.Deleted,
             });
         }
 
@@ -447,9 +703,13 @@ internal static class PeerCommand
                 Version = ByteString.CopyFrom(file.Row.Version),
                 MtimeUtc = ToUnixSeconds(file.Row.MtimeUtc),
                 MtimeNs = ToNanos(file.Row.MtimeUtc),
-                Invalid = file.Map.IsMissing || file.Map.IsLocked,
-                BlockSize = (uint)Math.Max(0, file.Map.CdcVersion),
+
+                // 墓碑既没有块表也不"不可读"：把墓碑标成 Invalid 会让对端按"暂不可提供数据"处理，
+                // 于是删除被降级成 DEFER，永远走不到删除那一步。
+                Invalid = !file.Row.Deleted && (file.Map.IsMissing || file.Map.IsLocked),
+                BlockSize = file.Row.Deleted ? 0 : (uint)Math.Max(0, file.Map.CdcVersion),
                 FileId = file.Row.FsFileId is { Length: FsFileIdCodec.Size } raw ? FsFileIdCodec.Unpack(raw) : 0,
+                Deleted = file.Row.Deleted,
             };
 
             foreach (var block in file.Map.Blocks)
@@ -514,11 +774,12 @@ internal static class PeerCommand
     private static async ValueTask<FolderRow?> ResolveFolderAsync(
         IndexStore store,
         AppConfig config,
-        PeerServeRequest request)
+        string? folderId,
+        string? path)
     {
         var folders = new FolderStore(store);
-        var byId = string.IsNullOrWhiteSpace(request.FolderId) ? null : FirstNonEmpty(request.FolderId);
-        var byPath = string.IsNullOrWhiteSpace(request.Path) ? null : Path.GetFullPath(request.Path);
+        var byId = string.IsNullOrWhiteSpace(folderId) ? null : FirstNonEmpty(folderId);
+        var byPath = string.IsNullOrWhiteSpace(path) ? null : Path.GetFullPath(path);
 
         foreach (var row in await folders.ListAsync(CancellationToken.None).ConfigureAwait(false))
         {
@@ -646,6 +907,21 @@ internal static class PeerCommand
 
     private static string Esc(string value) =>
         value.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("\"", "\\\"", StringComparison.Ordinal);
+
+    /// <summary>路径深度 = '/' 的个数。删除排序用它把子项排在父目录之前。</summary>
+    private static int Depth(string path)
+    {
+        var depth = 0;
+        foreach (var c in path)
+        {
+            if (c == '/')
+            {
+                depth++;
+            }
+        }
+
+        return depth;
+    }
 }
 
 /// <summary>`--serve` 的参数。</summary>
@@ -670,6 +946,16 @@ internal sealed record PeerPullRequest(
     string? DbPath,
     string? ConfigPath,
     int LimitKbps,
+    bool Json,
+    bool AllowDeletes = false);
+
+/// <summary>`--delete` 的参数：把"用户确认这个路径已删除"变成一条墓碑。</summary>
+internal sealed record PeerDeleteRequest(
+    string RelativePath,
+    string? FolderId,
+    string? Path,
+    string? DbPath,
+    string? ConfigPath,
     bool Json);
 
 /// <summary>
@@ -714,14 +1000,22 @@ internal sealed class IndexInbox
         return replaced;
     }
 
-    /// <summary>把索引批展开成引擎类型：文件（带块表）+ 目录。</summary>
+    /// <summary>
+    /// 把索引批展开成引擎类型：文件（带块表）+ 目录 + **文件墓碑**。
+    ///
+    /// 墓碑以前在这里被直接丢掉，后果是"删除永远传不出去"：本地视图看不到对端的墓碑，
+    /// 只会把它当成"那边没有这个文件"，于是下一次又把它拉回来 —— 表现成文件删了又长出来。
+    /// 墓碑一律带空块表：<c>NeedCalculator</c> 把"已删除却仍有块"当作索引自相矛盾并抛异常。
+    /// </summary>
     public static IReadOnlyList<RemoteFile> ToRemote(
         IReadOnlyList<IndexMessage> batches,
         out IReadOnlyList<RemoteDir> dirs,
+        out IReadOnlyList<RemoteDir> dirTombstones,
         out int entryCount)
     {
         var files = new List<RemoteFile>();
         var directories = new List<RemoteDir>();
+        var goneDirs = new List<RemoteDir>();
         var total = 0;
 
         foreach (var batch in batches)
@@ -737,12 +1031,29 @@ internal sealed class IndexInbox
 
                 if (entry.Type == EntryType.Directory)
                 {
+                    if (entry.Deleted)
+                    {
+                        // 目录墓碑**不能**进 dirs：那会被 EnsureDirectories 当成"要建的目录"。
+                        // 它的去处是删除清单（删空之后才真删，见 DeleteExecutor）。
+                        goneDirs.Add(new RemoteDir(entry.Path, ToTicks(entry.MtimeUtc, entry.MtimeNs), ToArray(entry.Version)));
+                        continue;
+                    }
+
                     directories.Add(new RemoteDir(entry.Path, ToTicks(entry.MtimeUtc, entry.MtimeNs), ToArray(entry.Version)));
                     continue;
                 }
 
-                if (entry.Type != EntryType.File || entry.Deleted)
+                if (entry.Type != EntryType.File)
                 {
+                    continue;
+                }
+
+                if (entry.Deleted)
+                {
+                    files.Add(new RemoteFile(
+                        new FileSync.Engine.FileEntry(entry.Path, version, Deleted: true, entry.Invalid, []),
+                        0,
+                        []));
                     continue;
                 }
 
@@ -780,6 +1091,7 @@ internal sealed class IndexInbox
         }
 
         dirs = directories;
+        dirTombstones = goneDirs;
         entryCount = total;
         return files;
     }

@@ -18,9 +18,11 @@ public sealed record SnapshotDir(string Path, EntryRow Row);
 /// 在 20 万条目上要把整棵树在 SQL 层展开再排序；BFS 只是 N 次 <c>GetChildren</c>，
 /// 复用同一批预编译语句，且**内存里就有父子关系**，算相对路径不需要第二次查库。
 ///
-/// **不做墓碑**（诚实边界）：<see cref="IndexStore.GetChildren"/> 传 <c>includeDeleted: false</c>，
-/// 所以快照里没有"已删除"的条目。删除传播需要 <c>ENGN-M06</c> 的墓碑基线与冲突判定，
-/// 在它落地之前把墓碑发出去，等于让对端无条件删本地文件。
+/// **墓碑是可选的**（`includeTombstones`）：默认不带，因为"恢复/自查"场景只关心活着的条目；
+/// 但同步通路两端都必须带 —— 不带就等于告诉对端"这个文件我这儿没有"，删除传不出去。
+/// 删除的**可靠**来源仍是 USN（`SCAN-M02`）：全量扫描"旧行这次没出现"无法区分"真删了"与
+/// "这个子目录没读权限"，在拿到逐目录的完整性信号前写墓碑，会把一次权限故障放大成全盘删除。
+/// 所以墓碑只由"显式删除"（CLI/UI 确认、远端墓碑落库）产生，扫描不产生墓碑。
 /// </summary>
 public sealed class IndexSnapshot
 {
@@ -76,12 +78,24 @@ public sealed class IndexSnapshot
     /// <summary>
     /// 构建快照。<paramref name="provider"/> 为 null 时**不取块表**（只要路径与版本的场景，
     /// 比如接收侧在落库后自查"我有哪些文件"）。给了 provider 就会按需读盘算块哈希并落库。
+    ///
+    /// <paramref name="includeTombstones"/> 决定是否带上墓碑（<c>deleted=1</c> 的行）：
+    /// <list type="bullet">
+    /// <item><b>推送方必须带</b>。不带就等于"我这儿没有这个文件"，对端会把它当成"首次新增"重新拉回来 ——
+    /// 删除永远传不出去，而且表现成"删了又自己长回来"。</item>
+    /// <item><b>接收方也要带</b>。本地已有墓碑、对端又有内容时，<c>NeedCalculator</c> 才能判出
+    /// "谁更新"；本地视图里看不见墓碑，就只能一律按"本地缺失"去拉。</item>
+    /// </list>
+    /// 墓碑目录**要递归**：接收方删目录的唯一判据是"目录里已经空了"，
+    /// 子项墓碑不发出去，对端就永远删不空（`Deferred` 一直不消，目录成了永久残留）。
+    /// 误删的担心由接收侧兜住：文件墓碑要过版本比较，目录只有空了才删。
     /// </summary>
     public static async ValueTask<IndexSnapshot> BuildAsync(
         IndexStore store,
         FolderRow folder,
         BlockMapProvider? provider,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool includeTombstones = false)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(folder);
@@ -96,11 +110,31 @@ public sealed class IndexSnapshot
             ct.ThrowIfCancellationRequested();
 
             var (parentId, parentPath) = queue.Dequeue();
-            var children = await store.GetChildren(parentId, includeDeleted: false, ct).ConfigureAwait(false);
+            var children = await store
+                .GetChildren(parentId, includeDeleted: includeTombstones, ct)
+                .ConfigureAwait(false);
 
             foreach (var child in children)
             {
                 var path = parentPath.Length == 0 ? child.Name : parentPath + "/" + child.Name;
+
+                if (child.Deleted)
+                {
+                    // 墓碑：目录也**要递归**。理由不是"顺手"，而是接收方删目录的唯一判据是"它空了" ——
+                    // 子项墓碑不发出去，对端就永远删不空，那一层目录就永远挂在那儿（Deferred 一直不消）。
+                    if (child.Type == EntryType.Directory)
+                    {
+                        dirs.Add(new SnapshotDir(path, child));
+                        queue.Enqueue((child.Id, path));
+                    }
+                    else if (child.Type == EntryType.File)
+                    {
+                        files.Add(new SnapshotFile(path, child, BlockMap.Missing));
+                    }
+
+                    continue;
+                }
+
                 if (child.Type == EntryType.Directory)
                 {
                     dirs.Add(new SnapshotDir(path, child));

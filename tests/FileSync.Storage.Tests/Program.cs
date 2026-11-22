@@ -155,6 +155,36 @@ static void InsertBlock(
     command.ExecuteNonQuery();
 }
 
+// 带 folder_id / type 的插入：墓碑用例要按文件夹统计，还要区分文件与目录。
+static void InsertScoped(
+    SqliteConnection connection,
+    SqliteTransaction transaction,
+    long id,
+    long parentId,
+    string name,
+    int type,
+    bool deleted,
+    long seq,
+    byte[] version,
+    string folderId)
+{
+    using var command = connection.CreateCommand();
+    command.Transaction = transaction;
+    command.CommandText = """
+        INSERT INTO entry(id, parent_id, name, type, size, mtime_utc, fs_file_id, version, deleted, seq, block_size, folder_id)
+        VALUES($id, $parent, $name, $type, 10, 0, NULL, $ver, $deleted, $seq, 3, $folder)
+        """;
+    command.Parameters.AddWithValue("$id", id);
+    command.Parameters.AddWithValue("$parent", parentId);
+    command.Parameters.AddWithValue("$name", name);
+    command.Parameters.AddWithValue("$type", type);
+    command.Parameters.AddWithValue("$ver", version);
+    command.Parameters.AddWithValue("$deleted", deleted ? 1 : 0);
+    command.Parameters.AddWithValue("$seq", seq);
+    command.Parameters.AddWithValue("$folder", folderId);
+    command.ExecuteNonQuery();
+}
+
 // M03 的输入行。version 用真实编码，避免"测试能过、真数据解不开"。
 static EntryRow MakeEntry(long id, long parentId, string name, long seq = 0, bool deleted = false)
 {
@@ -1073,6 +1103,87 @@ catch (Exception ex)
     failures++;
     checks++;
     Console.WriteLine($"  FAIL  块表用例异常：{ex.GetType().Name} {ex.Message}");
+}
+
+// ---------- 墓碑（STOR-M02 删除面）----------
+// 这一段的判据不是"行被改了"，而是三件会直接影响同步行为的事：
+//   1. 版本必须前进（否则对端算 Equal，删除永远传不出去）；
+//   2. 块表必须清空（留着块的墓碑会被 NeedCalculator 当成自相矛盾）；
+//   3. 重复标记不得推进 seq（否则对端每轮都以为有新变化）。
+Console.WriteLine("== 墓碑 ==");
+var tombDir = Path.Join(Path.GetTempPath(), "fsync-storage-tomb-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(tombDir);
+try
+{
+    var dbPath = Path.Join(tombDir, "tombstone.db");
+    var version = FileVersion.Encode(new FileVersion(VersionVector.Empty, 0));
+
+    using (var bootstrap = IndexStore.Open(dbPath))
+    {
+        bootstrap.Migrate();
+    }
+
+    using (var raw = OpenRaw(dbPath))
+    using (var tx = raw.BeginTransaction())
+    {
+        InsertScoped(raw, tx, 1, 0, "root", 1, false, 1, version, "f1");
+        InsertScoped(raw, tx, 2, 1, "a.txt", 0, false, 2, version, "f1");
+        InsertScoped(raw, tx, 3, 1, "sub", 1, false, 3, version, "f1");
+        InsertScoped(raw, tx, 4, 3, "b.txt", 0, false, 4, version, "f1");
+        InsertScoped(raw, tx, 5, 3, "c.txt", 0, false, 5, version, "f1");
+        InsertScoped(raw, tx, 6, 1, "other.txt", 0, false, 6, version, "f2");
+        var hash = new byte[32];
+        InsertBlock(raw, tx, 2, 0, 0, 10, hash);
+        InsertBlock(raw, tx, 4, 0, 0, 10, hash);
+        InsertBlock(raw, tx, 5, 0, 0, 10, hash);
+        tx.Commit();
+    }
+
+    using var store = IndexStore.Open(dbPath);
+
+    var bumped = FileVersion.Encode(new FileVersion(VersionVector.Empty.Increment(7), 0));
+    Check("单行写墓碑成功", await store.MarkDeletedAsync(2, bumped, default));
+    Check("重复写墓碑返回 false（幂等）", !await store.MarkDeletedAsync(2, bumped, default));
+
+    var row = await store.GetById(2, default);
+    Check("墓碑行 deleted=1", row is { Deleted: true });
+    Check("墓碑版本已更新", row!.Version.SequenceEqual(bumped));
+    Check("墓碑清了块表", (await store.GetBlocksAsync(2, default)).Count == 0);
+    Check("墓碑推进了 seq", row.Seq > 6);
+
+    var beforeSubtree = await store.CountTombstonesAsync("f1", default);
+    var written = await store.MarkDeletedSubtreeAsync(3, 11, default);
+    Check("子树写墓碑（目录 + 2 个文件）", written == 3);
+
+    var dirRow = await store.GetById(3, default);
+    Check("目录行也是墓碑", dirRow is { Deleted: true });
+    Check("子文件 b.txt 是墓碑", (await store.GetById(4, default)) is { Deleted: true });
+    Check("子文件 c.txt 是墓碑", (await store.GetById(5, default)) is { Deleted: true });
+    Check("子树墓碑清空了块表", (await store.GetBlocksAsync(4, default)).Count == 0);
+    Check("另一个文件夹的行不受影响", (await store.GetById(6, default)) is { Deleted: false });
+
+    var afterSubtree = await store.CountTombstonesAsync("f1", default);
+    Check("墓碑计数按文件夹", afterSubtree == beforeSubtree + 3 && afterSubtree == 4);
+
+    var bumpAgain = await store.MarkDeletedSubtreeAsync(3, 11, default);
+    Check("子树重复写墓碑是 0 条", bumpAgain == 0);
+}
+catch (Exception ex)
+{
+    failures++;
+    checks++;
+    Console.WriteLine($"  FAIL  墓碑用例异常：{ex.GetType().Name} {ex.Message} / inner={ex.InnerException?.Message}");
+}
+finally
+{
+    try
+    {
+        Directory.Delete(tombDir, recursive: true);
+    }
+    catch (IOException)
+    {
+        // 句柄释放延迟。
+    }
 }
 
 Console.WriteLine();
