@@ -71,22 +71,37 @@ public sealed record GlobalStatus(
 /// 依赖方向：ENGN → STOR。UI 不能直接引用 STOR（check-ui-deps 会拦），
 /// 所以状态必须由这里算完再交给 IPC 契约 —— 这就是"一个数字只有一个来源"的编译期保证。
 /// </summary>
-public sealed class StatusReader(IndexStore index, ConflictStore conflicts, FailureStore failures)
+public sealed class StatusReader(
+    IndexStore index,
+    FolderStore folders,
+    ConflictStore conflicts,
+    FailureStore failures)
 {
     private const int FailurePageLimit = 500;
 
     private readonly IndexStore _index = index ?? throw new ArgumentNullException(nameof(index));
+    private readonly FolderStore _folders = folders ?? throw new ArgumentNullException(nameof(folders));
     private readonly ConflictStore _conflicts = conflicts ?? throw new ArgumentNullException(nameof(conflicts));
     private readonly FailureStore _failures = failures ?? throw new ArgumentNullException(nameof(failures));
 
-    /// <summary>文件夹状态。文件夹不存在时返回 null（不是抛错：查询不该失败）。</summary>
+    /// <summary>
+    /// 文件夹状态。<paramref name="folderId"/> 不存在时返回 null（不是抛错：查询不该失败）。
+    ///
+    /// 三个计数都必须带作用域：v0.4 之前这里调的是全库聚合，于是"两个文件夹"会显示成
+    /// 两份一模一样的全库数字 —— 那是**错**，不是不精确。
+    /// </summary>
     public async ValueTask<FolderStatus?> GetFolderStatusAsync(string folderId, CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(folderId);
 
-        var stats = await _index.GetStatsAsync(ct).ConfigureAwait(false);
-        var pending = await _index.CountPendingJournalAsync(ct).ConfigureAwait(false);
-        var conflictCount = await _index.CountUnresolvedConflictsAsync(ct).ConfigureAwait(false);
+        if (await _folders.GetAsync(folderId, ct).ConfigureAwait(false) is null)
+        {
+            return null;
+        }
+
+        var stats = await _index.GetStatsAsync(folderId, ct).ConfigureAwait(false);
+        var pending = await _index.CountPendingJournalAsync(folderId, ct).ConfigureAwait(false);
+        var conflictCount = await _index.CountUnresolvedConflictsAsync(folderId, ct).ConfigureAwait(false);
 
         // 失败项只数不取全量：ListAsync 有 limit，超过 500 的极端情况会低估，
         // 但"失败数"是给人看的信号，不是精确账目；精确列表走 ListFailuresAsync。
@@ -125,7 +140,14 @@ public sealed class StatusReader(IndexStore index, ConflictStore conflicts, Fail
         return list;
     }
 
-    /// <summary>全局状态：逐个文件夹取一次状态再聚合。空文件夹列表是合法输入。</summary>
+    /// <summary>
+    /// 全局状态：逐个文件夹取一次状态再聚合。空文件夹列表是合法输入（新装机）。
+    ///
+    /// **诚实边界**：全局 = 各文件夹之和，所以 <c>folder_id</c> 为空的行（绑定作用域之前的旧库、
+    /// 或未绑定的写入）不计入全局。这是刻意的：一个不属于任何文件夹的条目，出现在
+    /// "我的文件总数"里只会让人以为它会被同步。全库口径仍然可用
+    /// <see cref="IndexStore.GetStatsAsync(CancellationToken)"/> 拿到。
+    /// </summary>
     public async ValueTask<GlobalStatus> GetGlobalStatusAsync(IReadOnlyList<string> folderIds, CancellationToken ct)
     {
         var statuses = new List<FolderStatus>(folderIds.Count);

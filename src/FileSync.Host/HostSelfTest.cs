@@ -14,29 +14,16 @@ namespace FileSync.Host;
 internal static class HostSelfTest
 {
     /// <summary>期望覆盖的检查项数量；少于此数说明自检骨架被删过。</summary>
-    public const int MinimumChecks = 9;
+    public const int MinimumChecks = 18;
 
     public static async Task<bool> RunAsync(int injectFailure = 0)
     {
         var failed = 0;
         var index = 0;
 
-        void Check(string name, Func<bool> test)
+        void Record(string name, bool ok, string detail)
         {
             index++;
-            bool ok;
-            string detail;
-            try
-            {
-                ok = test();
-                detail = ok ? "ok" : "断言不成立";
-            }
-            catch (Exception ex)
-            {
-                ok = false;
-                detail = ex.GetType().Name + "：" + ex.Message;
-            }
-
             if (injectFailure == index)
             {
                 ok = false;
@@ -47,6 +34,33 @@ internal static class HostSelfTest
             if (!ok)
             {
                 failed++;
+            }
+        }
+
+        void Check(string name, Func<bool> test)
+        {
+            try
+            {
+                var ok = test();
+                Record(name, ok, ok ? "ok" : "断言不成立");
+            }
+            catch (Exception ex)
+            {
+                Record(name, false, ex.GetType().Name + "：" + ex.Message);
+            }
+        }
+
+        // 配置的断言必须真的 await（不能 GetAwaiter().GetResult()：那是 check-banned 的禁用写法）。
+        async Task CheckAsync(string name, Func<Task<bool>> test)
+        {
+            try
+            {
+                var ok = await test().ConfigureAwait(false);
+                Record(name, ok, ok ? "ok" : "断言不成立");
+            }
+            catch (Exception ex)
+            {
+                Record(name, false, ex.GetType().Name + "：" + ex.Message);
             }
         }
 
@@ -117,12 +131,133 @@ internal static class HostSelfTest
             }
         });
 
+        // ───────── HOST-M03：配置 ─────────
+        // 用真实临时目录、真实文件：配置这段的失败几乎都发生在 IO（原子替换、编码、路径解析），
+        // 用内存里的字符串测等于什么都没测。
+        var configDir = Path.Combine(Path.GetTempPath(), "fsync-selftest-" + Guid.NewGuid().ToString("N"));
+        var configPath = Path.Combine(configDir, "fsync.json");
+        Directory.CreateDirectory(configDir);
+
+        try
+        {
+            AppConfig? first = null;
+            await CheckAsync("配置：缺失时生成默认并落盘", async () =>
+            {
+                first = await ConfigLoader.LoadAsync(configPath, CancellationToken.None);
+                return File.Exists(configPath) && first is not null;
+            });
+
+            Check("配置：设备身份是 56 字符 Base32 且可解析", () =>
+            {
+                var text = first?.Device.Id ?? string.Empty;
+                return text.Length == 56 && FileSync.Core.DeviceId.TryParse(text, out _);
+            });
+
+            await CheckAsync("配置：二次加载不换设备身份", async () =>
+            {
+                var again = await ConfigLoader.LoadAsync(configPath, CancellationToken.None);
+                return again.Device.Id == first?.Device.Id;
+            });
+
+            await CheckAsync("配置：保存 → 读取等值（含同步根与端口）", async () =>
+            {
+                var current = await ConfigLoader.LoadAsync(configPath, CancellationToken.None);
+                var changed = current with
+                {
+                    Server = current.Server with { Port = 18385 },
+                    Folders = [new FolderSection { Id = "w", Label = "工作", Path = configDir }],
+                };
+                await ConfigLoader.SaveAsync(changed, configPath, CancellationToken.None);
+
+                var reloaded = await ConfigLoader.LoadAsync(configPath, CancellationToken.None);
+                return reloaded.Server.Port == 18385
+                       && reloaded.Folders.Length == 1
+                       && reloaded.Folders[0].Id == "w";
+            });
+
+            Check("配置：原子保存不留 .tmp", () => !File.Exists(configPath + ".tmp"));
+
+            await CheckAsync("配置：语法错 → ConfigException 带行号", async () =>
+            {
+                var broken = Path.Combine(configDir, "broken.json");
+                await File.WriteAllTextAsync(broken, "{ \"schemaVersion\": 1 \"folders\": [] }");
+                try
+                {
+                    _ = await ConfigLoader.LoadAsync(broken, CancellationToken.None);
+                    return false;
+                }
+                catch (ConfigException ex)
+                {
+                    return ex.Code == FileSync.Core.ErrorCode.ConfigInvalid && ex.Message.Contains("行");
+                }
+            });
+
+            await CheckAsync("配置：相对路径的同步根被判错（不猜基准目录）", async () =>
+            {
+                var bad = Path.Combine(configDir, "relative.json");
+                await File.WriteAllTextAsync(bad,
+                    "{ \"folders\": [ { \"id\": \"x\", \"path\": \"work\" } ] }");
+                try
+                {
+                    _ = await ConfigLoader.LoadAsync(bad, CancellationToken.None);
+                    return false;
+                }
+                catch (ConfigException ex)
+                {
+                    return ex.Code == FileSync.Core.ErrorCode.ConfigInvalid;
+                }
+            });
+
+            await CheckAsync("配置：结构版本高于程序 → 拒绝启动", async () =>
+            {
+                var newer = Path.Combine(configDir, "newer.json");
+                await File.WriteAllTextAsync(newer, "{ \"schemaVersion\": 99 }");
+                try
+                {
+                    _ = await ConfigLoader.LoadAsync(newer, CancellationToken.None);
+                    return false;
+                }
+                catch (ConfigException ex)
+                {
+                    return ex.Code == FileSync.Core.ErrorCode.ConfigInvalid;
+                }
+            });
+
+            // 端口顺延必须是"真的去试绑"，不是"加一返回"。
+            Check("配置：端口被占 → 顺延到可用端口", () =>
+            {
+                var probe = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+                probe.Start();
+                try
+                {
+                    var busy = ((System.Net.IPEndPoint)probe.LocalEndpoint).Port;
+                    var cfg = new AppConfig { Server = new ServerSection { Port = busy } };
+                    var resolved = ConfigLoader.ResolvePort(cfg);
+                    return resolved != busy && resolved is > 0 and <= 65535;
+                }
+                finally
+                {
+                    probe.Stop();
+                }
+            });
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(configDir, recursive: true);
+            }
+            catch (IOException)
+            {
+                // 句柄释放延迟；临时目录残留不影响结论。
+            }
+        }
+
         if (index < MinimumChecks)
         {
             failed++;
             Console.WriteLine($"FAIL  自检项不足  checks={index} < {MinimumChecks}");
         }
-
         Console.WriteLine(failed == 0
             ? $"自检通过：{index} 项  checks={index} failed=0"
             : $"自检失败：{failed} 项未通过  checks={index} failed={failed}");

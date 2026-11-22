@@ -121,7 +121,7 @@ public sealed partial class IndexStore : IDisposable
 public static class Migrator
 {
     /// <summary>本程序期望的库版本。加一版 = 加一个 <c>case</c> 和一个 <c>V*Schema</c> 常量。</summary>
-    public const int CurrentVersion = 4;
+    public const int CurrentVersion = 5;
 
     public static void Migrate(SqliteConnection connection)
     {
@@ -162,6 +162,7 @@ public static class Migrator
             2 => V2Schema,
             3 => V3Schema,
             4 => V4Schema,
+            5 => V5Schema,
             _ => throw new StorageException($"没有版本 {version} 的迁移步骤"),
         };
 
@@ -317,5 +318,42 @@ public static class Migrator
         -- 根条目指针。没它就是"每个文件夹的根 = (parent_id 0, name = folder.id)"，
         -- 每次查根都要在 entry 里按名探测一次；存下来只是一次 O(1) 读，且不与 entry 重复存数据。
         ALTER TABLE folder ADD COLUMN root_entry_id INTEGER NOT NULL DEFAULT 0;
+        """;
+
+    /// <summary>
+    /// V5：<c>entry.folder_id</c>（ADR-016）。
+    ///
+    /// 为什么加列而不是每次走递归 CTE：**子树永不跨文件夹**是这套设计的不变量
+    /// （根条目按 <c>folder.id</c> 命名，<c>UNIQUE(parent_id,name)</c> 天然按树隔离，没有任何
+    /// 一条路径会把子树搬到另一棵树）。既然它是不变量，冗余就没有"漂移"风险，只有收益：
+    /// 状态查询从"每次遍历整棵子树"变成一次索引查找。反过来说，若哪天要做"跨文件夹移动"，
+    /// 这条冗余就必须配一个搬迁动作 —— 所以把它写进 ADR，而不是留在脑子里。
+    ///
+    /// 回填两段：
+    /// 1. 根条目按 <c>folder.root_entry_id</c> 直接认领（旧库有指针，不用猜）；
+    /// 2. 其余行从根出发按 <c>parent_id</c> 递归展开。
+    /// <c>depth &lt; 512</c> 是环路保险：父指针一旦被写坏成环，递归 CTE 会一直跑到内存耗尽，
+    /// 而"深度 512 的目录树"在 Windows 上已超过 MAX_PATH 数倍，截断不会漏掉真实数据。
+    /// </summary>
+    private const string V5Schema = """
+        ALTER TABLE entry ADD COLUMN folder_id TEXT NOT NULL DEFAULT '';
+
+        CREATE INDEX IF NOT EXISTS ix_entry_folder ON entry(folder_id, deleted, type);
+
+        UPDATE entry
+           SET folder_id = (SELECT f.id FROM folder f WHERE f.root_entry_id = entry.id)
+         WHERE folder_id = ''
+           AND EXISTS (SELECT 1 FROM folder f WHERE f.root_entry_id = entry.id);
+
+        WITH RECURSIVE tree(folder_id, id, depth) AS (
+          SELECT f.id, f.root_entry_id, 0 FROM folder f WHERE f.root_entry_id <> 0
+          UNION ALL
+          SELECT t.folder_id, e.id, t.depth + 1
+            FROM entry e JOIN tree t ON e.parent_id = t.id
+           WHERE t.depth < 512
+        )
+        UPDATE entry SET folder_id = t.folder_id
+          FROM tree t
+         WHERE entry.id = t.id AND entry.folder_id = '';
         """;
 }

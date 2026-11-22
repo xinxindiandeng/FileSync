@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# check-index.sh —— 端到端断言"磁盘 → 索引库"这条通路（ENGN-M09 / STOR-M01-F4 / STOR-M10）。
+# check-index.sh —— 端到端断言"磁盘 → 索引库"这条通路（ENGN-M09 / STOR-M01-F4 / STOR-M10 / STOR-M11）。
 #
 # 它测的是**行为**，不是语法：
 #   1. 首扫必须新增"文件数 + 目录数"条；
 #   2. 进程重启后重扫必须 0 新增、全部 Unchanged（id 复用与快速跳过都生效）；
 #   3. 改一个文件必须只更新 1 条；改名必须判为"移动"而不是"删除 + 新增"；
-#   4. 库文件必须真的落盘（DemoData 时代这条根本没得测）。
+#   4. 库文件必须真的落盘（DemoData 时代这条根本没得测）；
+#   5. **两个文件夹里同名的文件必须各自成行，且各自只数自己**（ADR-016 的可观测结果）。
 #
 # 负向对照（已做，见 docs/门禁说明.md）：
-#   EXPECT_ADDED_OVERRIDE=5 跑本脚本 → 第 2 项 FAIL（证明断言真在比较，而不是恒真）。
+#   EXPECT_ADDED_OVERRIDE=5 跑本脚本 → 第 4 项 FAIL（证明断言真在比较，而不是恒真）。
 #
 # 不覆盖：并发扫描（单写连接下不存在）、权限拒绝目录（需要造 ACL，见 SCAN 自检）、
 #         块哈希与 journal（ENGN-M04 未实现）。
@@ -137,5 +138,54 @@ else
   bad "改名应判为移动 1 条" "$fourth"
 fi
 
-MIN_CHECKS=8
+# ---- 多文件夹：同名文件各自成行，统计只算自己（STOR-M11 / ADR-016）----
+# 这一段用**配置驱动**的第二个库（cfg/index.db），与上面的离线库完全隔离：
+# 上面验证的是"单目录能不能正确落库"，这里验证"两个目录能不能互不干扰"。
+TREE2="$WORK/tree2"
+mkdir -p "$TREE2"
+printf 'zz' > "$TREE2/a.txt"   # 与 tree/a.txt 同名，但大小和内容都不同
+WIN_TREE2="$(to_win "$TREE2")"
+WIN_CFG="$(to_win "$WORK/cfg/fsync.json")"
+
+scan_cfg() { (cd "$ROOT" && dotnet "$DLL_REL" --scan "$1" --config "$WIN_CFG" --json 2>/dev/null); }
+
+one="$(scan_cfg "$WIN_TREE")"
+two="$(scan_cfg "$WIN_TREE2")"
+listing="$(cd "$ROOT" && dotnet "$DLL_REL" --folders --config "$WIN_CFG" --json 2>/dev/null)"
+
+# tree 现在有 3 个文件（a.txt 已改、b.txt 改名为 b-renamed、sub/c.txt），共 28 字节。
+# EXPECT_FOLDER_FILES_OVERRIDE 是这一项的反证开关（见 docs/门禁说明.md 第 10 条）。
+expect_tree="${EXPECT_FOLDER_FILES_OVERRIDE:-3}"
+if [ "$(field "$one" folderFiles)" = "$expect_tree" ] && [ "$(field "$two" folderFiles)" = "1" ]; then
+  ok "两个文件夹各自只数自己的文件（$expect_tree / 1）"
+else
+  bad "按文件夹统计不独立" "tree=$(field "$one" folderFiles)｜tree2=$(field "$two" folderFiles)"
+fi
+
+if [ "$(field "$two" folderBytes)" = "2" ] && [ "$(field "$two" indexFiles)" = "4" ]; then
+  ok "同名 a.txt 落成另一行（本文件夹 2 字节，全库 4 个文件）"
+else
+  bad "同名文件应各自成行" "$two"
+fi
+
+# 顶层 count/files 在 JSON 里排在最前，而每个文件夹也各有一个 "files"：
+# 用贪心 sed 会取到**最后**一个（也就是某个文件夹的），所以这里用 grep 取第一次出现。
+top_count="$(printf '%s' "$listing" | grep -o '"count":[0-9]*' | head -1 | sed 's/.*://')"
+top_files="$(printf '%s' "$listing" | grep -o '"files":[0-9]*' | head -1 | sed 's/.*://')"
+if [ "$top_count" = "2" ] && [ "$top_files" = "4" ]; then
+  ok "同步根合计 = 各文件夹之和（2 个 / 4 文件）"
+else
+  bad "合计应等于各文件夹之和" "count=$top_count files=$top_files｜$listing"
+fi
+
+# 重扫 tree2 不该动 tree 的数字（这也是"作用域写在行上"的直接后果）。
+three="$(scan_cfg "$WIN_TREE2")"
+if [ "$(field "$three" added)" = "0" ] && [ "$(field "$three" unchanged)" = "1" ] \
+   && [ "$(field "$three" folderFiles)" = "1" ]; then
+  ok "重扫 tree2：0 新增、1 未变，tree 的数字没被带走"
+else
+  bad "重扫 tree2 影响到了别的文件夹" "$three"
+fi
+
+MIN_CHECKS=12
 summary

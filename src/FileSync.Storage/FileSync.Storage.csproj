@@ -25,5 +25,7 @@
       不如把内部连接借给同仓测试用 —— 生产代码的可见性不受影响。
     -->
     <InternalsVisibleTo Include="FileSync.Engine.Tests" />
+    <!-- 作用域回填的断言要直接读 entry 行：公开 API 只给"统计结果"，看不到 folder_id 本身。 -->
+    <InternalsVisibleTo Include="FileSync.Storage.Tests" />
   </ItemGroup>
 </Project>

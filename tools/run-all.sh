@@ -5,7 +5,7 @@
 #   bash tools/run-all.sh          # 全量（含 AOT 发布，约 1–2 分钟）
 #   bash tools/run-all.sh --fast   # 跳过 AOT 发布（改代码时用这个）
 #
-# 覆盖：构建、6 个自检程序、daemon --selftest、5 道静态门禁、AOT 门禁。
+# 覆盖：构建、7 个自检程序、daemon --selftest、6 道静态门禁、AOT 门禁。
 # 不覆盖：UI 的 AOT 发布（体积大、耗时长，单独由 tools/check-aot-ui.sh 跑）；
 #         真实两机同步（Engine 尚未接通，见 docs/项目进度审计.md）。
 #
@@ -53,10 +53,10 @@ fi
 # name|dll|PASS 下限（下限 = 当前值留约 5% 余量；删减检查项必须有意为之并同步改这里）
 TESTS="
 Core|tests/FileSync.Core.Tests/bin/Debug/net11.0/FileSync.Core.Tests.dll|165
-Engine|tests/FileSync.Engine.Tests/bin/Debug/net11.0/FileSync.Engine.Tests.dll|55
+Engine|tests/FileSync.Engine.Tests/bin/Debug/net11.0/FileSync.Engine.Tests.dll|60
 Protocol|tests/FileSync.Protocol.Tests/bin/Debug/net11.0/FileSync.Protocol.Tests.dll|42
 Scanner|tests/FileSync.Scanner.Tests/bin/Debug/net11.0/FileSync.Scanner.Tests.dll|54
-Storage|tests/FileSync.Storage.Tests/bin/Debug/net11.0/FileSync.Storage.Tests.dll|130
+Storage|tests/FileSync.Storage.Tests/bin/Debug/net11.0/FileSync.Storage.Tests.dll|145
 Transport|tests/FileSync.Transport.Tests/bin/Debug/net11.0/FileSync.Transport.Tests.dll|38
 Ui.Core|tests/FileSync.Ui.Core.SelfCheck/bin/Debug/net11.0/FileSync.Ui.Core.SelfCheck.dll|28
 "
@@ -88,13 +88,13 @@ SELF_LOG="$ROOT/out/test-host-selftest.log"
 dotnet "src/FileSync.Host/bin/Debug/net11.0/FileSync.Host.dll" --selftest > "$SELF_LOG" 2>&1
 self_code=$?
 self_pass="$(grep -c '^PASS' "$SELF_LOG" || true)"
-if [ "$self_code" -eq 0 ] && [ "$self_pass" -ge 9 ]; then
+if [ "$self_code" -eq 0 ] && [ "$self_pass" -ge 18 ]; then
   ok "daemon --selftest：$self_pass 项通过"
 else
-  bad "daemon --selftest：exit=$self_code PASS=$self_pass（下限 9）" "$(grep '^FAIL' "$SELF_LOG" | head -2 | tr '\n' ' ')"
+  bad "daemon --selftest：exit=$self_code PASS=$self_pass（下限 18）" "$(grep '^FAIL' "$SELF_LOG" | head -2 | tr '\n' ' ')"
 fi
 
-GATES="check-layers check-ui-deps check-ui-tokens check-banned check-deps check-index"
+GATES="check-layers check-ui-deps check-ui-tokens check-banned check-deps check-index check-config"
 if [ "$FAST" -eq 0 ]; then
   GATES="$GATES check-aot"
 fi

@@ -227,7 +227,13 @@ try
     using var store = IndexStore.Open(dbPath);
     store.Migrate();
 
-    var writer = new EntryBatchWriter(store);
+    // 两个文件夹：`work` 有数据，`home` 空。空的那个是**隔离断言的关键** ——
+    // v0.4 之前 GetFolderStatusAsync 取全库聚合，两个文件夹会显示成同一个数字。
+    var folders = new FolderStore(store);
+    _ = await folders.UpsertAsync("work", "工作", tempDir, type: 0, blockPolicy: 0, default);
+    _ = await folders.UpsertAsync("home", "家里", tempDir, type: 0, blockPolicy: 0, default);
+
+    var writer = new EntryBatchWriter(store, "work");
     var version = FileVersion.Encode(V(v1));
     var nowTicks = DateTime.UtcNow.Ticks;
 
@@ -247,7 +253,7 @@ try
 
     var conflictId = await conflicts.RecordAsync("work", "报表.xlsx", "报表.sync-conflict-1.xlsx", 1_700_000_000_000, default);
 
-    var status = new StatusReader(store, conflicts, failureStore);
+    var status = new StatusReader(store, folders, conflicts, failureStore);
     var folderStatus = await status.GetFolderStatusAsync("work", default);
 
     Check("M07：文件数只数未删除", folderStatus is { Files: 2 });
@@ -256,6 +262,12 @@ try
     Check("M07：冲突数来自 conflict 表", folderStatus is { Conflicts: 1 });
     Check("M07：最近活动时间来自最大 mtime",
         folderStatus is not null && folderStatus.LastActivity.Year >= 2024);
+
+    // 隔离：`home` 一条都没写，它的状态必须是 0，而不是把 `work` 的数字抄一遍。
+    var homeStatus = await status.GetFolderStatusAsync("home", default);
+    Check("M07：另一个文件夹显示自己的 0，而不是全库数字",
+        homeStatus is { Files: 0, TotalBytes: 0, Pending: 0, Conflicts: 0 });
+    Check("M07：不存在的文件夹返回 null", await status.GetFolderStatusAsync("no-such-folder", default) is null);
 
     var conflictList = await status.ListConflictsAsync("work", default);
     Check("M07：冲突列表带路径与败方名",
@@ -277,8 +289,10 @@ try
     var next = await reconciler.StepAsync(default);
     Check("M01：单步只观察，不领取（待办不回退也不前进）", next.Recovered == 0 && next.Status.Pending == 2);
 
-    var global = await status.GetGlobalStatusAsync(["work"], default);
-    Check("M07：全局状态聚合文件夹", global is { Folders: 1, Files: 2, TotalBytes: 350 });
+    var global = await status.GetGlobalStatusAsync(["work", "home"], default);
+    Check("M07：全局状态 = 各文件夹之和", global is { Folders: 2, Files: 2, TotalBytes: 350 });
+    Check("M07：未知文件夹不进全局聚合",
+        (await status.GetGlobalStatusAsync(["work", "no-such-folder"], default)) is { Folders: 1 });
 }
 finally
 {
@@ -346,7 +360,7 @@ try
             == folderRow.RootEntryId);
 
         var scanner = new FullScanner();
-        var writer = new EntryBatchWriter(scanStore);
+        var writer = new EntryBatchWriter(scanStore, folderRow.Id);
         var ingestor = new ScanIngestor(scanStore, writer, folderRow.RootEntryId, device: 7);
 
         var summary = await scanner.ScanAsync(scanRoot, ingestor, default);
@@ -370,6 +384,8 @@ try
             subChildren.Count == 1 && subChildren[0].Name == "c.txt");
         Check("落库：block_size 按文件夹策略写入（此处 0=整文件单块）",
             rootChildren.All(x => x.BlockSize == 0));
+        Check("落库：扫描出来的行都带这个文件夹的作用域",
+            (await scanStore.GetStatsAsync(folderRow.Id, default)) is { Files: 3, TotalBytes: 18 });
 
         // ---- 重扫：什么都没变 ----
         var idsBefore = scanStore.PeekNextEntryId();

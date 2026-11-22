@@ -1,0 +1,118 @@
+namespace FileSync.Host;
+
+/// <summary>
+/// <c>fsync.json</c> 的模型（HOST-M03）。
+///
+/// **只放用户真会改的**：同步根、对端、限速、版本库策略、端口。
+/// 块大小档位、信用窗口、批量条数一律写死在代码里（PR4-05）——那些是协议常量，
+/// 一改就会让对端算出不同的块边界，做成"配置项"只会制造不可复现的故障。
+///
+/// 全部 <c>init</c> + 数组：配置在启动时读一次，之后只读。可变模型会让"谁改了配置"
+/// 变成需要考古的问题；写回走 <c>with</c> 表达式，改动点在代码里显式可见。
+///
+/// UI 偏好（主题、语言、托盘）**不在这里**：它们是 UI 的状态，且与本机路径无关；
+/// 混进来会让"把配置拷到另一台机器"这种常见操作把别人的主题也带过去。
+/// </summary>
+public sealed record AppConfig
+{
+    /// <summary>配置结构版本。比程序支持的高 → 拒绝启动（宁可不跑，也不要按旧字段猜）。</summary>
+    public int SchemaVersion { get; init; } = ConfigLoader.CurrentSchemaVersion;
+
+    /// <summary>本机身份。首次生成后**永不改变**：它进入版本向量的键，改了等于换一台设备。</summary>
+    public DeviceSection Device { get; init; } = new();
+
+    /// <summary>监听参数。</summary>
+    public ServerSection Server { get; init; } = new();
+
+    /// <summary>索引库位置（相对配置目录，或绝对路径）。</summary>
+    public IndexSection Index { get; init; } = new();
+
+    /// <summary>同步根列表。顺序即 UI 展示顺序。</summary>
+    public FolderSection[] Folders { get; init; } = [];
+
+    /// <summary>已配对的对端。</summary>
+    public PeerSection[] Peers { get; init; } = [];
+
+    /// <summary>限速与并发。</summary>
+    public LimitSection Limits { get; init; } = new();
+
+    /// <summary>版本库策略。</summary>
+    public VersioningSection Versioning { get; init; } = new();
+}
+
+/// <summary>本机设备身份。`Id` 是 Base32 指纹文本（56 字符，见 <c>DeviceId</c>）。</summary>
+public sealed record DeviceSection
+{
+    public string Id { get; init; } = string.Empty;
+
+    public string Name { get; init; } = string.Empty;
+}
+
+/// <summary>监听参数。默认 8385：避开 Syncthing 的 8384（评审小问题 ⑤）。</summary>
+public sealed record ServerSection
+{
+    public const int DefaultPort = 8385;
+
+    public int Port { get; init; } = DefaultPort;
+
+    /// <summary>绑定地址。默认只绑回环，改成 <c>0.0.0.0</c> 是显式的对外暴露动作。</summary>
+    public string Bind { get; init; } = "127.0.0.1";
+}
+
+/// <summary>索引库位置。默认与配置同目录的 <c>index.db</c>。</summary>
+public sealed record IndexSection
+{
+    public string File { get; init; } = "index.db";
+}
+
+/// <summary>
+/// 一个同步根。<c>Id</c> 是稳定标识（跨重命名不变），<c>Path</c> 是绝对路径。
+/// </summary>
+public sealed record FolderSection
+{
+    public string Id { get; init; } = string.Empty;
+
+    public string Label { get; init; } = string.Empty;
+
+    public string Path { get; init; } = string.Empty;
+
+    /// <summary>sendReceive / sendOnly / receiveOnly。默认双向。</summary>
+    public string Mode { get; init; } = "sendReceive";
+
+    /// <summary>暂停只影响调度，不删索引（暂停不该让数据看起来"没了"）。</summary>
+    public bool Paused { get; init; }
+}
+
+/// <summary>已配对的对端。<c>Fingerprint</c> 是用户逐字确认过的证书指纹。</summary>
+public sealed record PeerSection
+{
+    public string DeviceId { get; init; } = string.Empty;
+
+    public string Name { get; init; } = string.Empty;
+
+    public string Address { get; init; } = string.Empty;
+
+    public string Fingerprint { get; init; } = string.Empty;
+}
+
+/// <summary>限速（kbps，0 = 不限）与并发连接数。</summary>
+public sealed record LimitSection
+{
+    public int UpKbps { get; init; }
+
+    public int DownKbps { get; init; }
+
+    public int Connections { get; init; } = 4;
+}
+
+/// <summary>
+/// 版本库策略：<c>keepAll</c> / <c>staggered</c> / <c>off</c>。
+/// 与 <c>VersionStrategy</c> 的字符串一一对应，映射在组合根做（配置层不认识业务枚举）。
+/// </summary>
+public sealed record VersioningSection
+{
+    public string Policy { get; init; } = "staggered";
+
+    /// <summary>保留份数；0 表示按策略的默认上限。</summary>
+    public int Keep { get; init; }
+}

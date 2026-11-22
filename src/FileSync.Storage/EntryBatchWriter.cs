@@ -8,6 +8,9 @@ namespace FileSync.Storage;
 /// 逐条提交会把 100 万文件变成 100 万次 fsync（架构 §10.4 的第二个瓶颈），所以这个类存在的
 /// 唯一理由就是"别每行开一次事务"。
 ///
+/// **文件夹作用域由构造函数绑定**（ADR-016）：一轮扫描只属于一个文件夹，
+/// 让每行自带 folder_id 等于把"作用域"这个不变量的维护权交给 100 万个调用点。
+///
 /// 失败语义：提交失败时**缓冲不清空**，调用方可以原样重试；重试期间不分配新事务，
 /// 因此不会出现"一半已提交、一半还在缓冲"的中间态。
 ///
@@ -20,8 +23,8 @@ public sealed class EntryBatchWriter
     private const int BatchSize = 5000;
 
     private const string InsertPrefix = """
-        INSERT INTO entry(id, parent_id, name, type, size, mtime_utc, fs_file_id, version, deleted, seq, block_size)
-        VALUES($id, $parent, $name, $type, $size, $mtime, $fid, $ver, $deleted, $seq, $block)
+        INSERT INTO entry(id, parent_id, name, type, size, mtime_utc, fs_file_id, version, deleted, seq, block_size, folder_id)
+        VALUES($id, $parent, $name, $type, $size, $mtime, $fid, $ver, $deleted, $seq, $block, $folder)
         ON CONFLICT(id) DO UPDATE SET
           parent_id = excluded.parent_id,
           name      = excluded.name,
@@ -31,7 +34,10 @@ public sealed class EntryBatchWriter
           fs_file_id = excluded.fs_file_id,
           version   = excluded.version,
           deleted   = excluded.deleted,
-          block_size = excluded.block_size
+          block_size = excluded.block_size,
+          -- 空作用域不许抹掉已有归属：未绑文件夹的写入（旧路径、测试、将来的 journal 回放）
+          -- 只应"不知道",不该"撤销"别人已经写对的值。
+          folder_id = CASE WHEN excluded.folder_id <> '' THEN excluded.folder_id ELSE entry.folder_id END
         """;
 
     /// <summary>同步相关变更：seq 前进到本批新分配的值。</summary>
@@ -51,11 +57,18 @@ public sealed class EntryBatchWriter
     /// </remarks>
     private readonly record struct PendingRow(EntryRow Row, bool AdvanceSeq, bool PurgeBlocks);
 
-    public EntryBatchWriter(IndexStore store)
+    public EntryBatchWriter(IndexStore store, string folderId = "")
     {
         ArgumentNullException.ThrowIfNull(store);
         _store = store;
+        FolderId = folderId ?? string.Empty;
     }
+
+    /// <summary>
+    /// 本写入器所属的文件夹（<c>entry.folder_id</c>）。空串表示"未绑定"：
+    /// 行照写，但按文件夹统计时不计入任何一个文件夹 —— 这比默认塞进第一个文件夹诚实。
+    /// </summary>
+    public string FolderId { get; }
 
     /// <summary>缓冲中的行数。达标会自动提交；失败后它会保留，便于诊断。</summary>
     public int PendingCount => _pending.Count;
@@ -171,6 +184,7 @@ public sealed class EntryBatchWriter
                 // 不推进的行也占一个号：宁可留空洞，也不要回退或复用游标。
                 slots[9].Value = ++nextSeq;
                 slots[10].Value = row.BlockSize;
+                slots[11].Value = FolderId;
                 command.ExecuteNonQuery();
             }
 
@@ -199,10 +213,10 @@ public sealed class EntryBatchWriter
         return command;
     }
 
-    /// <summary>参数按固定序号取用，避免每行做 11 次按名查找。命名只为了 SQL 可读。</summary>
+    /// <summary>参数按固定序号取用，避免每行做 12 次按名查找。命名只为了 SQL 可读。</summary>
     private static SqliteParameter[] GetSlots(SqliteCommand command)
     {
-        var slots = new SqliteParameter[11];
+        var slots = new SqliteParameter[12];
         slots[0] = command.Parameters.Add("$id", SqliteType.Integer);
         slots[1] = command.Parameters.Add("$parent", SqliteType.Integer);
         slots[2] = command.Parameters.Add("$name", SqliteType.Text);
@@ -214,6 +228,7 @@ public sealed class EntryBatchWriter
         slots[8] = command.Parameters.Add("$deleted", SqliteType.Integer);
         slots[9] = command.Parameters.Add("$seq", SqliteType.Integer);
         slots[10] = command.Parameters.Add("$block", SqliteType.Integer);
+        slots[11] = command.Parameters.Add("$folder", SqliteType.Text);
         return slots;
     }
 

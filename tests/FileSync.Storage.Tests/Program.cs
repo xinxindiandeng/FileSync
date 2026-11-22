@@ -870,6 +870,144 @@ finally
     }
 }
 
+Console.WriteLine("== 文件夹作用域（STOR-M11 / ADR-016）==");
+
+// 这一段覆盖的四件事，算错任何一件都会直接显示成错数字（不是"不精确"）：
+//   1. 批写器把作用域写进每一行，包括子目录里的行；
+//   2. 两个文件夹里的同名文件各自成行，互不抢占；
+//   3. 按文件夹统计只数自己的子树，全局 = 各文件夹之和；
+//   4. 升级路径：V4 库没有这一列，迁移必须把行回填进各自的树，而不是永久留空。
+{
+    var scopeDir = Path.Join(Path.GetTempPath(), "fsync-scope-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(scopeDir);
+    var scopeDb = Path.Join(scopeDir, "index.db");
+    var packedVersion = FileVersion.Encode(new FileVersion(VersionVector.Empty.Increment(1), 1));
+
+    long workFileId;
+    long homeFileId;
+    long workRootId;
+    using (var store = IndexStore.Open(scopeDb))
+    {
+        store.Migrate();
+        var folders = new FolderStore(store);
+        var work = await folders.UpsertAsync("work", "工作", @"C:\work", 0, 0, default);
+        var home = await folders.UpsertAsync("home", "家里", @"C:\home", 0, 0, default);
+        workRootId = work.RootEntryId;
+
+        Check("根条目的作用域 = 它所属的文件夹",
+            Convert.ToInt64(Scalar(store.Connection, "SELECT COUNT(*) FROM entry WHERE folder_id = 'work' AND id = " + work.RootEntryId)) == 1);
+
+        var workWriter = new EntryBatchWriter(store, work.Id);
+        var homeWriter = new EntryBatchWriter(store, home.Id);
+
+        // 显式给 id：根条目自己就占了两号（1、2），用 RootEntryId + n 推子行会撞到另一个文件夹的根，
+        // 撞了之后 upsert 会把对方的行覆盖掉 —— 这不是作用域的错，是测试自己造错了数据。
+        const long workFile = 1001;
+        const long workSub = 1002;
+        const long workNested = 1003;
+        const long homeFile = 2001;
+
+        // 两边都叫 a.txt —— 这正是"没有作用域就一定撞 UNIQUE(parent_id,name)"的场景。
+        await workWriter.Add(new EntryRow(workFile, work.RootEntryId, "a.txt", 0, 100, 10, null, packedVersion, false, 0, 3), default);
+        await workWriter.Add(new EntryRow(workSub, work.RootEntryId, "sub", 1, 0, 10, null, packedVersion, false, 0, 3), default);
+        await workWriter.Add(new EntryRow(workNested, workSub, "b.txt", 0, 20, 10, null, packedVersion, false, 0, 3), default);
+        await homeWriter.Add(new EntryRow(homeFile, home.RootEntryId, "a.txt", 0, 7, 10, null, packedVersion, false, 0, 3), default);
+        await workWriter.FlushAsync(default);
+        await homeWriter.FlushAsync(default);
+
+        workFileId = workFile;
+        homeFileId = homeFile;
+
+        Check("两个文件夹的同名文件是两行", workFileId != homeFileId
+            && Convert.ToInt64(Scalar(store.Connection, "SELECT COUNT(*) FROM entry WHERE name = 'a.txt'")) == 2);
+        Check("子目录里的行也带作用域",
+            Convert.ToInt64(Scalar(store.Connection, "SELECT COUNT(*) FROM entry WHERE folder_id = 'work'")) == 4);
+
+        var workStats = await store.GetStatsAsync("work", default);
+        var homeStats = await store.GetStatsAsync("home", default);
+        var allStats = await store.GetStatsAsync(default);
+
+        Check("按文件夹统计：work = 2 文件 / 120 字节", workStats is { Files: 2, TotalBytes: 120 });
+        Check("按文件夹统计：home = 1 文件 / 7 字节", homeStats is { Files: 1, TotalBytes: 7 });
+        Check("全局 = 各文件夹之和（未绑定行不计入）",
+            allStats.Files == workStats.Files + homeStats.Files
+            && allStats.TotalBytes == workStats.TotalBytes + homeStats.TotalBytes);
+
+        // 未绑定作用域的写入不许抹掉已有归属（ON CONFLICT 的 CASE 分支）。
+        var legacyWriter = new EntryBatchWriter(store);
+        await legacyWriter.Add(new EntryRow(workFileId, work.RootEntryId, "a.txt", 0, 100, 10, null, packedVersion, false, 0, 3), default);
+        await legacyWriter.FlushAsync(default);
+        Check("未绑定写入不清空已有 folder_id",
+            (string)Scalar(store.Connection, $"SELECT folder_id FROM entry WHERE id = {workFileId}")! == "work");
+
+        var journal = new JournalStore(store);
+        _ = await journal.EnqueueAsync(new JournalItem(0, "work", 1, JournalAction.Push, JournalState.Pending, 0, 0, null), default);
+        _ = await journal.EnqueueAsync(new JournalItem(0, "home", 2, JournalAction.Pull, JournalState.Pending, 0, 0, null), default);
+        _ = await journal.EnqueueAsync(new JournalItem(0, "home", 3, JournalAction.Push, JournalState.Pending, 0, 0, null), default);
+
+        var conflicts = new ConflictStore(store);
+        _ = await conflicts.RecordAsync("home", "a.txt", "a.sync-conflict-1.txt", 1_700_000_000_000, default);
+
+        Check("待办按文件夹计数", await store.CountPendingJournalAsync("work", default) == 1
+            && await store.CountPendingJournalAsync("home", default) == 2
+            && await store.CountPendingJournalAsync(default) == 3);
+        Check("冲突按文件夹计数", await store.CountUnresolvedConflictsAsync("work", default) == 0
+            && await store.CountUnresolvedConflictsAsync("home", default) == 1);
+    }
+
+    // ---- 升级路径：把库退回"没有 folder_id 列"的 V4 形态，再让 Migrator 走一遍 ----
+    using (var raw = OpenRaw(scopeDb))
+    {
+        foreach (var sql in new[]
+        {
+            "DROP INDEX ix_entry_folder",
+            "ALTER TABLE entry DROP COLUMN folder_id",
+            "PRAGMA user_version = 4",
+        })
+        {
+            using var command = raw.CreateCommand();
+            command.CommandText = sql;
+            command.ExecuteNonQuery();
+        }
+
+        // 一条没有父链归属的孤儿行：回填不该把它塞进任何文件夹（宁可留空，也不要猜）。
+        using (var orphan = raw.CreateCommand())
+        {
+            orphan.CommandText =
+                "INSERT INTO entry(id, parent_id, name, type, size, mtime_utc, fs_file_id, version, deleted, seq, block_size) " +
+                "VALUES(90001, 999, 'orphan.txt', 0, 1, 0, NULL, x'00', 0, 0, 0)";
+            orphan.ExecuteNonQuery();
+        }
+
+        Check("退回 V4 形态：列已不存在", Convert.ToInt64(
+            Scalar(raw, "SELECT COUNT(*) FROM pragma_table_info('entry') WHERE name = 'folder_id'")) == 0);
+    }
+
+    using (var store = IndexStore.Open(scopeDb))
+    {
+        store.Migrate();
+
+        Check("V4 → V5：先建列再回填，根与子树都归位",
+            Convert.ToInt64(Scalar(store.Connection, "SELECT COUNT(*) FROM entry WHERE folder_id = ''")) == 1
+            && Convert.ToInt64(Scalar(store.Connection, "SELECT COUNT(*) FROM entry WHERE id = " + workFileId + " AND folder_id = 'work'")) == 1
+            && Convert.ToInt64(Scalar(store.Connection, "SELECT COUNT(*) FROM entry WHERE folder_id = 'home'")) == 2);
+        Check("回填不猜孤儿行", Convert.ToInt64(
+            Scalar(store.Connection, "SELECT COUNT(*) FROM entry WHERE id = 90001 AND folder_id = ''")) == 1);
+        Check("回填后按文件夹统计恢复", (await store.GetStatsAsync("work", default)) is { Files: 2, TotalBytes: 120 });
+        Check("回填认的是 root_entry_id 指针，不是根条目的名字",
+            (string)Scalar(store.Connection, $"SELECT folder_id FROM entry WHERE id = {workRootId}")! == "work");
+    }
+
+    try
+    {
+        Directory.Delete(scopeDir, recursive: true);
+    }
+    catch (IOException)
+    {
+        // 句柄释放延迟，不影响结论。
+    }
+}
+
 Console.WriteLine();
 Console.WriteLine(failures == 0 ? $"全部通过：{checks} 项检查" : $"失败 {failures} / {checks} 项检查");
 return failures == 0 ? 0 : 1;

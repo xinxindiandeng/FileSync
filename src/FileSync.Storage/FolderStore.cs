@@ -88,7 +88,12 @@ public sealed class FolderStore
             using (var link = connection.CreateCommand())
             {
                 link.Transaction = transaction;
-                link.CommandText = "UPDATE folder SET root_entry_id = $root WHERE id = $id";
+                // 第二句是自愈：V5 之前建的库、或指针被手工改过的库，根条目的 folder_id 可能是空。
+                // 根条目的作用域按定义就是它所属的文件夹，不需要问任何人。
+                link.CommandText = """
+                    UPDATE folder SET root_entry_id = $root WHERE id = $id;
+                    UPDATE entry SET folder_id = $id WHERE id = $root AND folder_id <> $id;
+                    """;
                 link.Parameters.AddWithValue("$root", rootId);
                 link.Parameters.AddWithValue("$id", id);
                 link.ExecuteNonQuery();
@@ -220,13 +225,14 @@ public sealed class FolderStore
         using var insert = connection.CreateCommand();
         insert.Transaction = transaction;
         insert.CommandText = """
-            INSERT INTO entry(id, parent_id, name, type, size, mtime_utc, fs_file_id, version, deleted, seq, block_size)
-            VALUES ($id, 0, $name, $type, 0, 0, NULL, $ver, 0, 0, 0)
+            INSERT INTO entry(id, parent_id, name, type, size, mtime_utc, fs_file_id, version, deleted, seq, block_size, folder_id)
+            VALUES ($id, 0, $name, $type, 0, 0, NULL, $ver, 0, 0, 0, $folder)
             """;
         insert.Parameters.AddWithValue("$id", id);
         insert.Parameters.AddWithValue("$name", folderId);
         insert.Parameters.AddWithValue("$type", TypeDirectory);
         insert.Parameters.AddWithValue("$ver", FileVersion.Encode(new FileVersion(VersionVector.Empty, 0)));
+        insert.Parameters.AddWithValue("$folder", folderId);
         insert.ExecuteNonQuery();
 
         return id;

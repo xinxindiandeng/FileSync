@@ -32,23 +32,38 @@ if (args.Contains("--selftest") || injectArg is not null)
     return injectFailure > 0 ? injectFailure : 1;
 }
 
-// 真实落库通路：`fsyncd --scan <目录> [--db <库路径>] [--folder <id>]`。
-// 放在互斥体之前 —— 它是离线命令，与"daemon 只能有一个实例"无关。
+// 真实落库通路（离线命令，与"daemon 只能有一个实例"无关）：
+//   fsyncd --scan <目录> [--db <库路径>] [--folder <id>] [--config <配置>] [--json]
+//   fsyncd --scan-all  [--db] [--config] [--json]
+//   fsyncd --folders   [--db] [--config] [--json]
+var configPath = ArgValue(args, "--config");
+var json = args.Contains("--json");
 var scanPath = ArgValue(args, "--scan");
+
 if (scanPath is not null)
 {
-    return await IndexerCommand.RunAsync(
-        scanPath,
-        ArgValue(args, "--db"),
-        ArgValue(args, "--folder"),
-        json: args.Contains("--json"),
+    return await IndexerCommand.ScanAsync(
+        new ScanRequest(scanPath, ArgValue(args, "--db"), ArgValue(args, "--folder"), json, configPath),
         CancellationToken.None);
+}
+
+if (args.Contains("--scan-all"))
+{
+    return await IndexerCommand.ScanAllAsync(configPath, ArgValue(args, "--db"), json, CancellationToken.None);
+}
+
+if (args.Contains("--folders"))
+{
+    return await IndexerCommand.ListFoldersAsync(configPath, ArgValue(args, "--db"), json, CancellationToken.None);
 }
 
 if (args.Length > 0)
 {
     Console.WriteLine("用法：FileSync.Host [--version | --selftest [--inject-failure=N]]");
-    Console.WriteLine("      FileSync.Host --scan <目录> [--db <索引库路径>] [--folder <文件夹id>] [--json]");
+    Console.WriteLine("      FileSync.Host --scan <目录> [--db <索引库路径>] [--folder <文件夹id>] [--config <配置路径>] [--json]");
+    Console.WriteLine("      FileSync.Host --scan-all [--db] [--config] [--json]");
+    Console.WriteLine("      FileSync.Host --folders [--db] [--config] [--json]");
+    Console.WriteLine($"      默认配置：{ConfigLoader.DefaultPath}");
     return 2;
 }
 
