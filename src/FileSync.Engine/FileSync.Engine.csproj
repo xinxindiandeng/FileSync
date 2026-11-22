@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    ENGN：决策层。零 I/O —— 它只吃"索引视图 + 对端索引"，吐出"该做什么"。
+    这条约束不是洁癖：NeedCalculator 的全部价值在于能脱离磁盘与网络被穷举测试。
+
+    依赖边（开发文档 §1.3）：
+      ENGN → STOR / SCAN / TRAN → CORE
+    反向禁止；ENGN 不允许被 STOR/SCAN/TRAN 引用。
+  -->
+  <PropertyGroup>
+    <RootNamespace>FileSync.Engine</RootNamespace>
+    <IsPackable>false</IsPackable>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\FileSync.Storage\FileSync.Storage.csproj" />
+    <ProjectReference Include="..\FileSync.Scanner\FileSync.Scanner.csproj" />
+    <ProjectReference Include="..\FileSync.Transport\FileSync.Transport.csproj" />
+    <ProjectReference Include="..\FileSync.Core\FileSync.Core.csproj" />
+  </ItemGroup>
+</Project>

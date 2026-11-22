@@ -492,6 +492,123 @@ var fswEvent = new ChangeEvent(ChangeKind.Modified, 0, 0, "A.TXT", null, false);
 Check("FileId=0 退回按路径（大小写不敏感）",
     ChangeEvent.IsSelfWrite(fswEvent, new EchoFingerprint(0, "a.txt")));
 
+Console.WriteLine("== 权威策略（CORE-M08） ==");
+
+var noPrimaryText = ReadOnlySpan<char>.Empty;
+
+Check("Parse peer", Authority.Parse("peer", noPrimaryText, out var peerPolicy) && peerPolicy.Mode == AuthorityMode.Peer);
+Check("Parse 大小写不敏感", Authority.Parse("PEER", noPrimaryText, out var peerUpper) && peerUpper.Mode == AuthorityMode.Peer);
+Check("Parse mirror 无主端", Authority.Parse("mirror", noPrimaryText, out var mirrorNoPrimary)
+                            && mirrorNoPrimary.Mode == AuthorityMode.Mirror && !mirrorNoPrimary.HasPrimary);
+Check("Parse backup", Authority.Parse("backup", noPrimaryText, out var backupPolicy)
+                      && backupPolicy.Mode == AuthorityMode.Backup);
+
+var mirrorPrimaryId = new DeviceId(0x7f3a1c02b9e4d5a6UL, 0, 0, 0);
+Check("Parse 16 位十六进制短 id", Authority.Parse("mirror", "7f3a1c02b9e4d5a6", out var mirrorPolicy)
+                                 && mirrorPolicy.Primary == mirrorPrimaryId);
+
+var fullId = new DeviceId(0x1111_2222_3333_4444UL, 0x5555_6666_7777_8888UL, 0x9999_AAAA_BBBB_CCCCUL, 0xDDDD_EEEE_FFFF_0000UL);
+Check("Parse primary:<Base32>", Authority.Parse(("primary:" + fullId.ToBase32()).AsSpan(), noPrimaryText, out var fullPolicy)
+                                && fullPolicy.Mode == AuthorityMode.Primary && fullPolicy.Primary == fullId);
+Check("Parse primary:<16 位短 id>", Authority.Parse("primary:0000000000000001", noPrimaryText, out var primaryPolicy)
+                                     && primaryPolicy.Primary.Short == 1);
+Check("Parse primary 拆分写法", Authority.Parse("primary", fullId.ToBase32().AsSpan(), out var splitPolicy)
+                               && splitPolicy.Primary == fullId);
+Check("Parse 非法模式", !Authority.Parse("bogus", noPrimaryText, out _));
+Check("Parse primary 缺 id", !Authority.Parse("primary:", noPrimaryText, out _));
+Check("Parse primary 非法 id", !Authority.Parse("primary:ZZZZ", noPrimaryText, out _));
+
+Check("peer：任何设备都可推可删",
+    Authority.CanPush(peerPolicy, fullId) && Authority.AllowDelete(peerPolicy, fullId));
+Check("mirror：主端可推可删",
+    Authority.CanPush(mirrorPolicy, mirrorPrimaryId) && Authority.AllowDelete(mirrorPolicy, mirrorPrimaryId));
+Check("mirror：从端禁推禁删",
+    !Authority.CanPush(mirrorPolicy, fullId) && !Authority.AllowDelete(mirrorPolicy, fullId));
+Check("mirror：未配主端时连推都不许",
+    !Authority.CanPush(mirrorNoPrimary, fullId) && !Authority.AllowDelete(mirrorNoPrimary, fullId));
+Check("backup：从端禁推禁删",
+    !Authority.CanPush(backupPolicy, fullId) && !Authority.AllowDelete(backupPolicy, fullId));
+Check("primary 模式：两端都可推可删",
+    Authority.CanPush(primaryPolicy, fullId) && Authority.CanPush(primaryPolicy, mirrorPrimaryId));
+
+// 版本向量：vA 是 device1 的一步；vAB 在 vA 之后再走 device2 一步 → vAB 因果更新。
+var vA = VersionVector.Empty.Increment(1);
+var vAB = vA.Increment(2);
+var vB = VersionVector.Empty.Increment(2);
+
+var newer = new ConflictSide(new FileVersion(vAB, 100), 2, true, "a.txt");
+var older = new ConflictSide(new FileVersion(vA, 50), 1, false, "a.txt");
+
+Check("因果：版本更新的一方胜（左）",
+    Authority.Decide(newer, older, peerPolicy).Kind == AuthorityVerdictKind.Left);
+Check("因果：反过来判右侧",
+    Authority.Decide(older, newer, peerPolicy).Kind == AuthorityVerdictKind.Right);
+Check("版本相同：None",
+    Authority.Decide(newer, newer, peerPolicy).Kind == AuthorityVerdictKind.None);
+
+var concurrentPrimary = new ConflictSide(new FileVersion(vA, 100), 1, true, "a.txt");
+var concurrentSlave = new ConflictSide(new FileVersion(vB, 900), 2, false, "a.txt");
+
+Check("并发 peer：冲突",
+    Authority.Decide(concurrentPrimary, concurrentSlave, peerPolicy).Kind == AuthorityVerdictKind.Conflict);
+Check("并发 primary：主端在左 → 左胜",
+    Authority.Decide(concurrentPrimary, concurrentSlave, primaryPolicy).Kind == AuthorityVerdictKind.Left);
+Check("并发 primary：主端在右 → 右胜",
+    Authority.Decide(concurrentSlave, concurrentPrimary, primaryPolicy).Kind == AuthorityVerdictKind.Right);
+Check("并发 mirror：主端在左 → 左胜",
+    Authority.Decide(new ConflictSide(new FileVersion(vA, 1), 0x7f3a1c02b9e4d5a6UL, true, "a"), concurrentSlave, mirrorPolicy)
+        .Kind == AuthorityVerdictKind.Left);
+Check("并发且主端不在两侧：退化为冲突",
+    Authority.Decide(concurrentSlave, new ConflictSide(new FileVersion(vA, 2), 3, true, "a"), mirrorPolicy)
+        .Kind == AuthorityVerdictKind.Conflict);
+
+// 这条名字故意写全：它是本项目最容易被"优化"掉的一条。
+var slaveNewerCausally = new ConflictSide(new FileVersion(vAB, 900), 2, false, "a.txt");
+var primaryOlder = new ConflictSide(new FileVersion(vA, 100), 1, true, "a.txt");
+Check("PrimaryDoesNotOverrideCausality：从端离线期间的更新必须赢",
+    Authority.Decide(primaryOlder, slaveNewerCausally, primaryPolicy).Kind == AuthorityVerdictKind.Right
+    && Authority.Decide(slaveNewerCausally, primaryOlder, primaryPolicy).Kind == AuthorityVerdictKind.Left);
+
+// 对称性属性：不靠一两个样例，跑 60 组伪随机组合。
+var symmetryOk = true;
+var seed = 12345UL;
+for (var i = 0; i < 60; i++)
+{
+    seed = (seed * 6364136223846793005UL + 1442695040888963407UL) | 1;
+    var devA = 1 + (seed >> 3) % 3;
+    var devB = 1 + (seed >> 7) % 3;
+    var steps = (int)((seed >> 11) % 4);
+
+    var va = VersionVector.Empty.Increment(devA);
+    var vb = VersionVector.Empty;
+    for (var s = 0; s < steps; s++)
+    {
+        vb = vb.Increment(devB);
+    }
+
+    var sa = new ConflictSide(new FileVersion(va, (long)(seed % 1000)), devA, true, "x");
+    var sb = new ConflictSide(new FileVersion(vb, (long)((seed >> 5) % 1000)), devB, false, "x");
+
+    foreach (var policy in new[] { peerPolicy, primaryPolicy, mirrorPolicy, backupPolicy })
+    {
+        var forward = Authority.Decide(sa, sb, policy).Kind;
+        var backward = Authority.Decide(sb, sa, policy).Kind;
+        var mirrorKind = forward switch
+        {
+            AuthorityVerdictKind.Left => AuthorityVerdictKind.Right,
+            AuthorityVerdictKind.Right => AuthorityVerdictKind.Left,
+            var unchanged => unchanged,
+        };
+
+        if (backward != mirrorKind)
+        {
+            symmetryOk = false;
+        }
+    }
+}
+
+Check("对称性：Decide(a,b) ≡ Mirror(Decide(b,a))（60 组 × 4 策略）", symmetryOk);
+
 Console.WriteLine();
 Console.WriteLine(failures == 0 ? $"全部通过：{checks} 项检查" : $"失败 {failures} / {checks} 项");
 return failures == 0 ? 0 : 1;

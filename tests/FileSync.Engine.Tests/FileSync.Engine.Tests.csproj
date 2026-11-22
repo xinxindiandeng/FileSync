@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    ENGN 的自检：与其它层同样的"不引入测试框架"风格，评审者打开就能跑。
+    纯函数 + 一张判定树，这层不需要磁盘、不需要 socket —— 所以它能穷举。
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>FileSync.Engine.Tests</RootNamespace>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\FileSync.Engine\FileSync.Engine.csproj" />
+  </ItemGroup>
+</Project>

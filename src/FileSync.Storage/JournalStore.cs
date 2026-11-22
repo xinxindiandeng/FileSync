@@ -67,6 +67,39 @@ public sealed class JournalStore
         _store = store;
     }
 
+    /// <summary>
+    /// 启动恢复（ENGN-M03-F2）：把 <c>Inflight</c> 退回 <c>Pending</c>。
+    /// <c>attempts++</c> 不是记账癖：一条每次启动都处于 Inflight 的项说明它让进程崩了，
+    /// 次数到了就该进死信，而不是无限重启无限崩。
+    /// </summary>
+    /// <returns>被退回的条数。</returns>
+    public async ValueTask<int> RecoverAsync(CancellationToken ct)
+    {
+        await _store.WriteGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            using var transaction = _store.BeginImmediate();
+            using var command = _store.Connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText =
+                "UPDATE journal SET state = $pending, attempts = attempts + 1 WHERE state = $inflight";
+            command.Parameters.AddWithValue("$pending", (int)JournalState.Pending);
+            command.Parameters.AddWithValue("$inflight", (int)JournalState.Inflight);
+
+            var affected = command.ExecuteNonQuery();
+            transaction.Commit();
+            return affected;
+        }
+        catch (SqliteException ex)
+        {
+            throw new StorageException("journal 恢复失败", ex);
+        }
+        finally
+        {
+            _store.WriteGate.Release();
+        }
+    }
+
     /// <summary>入队并返回 id（供 <see cref="SettleAsync"/> 对账）。状态恒为 Pending。</summary>
     public async ValueTask<long> EnqueueAsync(JournalItem item, CancellationToken ct)
     {
