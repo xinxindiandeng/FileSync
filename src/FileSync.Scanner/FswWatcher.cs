@@ -65,7 +65,16 @@ public sealed class FswWatcher : IDisposable
             }
 
             Detach();
-            Attach();
+            try
+            {
+                Attach();
+            }
+            catch (Exception ex) when (ex is ArgumentException or DirectoryNotFoundException or IOException)
+            {
+                // 根目录已被删除（或网络盘断开）：watcher 保持分离，
+                // 不在线程池线程上抛——那会崩掉整个进程。上层全量 reconcile 会发现根没了。
+                // 注意：Windows 上 FSW 对缺失路径抛 ArgumentException，不是 DNFE。
+            }
         }
     }
 

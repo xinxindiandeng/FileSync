@@ -5,9 +5,9 @@
 #   bash tools/run-all.sh          # 全量（含 AOT 发布，约 1–2 分钟）
 #   bash tools/run-all.sh --fast   # 跳过 AOT 发布（改代码时用这个）
 #
-# 覆盖：构建、7 个自检程序、daemon --selftest、8 道静态门禁、端到端传输与删除、AOT 门禁。
+# 覆盖：构建、7 个自检程序、daemon --selftest、静态门禁、端到端传输/删除/冲突/方向模式、AOT 门禁。
 # 不覆盖：UI 的 AOT 发布（体积大、耗时长，单独由 tools/check-aot-ui.sh 跑）；
-#         跨机器网络（check-transfer/check-delete 走回环）；冲突编排（ENGN-M05 未落地）；
+#         跨机器网络（check-transfer/check-delete/check-conflict 走回环）；
 #         断点续传（STOR-M04/M07 的恢复路径未接）。
 #
 # 判定纪律：每个测试不只判退出码，还判 **PASS 条数下限**。
@@ -53,11 +53,13 @@ fi
 
 # name|dll|PASS 下限（下限 = 当前值留约 5% 余量；删减检查项必须有意为之并同步改这里）
 TESTS="
-Core|tests/FileSync.Core.Tests/bin/Debug/net11.0/FileSync.Core.Tests.dll|165
-Engine|tests/FileSync.Engine.Tests/bin/Debug/net11.0/FileSync.Engine.Tests.dll|103
+Core|tests/FileSync.Core.Tests/bin/Debug/net11.0/FileSync.Core.Tests.dll|175
+Engine|tests/FileSync.Engine.Tests/bin/Debug/net11.0/FileSync.Engine.Tests.dll|145
+Integration|tests/FileSync.Integration.Tests/bin/Debug/net11.0/FileSync.Integration.Tests.dll|20
+FaultInjection|tests/FileSync.FaultInjection/bin/Debug/net11.0/FileSync.FaultInjection.dll|14
 Protocol|tests/FileSync.Protocol.Tests/bin/Debug/net11.0/FileSync.Protocol.Tests.dll|42
 Scanner|tests/FileSync.Scanner.Tests/bin/Debug/net11.0/FileSync.Scanner.Tests.dll|59
-Storage|tests/FileSync.Storage.Tests/bin/Debug/net11.0/FileSync.Storage.Tests.dll|164
+Storage|tests/FileSync.Storage.Tests/bin/Debug/net11.0/FileSync.Storage.Tests.dll|170
 Transport|tests/FileSync.Transport.Tests/bin/Debug/net11.0/FileSync.Transport.Tests.dll|50
 Ui.Core|tests/FileSync.Ui.Core.SelfCheck/bin/Debug/net11.0/FileSync.Ui.Core.SelfCheck.dll|28
 "
@@ -89,13 +91,22 @@ SELF_LOG="$ROOT/out/test-host-selftest.log"
 dotnet "src/FileSync.Host/bin/Debug/net11.0/FileSync.Host.dll" --selftest > "$SELF_LOG" 2>&1
 self_code=$?
 self_pass="$(grep -c '^PASS' "$SELF_LOG" || true)"
-if [ "$self_code" -eq 0 ] && [ "$self_pass" -ge 18 ]; then
+if [ "$self_code" -eq 0 ] && [ "$self_pass" -ge 25 ]; then
   ok "daemon --selftest：$self_pass 项通过"
 else
-  bad "daemon --selftest：exit=$self_code PASS=$self_pass（下限 18）" "$(grep '^FAIL' "$SELF_LOG" | head -2 | tr '\n' ' ')"
+  bad "daemon --selftest：exit=$self_code PASS=$self_pass（下限 25）" "$(grep '^FAIL' "$SELF_LOG" | head -2 | tr '\n' ' ')"
 fi
 
-GATES="check-layers check-ui-deps check-ui-tokens check-banned check-deps check-index check-config check-transfer check-delete"
+# 静态门禁（依赖边/禁用 API/UI 令牌/异常冻结清单等 10 项）已收敛到 gate.ps1；
+# 行为级场景门禁（index/config/mode/transfer/delete/conflict）是 daemon 端到端断言，
+# 与 C# 自检互补，保留。pwsh 在本仓库为硬依赖（Windows 开发机默认可用）。
+if pwsh -NoProfile -File "$ROOT/tools/gates/gate.ps1" all > "$ROOT/out/gate-ps1.log" 2>&1; then
+  ok "gate.ps1 静态门禁（10 项）"
+else
+  bad "gate.ps1 静态门禁" "$(grep -E 'FAIL' "$ROOT/out/gate-ps1.log" | head -3 | tr '\n' ' ')"
+fi
+
+GATES="check-index check-config check-mode check-transfer check-delete check-conflict"
 if [ "$FAST" -eq 0 ]; then
   GATES="$GATES check-aot"
 fi
@@ -109,5 +120,5 @@ for gate in $GATES; do
   fi
 done
 
-MIN_CHECKS="${MIN_CHECKS:-12}"
+MIN_CHECKS="${MIN_CHECKS:-18}"
 summary

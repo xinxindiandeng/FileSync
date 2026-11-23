@@ -12,8 +12,11 @@
     <Project Path="src/FileSync.Host/FileSync.Host.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/FileSync.Aot.Guards/FileSync.Aot.Guards.csproj" />
     <Project Path="tests/FileSync.Core.Tests/FileSync.Core.Tests.csproj" />
     <Project Path="tests/FileSync.Engine.Tests/FileSync.Engine.Tests.csproj" />
+    <Project Path="tests/FileSync.FaultInjection/FileSync.FaultInjection.csproj" />
+    <Project Path="tests/FileSync.Integration.Tests/FileSync.Integration.Tests.csproj" />
     <Project Path="tests/FileSync.Protocol.Tests/FileSync.Protocol.Tests.csproj" />
     <Project Path="tests/FileSync.Scanner.Tests/FileSync.Scanner.Tests.csproj" />
     <Project Path="tests/FileSync.Storage.Tests/FileSync.Storage.Tests.csproj" />

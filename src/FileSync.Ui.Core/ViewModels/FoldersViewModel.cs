@@ -15,6 +15,12 @@ public sealed class FoldersViewModel : PageViewModel
     private string _failureSummary = "选择一个文件夹查看失败项";
     private string _statusText = string.Empty;
 
+    /// <summary>最近一次真正触发失败项加载的文件夹 id；区分"换了文件夹"与"每秒推送换了对象"。</summary>
+    private string? _detailFolderId;
+
+    /// <summary>刷新期间 ListBox 会先写回 null 再写回新对象；这不算用户切换文件夹。</summary>
+    private bool _refreshing;
+
     public FoldersViewModel(SyncClient client) : base(client)
     {
         PauseCommand = new AsyncRelayCommand(() => RunAsync(f => Client.PauseAsync(f.Id, CancellationToken.None)), () => Selected is not null);
@@ -42,9 +48,6 @@ public sealed class FoldersViewModel : PageViewModel
         get => _selected;
         set
         {
-            // 每秒推送都会换一个新的 FolderItemViewModel，但 Id 不变；
-            // 只有真的换了文件夹才重新拉失败项，否则会在"取消-重发"里循环，永远拉不到。
-            var previousId = _selected?.Id;
             if (!SetProperty(ref _selected, value))
             {
                 return;
@@ -62,8 +65,27 @@ public sealed class FoldersViewModel : PageViewModel
             OnPropertyChanged(nameof(DetailLastSync));
             RaiseCommands();
 
-            if (!string.Equals(previousId, value?.Id, StringComparison.Ordinal))
+            // 刷新期间 ListBox 会因集合重建写回 null，再把同一文件夹选回来。
+            // 若按"对象是否变化"判断，每秒都会取消并重发失败项请求，界面永远停在"正在加载…"。
+            if (_refreshing)
             {
+                return;
+            }
+
+            if (value is null)
+            {
+                if (_detailFolderId is not null)
+                {
+                    _detailFolderId = null;
+                    _ = LoadFailuresAsync(null);
+                }
+
+                return;
+            }
+
+            if (!string.Equals(_detailFolderId, value.Id, StringComparison.Ordinal))
+            {
+                _detailFolderId = value.Id;
                 _ = LoadFailuresAsync(value);
             }
         }
@@ -86,10 +108,18 @@ public sealed class FoldersViewModel : PageViewModel
     {
         // 尽量保持当前选中项，避免每秒推送把详情页弹回列表。
         var selectedId = Selected?.Id;
-        OverviewViewModel.Replace(Folders, Client.Snapshot().Folders.Select(f => new FolderItemViewModel(f)));
-        if (selectedId is not null)
+        _refreshing = true;
+        try
         {
-            Selected = Folders.FirstOrDefault(f => f.Id == selectedId);
+            OverviewViewModel.Replace(Folders, Client.Snapshot().Folders.Select(f => new FolderItemViewModel(f)));
+            if (selectedId is not null)
+            {
+                Selected = Folders.FirstOrDefault(f => f.Id == selectedId);
+            }
+        }
+        finally
+        {
+            _refreshing = false;
         }
     }
 

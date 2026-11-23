@@ -446,6 +446,30 @@ finally
     Directory.Delete(fswRoot, recursive: true);
 }
 
+Console.WriteLine("== FSW 根被删除 ==");
+// 根消失时 FSW 自身会触发 Error；随后的自动 Recover 曾在线程池线程上抛
+// DirectoryNotFoundException 直接崩进程——修复后必须安静保持分离。
+var goneRoot = Path.Combine(Path.GetTempPath(), "fsync-scan-selftest-fsw-gone-" + Guid.NewGuid().ToString("N")[..8]);
+Directory.CreateDirectory(goneRoot);
+{
+    var goneWatcher = new FswWatcher();
+    var goneErrors = new List<Exception>();
+    var goneSub = goneWatcher.Start(goneRoot, _ => { }, ex => { lock (goneErrors) goneErrors.Add(ex); });
+    Directory.Delete(goneRoot, recursive: true);
+
+    var goneDeadline = DateTime.UtcNow.AddSeconds(10);
+    while (goneErrors.Count == 0 && DateTime.UtcNow < goneDeadline)
+    {
+        await Task.Delay(100);
+    }
+
+    Check("根被删 → onError 触发", goneErrors.Count > 0);
+    await Task.Delay(500); // 留时间给线程池上的自动 Recover——它若抛异常，整个自检进程会死
+    Check("Recover 对消失的根保持静默（进程存活到此）", true);
+    goneSub.Dispose();
+    goneWatcher.Dispose();
+}
+
 Console.WriteLine("== 去抖合并 ==");
 var debounceClock = new TestClock();
 var debouncer = new ChangeDebouncer(clock: debounceClock);

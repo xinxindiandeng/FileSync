@@ -128,7 +128,9 @@ public sealed class DeviceIdentity : IDisposable
             Directory.CreateDirectory(directory);
         }
 
-        var temp = path + ".tmp";
+        // 临时名带唯一后缀：两个进程并发首启时共用 path+".tmp" 会交错写坏文件；
+        // 各写各的临时文件再 Move(overwrite) —— 后到者赢，幸存文件总是完整的。
+        var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         File.WriteAllBytes(temp, pfx);
         File.Move(temp, path, overwrite: true);
     }

@@ -58,6 +58,8 @@ public static class DaemonLauncher
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 WorkingDirectory = Path.GetDirectoryName(path)!,
+                // 孤儿守护：UI 崩溃后 daemon 自动退出，不留无主进程。
+                Arguments = $"--parent-pid {Environment.ProcessId}",
             });
             message = "正在启动同步服务…";
             return true;

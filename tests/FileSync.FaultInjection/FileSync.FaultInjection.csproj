@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    故障注入自检：断连（kill serve 中途）/ 断电点（kill 扫描进程，WAL 兜底）/ 磁盘不可写（只读目录变体）。
+    只引用 Host（保证产物已构建）；与 Integration.Tests 同款进程定位。
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>FileSync.FaultInjection</RootNamespace>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\FileSync.Host\FileSync.Host.csproj" />
+  </ItemGroup>
+</Project>

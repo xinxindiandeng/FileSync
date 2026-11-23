@@ -24,7 +24,9 @@ public sealed class FolderItemViewModel(FolderDto dto) : ObservableObject
         ? Math.Clamp(dto.DoneBytes * 100.0 / dto.TotalBytes, 0, 100)
         : dto.State == "idle" ? 100 : 0;
     public string RateText { get; } = Formatters.Rate(dto.BytesPerSec);
-    public string LastSyncText { get; } = Formatters.Relative(dto.LastSyncedAt, DateTimeOffset.Now);
+    public string LastSyncText { get; } = dto.LastSyncedAt == DateTimeOffset.MinValue
+        ? "从未同步"
+        : Formatters.Relative(dto.LastSyncedAt, DateTimeOffset.Now);
     public FolderDto Dto { get; } = dto;
 
     private static string Mode(string mode) => mode switch
@@ -32,6 +34,8 @@ public sealed class FolderItemViewModel(FolderDto dto) : ObservableObject
         "primary" => "主设备",
         "mirror" => "镜像",
         "backup" => "备份",
+        "sendOnly" => "只发送",
+        "receiveOnly" => "只接收",
         _ => "双向",
     };
 
@@ -40,7 +44,7 @@ public sealed class FolderItemViewModel(FolderDto dto) : ObservableObject
         "syncing" => "同步中",
         "paused" => "已暂停",
         "error" => "异常",
-        _ => "已同步",
+        _ => "已索引",
     };
 }
 

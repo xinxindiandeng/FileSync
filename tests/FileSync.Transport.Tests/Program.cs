@@ -77,6 +77,23 @@ try
         Check("文件损坏 → 重建", third.WasRecreated && third.Certificate.HasPrivateKey);
         Check("重建后身份已变化", third.Id != persisted);
     }
+
+    // 并发首启：两个进程同时 LoadOrCreate（文件还不存在）。历史上共用 path+".tmp"，
+    // 交错写坏文件后 Move 失败 → 一个进程启动失败。现在各写唯一临时文件，后到者赢。
+    var racePath = Path.Combine(dir, "race.pfx");
+    var races = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Run(() =>
+    {
+        var identity = DeviceIdentity.LoadOrCreate(racePath);
+        using (identity)
+        {
+            return identity.Id;
+        }
+    })));
+
+    Check("8 路并发首启全部成功", races.All(id => id != default));
+    // 幸存文件 = 最后完成 Move 的那份身份，属于任一参与者即算完整。
+    Check("并发后文件完整可加载",
+        DeviceIdentity.LoadOrCreate(racePath) is { WasRecreated: false } survivor && races.Contains(survivor.Id));
 }
 finally
 {
@@ -172,6 +189,31 @@ await dial.Connection.DisposeAsync();
 Check("断开后 SendAsync → false", !await dial.Connection.SendAsync(new Ping(), CancellationToken.None));
 Check("读循环在对端断开后结束", await receiveLoop != FrameReadResult.Ok);
 await accepted.Connection.DisposeAsync();
+
+// TOCTOU 回归：SendAsync 返回 true 后立即关闭连接，已入队的帧必须仍被写泵冲完——
+// 对端"先收到 Ping，再见 EOF"，而不是随取消被静默丢弃直接 EOF。
+using var lateCts = new CancellationTokenSource(TimeSpan.FromSeconds(30)); // 独立 CTS：前面的测试已把 timeout 耗到过期
+var lateAccept = server.AcceptAsync(_ => true, lateCts.Token).AsTask();
+var lateDial = await client.DialAsync(serverPoint, identityA.Id, lateCts.Token);
+var lateAccepted = await lateAccept;
+
+var lateNonce = new TaskCompletionSource<ulong>(TaskCreationOptions.RunContinuationsAsynchronously);
+var lateLoop = lateAccepted.Connection!.RunReceiveLoopAsync((type, payload) =>
+{
+    if (type == FrameType.Ping)
+    {
+        lateNonce.TrySetResult(Ping.Parser.ParseFrom(payload.Span).Nonce);
+    }
+
+    return ValueTask.CompletedTask;
+}, lateCts.Token).AsTask();
+
+Check("关闭前入队成功", await lateDial.Connection!.SendAsync(new Ping { Nonce = 7 }, lateCts.Token));
+await lateDial.Connection.DisposeAsync(); // 取消写泵 → 冲完残留帧 → 才关 socket
+
+Check("关闭后对端仍收到已入队的 Ping", await lateNonce.Task.WaitAsync(TimeSpan.FromSeconds(5)) == 7);
+Check("对端随后才见 EOF", await lateLoop == FrameReadResult.Eof);
+await lateAccepted.Connection.DisposeAsync();
 
 // 指纹不符：拨号侧固定的是错误身份。
 var wrongAccept = server.AcceptAsync(_ => true, timeout.Token).AsTask();

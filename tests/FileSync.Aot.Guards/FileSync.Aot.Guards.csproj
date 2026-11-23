@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Aot.Guards：反射断言（默认，秒级）+ AOT 冒烟（publish 参数，真发布产物）。
+    引用 Ipc（DTO 枚举）与 Protocol（FrameType/MessageCatalog）；Host 产物按路径定位，不引用。
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>FileSync.Aot.Guards</RootNamespace>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\FileSync.Ipc\FileSync.Ipc.csproj" />
+    <ProjectReference Include="..\..\src\FileSync.Protocol\FileSync.Protocol.csproj" />
+  </ItemGroup>
+</Project>
