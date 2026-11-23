@@ -5,6 +5,8 @@
   <PropertyGroup>
     <RootNamespace>FileSync.Transport</RootNamespace>
     <IsPackable>false</IsPackable>
+    <!-- LibraryImport 源生成器产出的是 unsafe 封送代码（I1-01）。 -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <ItemGroup>

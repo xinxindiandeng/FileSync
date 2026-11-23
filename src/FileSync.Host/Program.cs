@@ -123,6 +123,11 @@ static async Task WatchParentAsync(int pid, CancellationTokenSource orphanCts)
         {
             return;
         }
+        catch (Exception)
+        {
+            // 监控本身失败（如权限被收回）：放弃监控，但不能让异常打在无人观察的 Task 上。
+            return;
+        }
     }
 }
 

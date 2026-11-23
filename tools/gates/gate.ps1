@@ -125,8 +125,7 @@ function Test-Banned([string]$root) {
         'Thread.Sleep'             = 'Thread\.Sleep'
     }
     $allow = @{
-        'FileSync.Transport/DeviceIdentity.cs'       = @('DllImport', 'File.ReadAllBytes') # DPAPI 是平台边界（ponytail 注释）
-        'FileSync.Ui/Program.cs'                     = @('DllImport')
+        'FileSync.Transport/DeviceIdentity.cs'       = @('File.ReadAllBytes')              # 证书是小文件，非同步路径（ponytail 注释）
         'FileSync.Ui.Core/Connection/IpcClient.cs'   = @('.Result')                        # 事件回调，无 async 上下文
         'FileSync.Storage/FailureStore.cs'           = @('.Wait()')
         'FileSync.Storage/IndexStore.Ids.cs'         = @('.Wait()')

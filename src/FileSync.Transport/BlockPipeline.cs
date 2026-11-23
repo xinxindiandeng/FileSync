@@ -145,8 +145,8 @@ public sealed class BlockPipeline : IDisposable
                 }
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                 {
-                    // 内部关联令牌（连接关闭）触发的取消：按超时处理，不是调用方取消。
-                    return BlockFetchResult.Fail(BlockFetchStatus.Cancelled);
+                    // 内部关联令牌触发 = 连接已关闭。对调用方而言这是"对端没了"，不是它自己取消。
+                    return BlockFetchResult.Fail(BlockFetchStatus.PeerError);
                 }
                 catch (IOException)
                 {

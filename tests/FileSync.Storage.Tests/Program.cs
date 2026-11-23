@@ -1127,6 +1127,27 @@ try
         Check("块表统计可读", stats.Count >= 1 && stats.Bytes >= 5);
     }
 
+    // 块读失败是返回值不是异常（Host 回 Status=2 的上游契约）：
+    // 对端请求一个已消失/被独占的块时，不能让 IOException 冒到读循环把整条连接断掉。
+    var blockBytes = new byte[8];
+    var blockHash = BlockHasher.Compute(blockBytes);
+
+    var presentPath = Path.Join(dir, "block-ok.bin");
+    await File.WriteAllBytesAsync(presentPath, blockBytes);
+    var okRead = await BlockReader.ReadAsync(presentPath, 0, 8, blockHash, default);
+    Check("块读：命中 → Ok", okRead.Status == BlockReadStatus.Ok);
+
+    var goneRead = await BlockReader.ReadAsync(Path.Join(dir, "not-there.bin"), 0, 8, blockHash, default);
+    Check("块读：文件消失 → Missing（不抛）", goneRead.Status == BlockReadStatus.Missing);
+
+    var lockedPath = Path.Join(dir, "block-locked.bin");
+    await File.WriteAllBytesAsync(lockedPath, blockBytes);
+    using (new FileStream(lockedPath, FileMode.Open, FileAccess.Read, FileShare.None))
+    {
+        var lockedRead = await BlockReader.ReadAsync(lockedPath, 0, 8, blockHash, default);
+        Check("块读：被独占 → Locked（不抛）", lockedRead.Status == BlockReadStatus.Locked);
+    }
+
     try
     {
         Directory.Delete(dir, recursive: true);

@@ -126,7 +126,10 @@ internal static class PeerCommand
                 if (!accepted.IsConnected)
                 {
                     Console.Error.WriteLine($"接受连接失败：{accepted.Outcome}");
-                    return 6;
+
+                    // 单个坏客户端不能打掉常驻服务；500ms 退避防止对端疯狂重连把这里变成忙循环。
+                    await Task.Delay(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false);
+                    continue;
                 }
 
                 await using var connection = accepted.Connection!;
@@ -899,9 +902,19 @@ internal static class PeerCommand
             return Unavailable(request.Id, version);
         }
 
-        var read = await BlockReader
-            .ReadAsync(snapshot.GetFullPath(file), block.Offset, block.Size, block.Hash, ct)
-            .ConfigureAwait(false);
+        BlockReadResult read;
+        try
+        {
+            read = await BlockReader
+                .ReadAsync(snapshot.GetFullPath(file), block.Offset, block.Size, block.Hash, ct)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // 文件刚被删/被独占/磁盘出错：回"这块现在给不了"让对端重取索引，
+            // 不能让异常冒到读循环把整条连接断掉、拖垮整轮传输。
+            return new BlockData { Id = request.Id, Status = 2, CurrentVersion = version };
+        }
 
         switch (read.Status)
         {

@@ -42,7 +42,7 @@ public sealed class PeerConnection : IAsyncDisposable
     private int _disposed;
 
     /// <summary>
-    /// 发送队列容量。块响应的常态流量由请求方信用窗口约束（当前 16），
+    /// 发送队列容量。块响应的常态流量由请求方信用窗口约束（<see cref="CreditWindow.DefaultCapacity"/>），
     /// 64 只是给病态生产者（如全量索引推送灌队列）兜底的软上限，常态永远不会触顶。
     /// </summary>
     private const int OutboundCapacity = 64;

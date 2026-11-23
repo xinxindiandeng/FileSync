@@ -297,13 +297,36 @@ public sealed class TransferExecutor
         var failures = new List<TransferFailure>();
         var tasks = new List<Task>(item.Wanted.Length);
 
-        foreach (var index in item.Wanted)
+        try
         {
-            await gate.WaitAsync(ct).ConfigureAwait(false);
-            tasks.Add(FetchOneAsync(index));
-        }
+            foreach (var index in item.Wanted)
+            {
+                await gate.WaitAsync(ct).ConfigureAwait(false);
+                tasks.Add(FetchOneAsync(index));
+            }
 
-        await Task.WhenAll(tasks).ConfigureAwait(false);
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // 取消可能发生在派发阶段：已启动的取块任务用同一个 ct 会很快结束，
+            // 必须等它们收尾（释放 PartWriter 句柄）再抛，否则会留下未观察的 Task。
+            try
+            {
+                await Task.WhenAll(tasks).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // 首个异常就是取消本身，不改变结论。
+            }
+
+            throw;
+        }
+        finally
+        {
+            gate.Dispose();
+            writeLock.Dispose();
+        }
 
         return failures.Count == 0 ? null : failures[0];
 

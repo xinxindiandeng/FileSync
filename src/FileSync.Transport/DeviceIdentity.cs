@@ -132,7 +132,22 @@ public sealed class DeviceIdentity : IDisposable
         // 各写各的临时文件再 Move(overwrite) —— 后到者赢，幸存文件总是完整的。
         var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         File.WriteAllBytes(temp, pfx);
-        File.Move(temp, path, overwrite: true);
+        try
+        {
+            File.Move(temp, path, overwrite: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && File.Exists(path))
+        {
+            // 并发首启时对方正在替换同一目标，Windows 会短暂拒绝改名。
+            // 目标已由对方原子落盘 → 采用它的文件即可，不该把良性竞争变成启动失败。
+        }
+        finally
+        {
+            if (File.Exists(temp))
+            {
+                File.Delete(temp);
+            }
+        }
     }
 }
 
@@ -141,7 +156,7 @@ public sealed class DeviceIdentity : IDisposable
 /// ponytail: 只有 Windows 有 DPAPI；其它平台退化为无密码 PFX，靠用户目录 ACL，
 /// 将来跨平台发布时换成平台密钥环即可，调用方无需改动。
 /// </summary>
-internal static class Dpapi
+internal static partial class Dpapi
 {
     private const int CryptprotectUiForbidden = 0x1;
 
@@ -189,8 +204,9 @@ internal static class Dpapi
         public IntPtr Data;
     }
 
-    [DllImport("crypt32.dll", SetLastError = true)]
-    private static extern int CryptProtectData(
+    // LibraryImport（I1-01）：源生成器产出 AOT 安全的封送代码，旧式平台调用在裁剪下不可靠。
+    [LibraryImport("crypt32.dll", SetLastError = true)]
+    private static partial int CryptProtectData(
         ref DataBlob dataIn,
         IntPtr description,
         IntPtr entropy,
@@ -199,8 +215,8 @@ internal static class Dpapi
         int flags,
         out DataBlob dataOut);
 
-    [DllImport("crypt32.dll", SetLastError = true)]
-    private static extern int CryptUnprotectData(
+    [LibraryImport("crypt32.dll", SetLastError = true)]
+    private static partial int CryptUnprotectData(
         ref DataBlob dataIn,
         IntPtr description,
         IntPtr entropy,
@@ -209,6 +225,6 @@ internal static class Dpapi
         int flags,
         out DataBlob dataOut);
 
-    [DllImport("kernel32.dll")]
-    private static extern IntPtr LocalFree(IntPtr handle);
+    [LibraryImport("kernel32.dll")]
+    private static partial IntPtr LocalFree(IntPtr handle);
 }

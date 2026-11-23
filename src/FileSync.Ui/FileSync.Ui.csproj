@@ -16,6 +16,8 @@
     <InvariantGlobalization>false</InvariantGlobalization>
     <!-- Release 产物不带 pdb：AOT 的 pdb 有 130 MB，会把安装包撑大三倍。 -->
     <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
+    <!-- LibraryImport 源生成器产出的是 unsafe 封送代码（I1-01）。 -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <ItemGroup>

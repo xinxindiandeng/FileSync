@@ -51,12 +51,15 @@ public sealed class CreditWindow : IDisposable
     /// <summary>归还一个信用。取消的等待不能再释放一次 —— 调用方必须只在拿到后调用。</summary>
     public void Release()
     {
-        if (_credits.CurrentCount >= Capacity)
+        try
         {
+            _credits.Release();
+        }
+        catch (SemaphoreFullException)
+        {
+            // 由 SemaphoreSlim 内部原子判定，不用 CurrentCount 预检（预检在并发下有竞态）。
             throw new InvalidOperationException($"信用窗口已经满了（{Capacity}），多释放一次说明有成对错误");
         }
-
-        _credits.Release();
     }
 
     public void Dispose()

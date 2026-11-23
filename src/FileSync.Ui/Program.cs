@@ -5,7 +5,7 @@ using TKCode.Arc;
 
 namespace FileSync.Ui;
 
-internal static class Program
+internal static partial class Program
 {
     /// <summary>UI 单实例名（UI 设计文档 §5.1）。</summary>
     private const string InstanceMutex = @"Local\FSync.Ui.Desktop";
@@ -35,14 +35,16 @@ internal static class Program
             .LogToTrace();
 
     // 隐藏到托盘的窗口没有 MainWindowHandle，按标题兜底查找。
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern IntPtr FindWindow(string? className, string windowName);
+    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial IntPtr FindWindow(string? className, string? windowName);
 
-    [DllImport("user32.dll")]
-    private static extern bool ShowWindow(IntPtr hWnd, int cmdShow);
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool ShowWindow(IntPtr hWnd, int cmdShow);
 
-    [DllImport("user32.dll")]
-    private static extern bool SetForegroundWindow(IntPtr hWnd);
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetForegroundWindow(IntPtr hWnd);
 
     private static void ActivateExistingWindow()
     {

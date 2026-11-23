@@ -46,6 +46,14 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
             {
                 Console.Error.WriteLine($"接受连接失败：{ex.Message}");
                 await pipe.DisposeAsync().ConfigureAwait(false);
+
+                // 实例耗尽/管道名冲突等是持续状态：不退避会变成忙等刷日志。
+                if (ct.IsCancellationRequested)
+                {
+                    break;
+                }
+
+                await Task.Delay(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false);
             }
         }
     }
@@ -91,9 +99,13 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
                 {
                     await Task.WhenAll(pushTask, writeTask).ConfigureAwait(false);
                 }
-                catch
+                catch (OperationCanceledException)
                 {
-                    // 推送/写循环的退出异常无需上报。
+                    // 正常关闭路径。
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"会话收尾异常：{ex.Message}");
                 }
 
                 _writeGate.Dispose();

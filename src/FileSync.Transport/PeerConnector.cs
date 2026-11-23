@@ -154,6 +154,10 @@ public sealed class PeerConnector : IDisposable
         {
             var ssl = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false);
 
+            // 握手超时：对端连上却不发 TLS 数据时会永久占住 accept 调用方，所以必须自己限时。
+            using var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            handshakeCts.CancelAfter(DialTimeout);
+
             await ssl.AuthenticateAsServerAsync(
                 new SslServerAuthenticationOptions
                 {
@@ -164,7 +168,7 @@ public sealed class PeerConnector : IDisposable
                         certificate is X509Certificate2 cert
                         && (isTrusted is null || isTrusted(DeviceIdentity.DeriveDeviceId(cert))),
                 },
-                ct).ConfigureAwait(false);
+                handshakeCts.Token).ConfigureAwait(false);
 
             if (ssl.RemoteCertificate is not X509Certificate2 remote)
             {

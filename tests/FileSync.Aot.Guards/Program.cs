@@ -86,8 +86,10 @@ async Task SmokePublishedAsync()
         return;
     }
 
+    // 搜索根用 bin/ 而非 bin/Release：带 vcvars 的环境会让 MSBuild 走 bin/x64/Release。
+    // 取最近写入的 publish 目录，就是本次发布产物。
     var publishDir = Directory.EnumerateFiles(
-            Path.Combine(RepoRoot(), "src", "FileSync.Host", "bin", "Release"),
+            Path.Combine(RepoRoot(), "src", "FileSync.Host", "bin"),
             "FileSync.Host.exe", SearchOption.AllDirectories)
         .Select(Path.GetDirectoryName)
         .Where(d => d!.EndsWith("publish", StringComparison.Ordinal))
