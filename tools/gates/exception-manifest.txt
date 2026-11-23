@@ -35,8 +35,8 @@ src/FileSync.Storage/Versioner.cs	2
 src/FileSync.Transport/BlockPipeline.cs	4
 src/FileSync.Transport/CreditWindow.cs	1
 src/FileSync.Transport/DeviceIdentity.cs	3
-src/FileSync.Transport/PeerConnection.cs	8
-src/FileSync.Transport/PeerConnector.cs	3
+src/FileSync.Transport/PeerConnection.cs	11
+src/FileSync.Transport/PeerConnector.cs	4
 src/FileSync.Ui.Core/Connection/DaemonLauncher.cs	1
 src/FileSync.Ui.Core/Connection/IpcClient.cs	7
 src/FileSync.Ui.Core/Connection/SyncClient.cs	2

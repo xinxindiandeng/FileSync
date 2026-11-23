@@ -382,6 +382,57 @@ Check("块流水线：Unavailable 带上对端当前版本", unavailable.Status 
 
 await pipeConn.DisposeAsync();
 await serving.DisposeAsync();
+
+// ---------- 6b. 断线：在途请求必须在毫秒级判红，而不是等满超时 ----------
+// 这是 P1-3 的验收：对端进程被杀/网线拔掉时，原来每个在途块都要各自等满 30 s，
+// 1000 块的文件最坏约一小时才报第一个错（用户看到的是"卡住不动"）。
+
+using var dropServer = new PeerConnector(identityA, CapabilitySet.Parse(["cdc-v1"]), new IPEndPoint(IPAddress.Loopback, 0));
+using var dropClient = new PeerConnector(identityB, CapabilitySet.Parse(["cdc-v1"]), new IPEndPoint(IPAddress.Loopback, 0));
+
+var dropAccept = dropServer.AcceptAsync(peer => peer == identityB.Id, timeout.Token).AsTask();
+var dropDial = await dropClient.DialAsync(new IPEndPoint(IPAddress.Loopback, dropServer.Port), identityA.Id, timeout.Token);
+var dropAccepted = await dropAccept;
+var dropConn = dropDial.Connection!;
+var dropServing = dropAccepted.Connection!;
+
+// 服务端故意什么都不回：只有"连接没了"能救这个请求（不是"对端给了块"，也不是"超时"）。
+var dropServeLoop = dropServing.RunReceiveLoopAsync((_, _) => ValueTask.CompletedTask, timeout.Token).AsTask();
+
+using var dropPipeline = new BlockPipeline(dropConn, credits: 4, timeout: TimeSpan.FromSeconds(30));
+var dropLoop = dropConn.RunReceiveLoopAsync(
+    (type, payload) =>
+    {
+        dropPipeline.OnFrame(type, payload);
+        return ValueTask.CompletedTask;
+    },
+    timeout.Token).AsTask();
+
+var pendingBlock = dropPipeline.RequestAsync(
+    new BlockRequest { Folder = "tree", Path = "a.txt", BlockIdx = 3 },
+    CancellationToken.None).AsTask();
+
+// 让请求真的发出去、进入在途状态，否则测的是"还没发就断了"。
+await Task.Delay(150);
+
+var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+await dropServing.DisposeAsync();
+var dropped = await pendingBlock;
+stopwatch.Stop();
+
+Check("断线：在途块立刻判 PeerError（不是 Timeout）", dropped.Status == BlockFetchStatus.PeerError);
+Check($"断线：{stopwatch.ElapsedMilliseconds} ms 返回（超时是 30 s）",
+    stopwatch.Elapsed < TimeSpan.FromSeconds(1));
+Check("断线：失败后不留下在途请求（窗口不被泄漏）", dropPipeline.InFlight == 0);
+
+// 套接字选项：设不生效不会报错，只会慢 —— 所以只能读回来断言。
+Check("socket：NoDelay 已开（否则每帧白等一个 Nagle 窗口）", dropConn.Socket.NoDelay);
+Check("socket：KeepAlive 已开（半开连接才可能被内核发现）",
+    Convert.ToInt32(
+        dropConn.Socket.Client.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive),
+        System.Globalization.CultureInfo.InvariantCulture) != 0);
+
+await dropConn.DisposeAsync();
 await pipeLoop;
 await serveBlocks;
 

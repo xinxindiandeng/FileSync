@@ -61,6 +61,7 @@ public sealed class BlockPipeline : IDisposable
     private readonly TokenBucket? _bucket;
     private readonly TimeSpan _timeout;
     private readonly ConcurrentDictionary<uint, Pending> _pending = new();
+    private readonly CancellationTokenRegistration _closedRegistration;
 
     private long _unpaidBytes;
     private int _nextId;
@@ -83,6 +84,13 @@ public sealed class BlockPipeline : IDisposable
         {
             throw new ArgumentOutOfRangeException(nameof(timeout), "超时必须为正");
         }
+
+        // 连接一进终态就把在途请求判红。没有这一步，"对端进程被杀/网线拔掉"只能靠每个请求
+        // 各自等满超时（默认 30 s）—— 1000 块、每文件 8 并发时最坏约一小时才报第一个错，
+        // 而用户看到的是"卡住不动"。注册在这里而不是让调用方接线：调用方一定会忘。
+        _closedRegistration = connection.Closed.Register(
+            static state => ((BlockPipeline)state!).FailAll(BlockFetchStatus.PeerError),
+            this);
     }
 
     /// <summary>当前在途请求数（诊断与用例断言用）。</summary>
@@ -231,6 +239,9 @@ public sealed class BlockPipeline : IDisposable
             return;
         }
 
+        // 先摘注册再判红：否则 Dispose 里的 FailAll(Cancelled) 可能被连接的 Closed 覆盖成 PeerError，
+        // 让"是谁关的"这个语义变得不可分辨。
+        _closedRegistration.Dispose();
         FailAll(BlockFetchStatus.Cancelled);
         _credits.Dispose();
     }

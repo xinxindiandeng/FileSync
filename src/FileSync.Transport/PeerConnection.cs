@@ -47,6 +47,18 @@ public sealed class PeerConnection : IAsyncDisposable
     /// </summary>
     private const int OutboundCapacity = 64;
 
+    /// <summary>
+    /// 单帧写出的上限。原来写泵刻意用 <c>CancellationToken.None</c>（怕半帧留在流里），
+    /// 代价是**半开连接上 <c>WriteAsync</c> 可以无限阻塞**：对端不读、socket 没 FIN，
+    /// 写泵挂住 → <see cref="DisposeAsync"/> 在等写泵处一起挂住 → 上层连"关掉它"都做不到。
+    /// 折中：给一个宽松上限（30 s，正常写一帧是毫秒级），超时就认这条连接已死并掐掉 socket。
+    /// 半帧问题不存在了 —— 反正整条连接要丢。
+    /// </summary>
+    private static readonly TimeSpan WriteTimeout = TimeSpan.FromSeconds(30);
+
+    /// <summary>关闭时等写泵退出的上限。等不到就直接 dispose 流把它打断。</summary>
+    private static readonly TimeSpan DrainTimeout = TimeSpan.FromSeconds(5);
+
     internal PeerConnection(SslStream ssl, TcpClient tcp, DeviceId peerId)
     {
         _ssl = ssl;
@@ -64,6 +76,15 @@ public sealed class PeerConnection : IAsyncDisposable
     /// <summary>对端设备身份，来自对端证书指纹（已在校验回调中固定）。</summary>
     public DeviceId PeerId { get; }
 
+    /// <summary>
+    /// 连接进入终态时取消的令牌（对端关闭、坏帧、写失败、主动 Dispose 都会触发）。
+    ///
+    /// **存在的理由**：块流水线的在途请求原本只能靠各自 30 s 超时收场 —— 对端进程被杀
+    /// （没有 FIN）时，1000 块的文件最坏要等 (1000/8)×30 s ≈ 1 小时才把这一份判失败。
+    /// 流水线在这个令牌上注册 <c>FailAll</c>，"连接没了"就能在毫秒级传播给所有在途请求。
+    /// </summary>
+    public CancellationToken Closed => _lifetime.Token;
+
     public Hello PeerHello { get; private set; } = new();
 
     /// <summary>双方能力的交集；单方能力不会出现在这里。</summary>
@@ -72,6 +93,12 @@ public sealed class PeerConnection : IAsyncDisposable
     public PeerState State => _state;
 
     public bool IsActive => _state == PeerState.Active;
+
+    /// <summary>
+    /// 测试与诊断用：底层 socket。存在的理由：<c>NoDelay</c>/<c>KeepAlive</c> 这类选项
+    /// **设失败不会报错**（只是慢、或者半开连接永远发现不了），只能反过来读出来断言。
+    /// </summary>
+    internal TcpClient Socket => _tcp;
 
     /// <summary>
     /// 发送一条控制消息。连接已断/正在关闭 → <c>false</c>（不抛，E1-01）。
@@ -161,7 +188,12 @@ public sealed class PeerConnection : IAsyncDisposable
 
         try
         {
-            await _pump.ConfigureAwait(false);
+            await _pump.WaitAsync(DrainTimeout).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            // 写泵卡在不可写的 socket 上（半开连接）。不再等：直接 dispose 流把它打断，
+            // 否则"关闭连接"这个动作本身会无限挂住，上层连重连都发起不了。
         }
         catch (Exception)
         {
@@ -220,16 +252,16 @@ public sealed class PeerConnection : IAsyncDisposable
     {
         try
         {
-            // 取消只作用于"等下一帧"的等待；写入一概不传取消令牌——
-            // 写入中途被取消会把半帧留在流里，对端从此解析错位。
-            // socket 死亡由写入抛 IOException 收口；真正的断开恢复属于上层重连逻辑（ponytail）。
+            // 取消只作用于"等下一帧"的等待；单帧写入由 WriteFrameAsync 自己限时。
             while (await _outbound.Reader.WaitToReadAsync(_lifetime.Token).ConfigureAwait(false))
             {
                 while (_outbound.Reader.TryRead(out var frame))
                 {
-                    await _frameWriter.WriteAsync(
-                        _writer, frame.Type, frame.Payload, FrameFlags.None, CancellationToken.None)
-                        .ConfigureAwait(false);
+                    if (!await WriteFrameAsync(frame).ConfigureAwait(false))
+                    {
+                        // 写超时已经掐掉 socket：残留帧再写也只会在同一条死连接上重复等 30 s。
+                        return;
+                    }
                 }
             }
         }
@@ -246,15 +278,44 @@ public sealed class PeerConnection : IAsyncDisposable
         }
     }
 
-    /// <summary>把队列里剩余的帧全部尽力写出（写失败即停，不重试——重试属于上层重连逻辑）。</summary>
+    /// <summary>
+    /// 写一帧，带超时。返回 <c>false</c> 表示"写超时，这条连接已经不可用"（socket 已掐）。
+    /// 写超时不是普通异常：半帧可能已经发给对端，连接不能复用，只能整条丢掉。
+    ///
+    /// **刻意不接收连接令牌**：<see cref="SendAsync"/> 承诺"返回 true 就会尝试送达"，
+    /// 若写可以被关闭动作取消，正在写的那一帧会被撕掉（队列已取走，重试也没有），
+    /// 对端于是看到"少了一帧然后 EOF"。关闭时的收尾由 <see cref="DrainPendingAsync"/> 负责。
+    /// </summary>
+    private async ValueTask<bool> WriteFrameAsync(OutboundFrame frame)
+    {
+        using var timeout = new CancellationTokenSource(WriteTimeout);
+
+        try
+        {
+            await _frameWriter.WriteAsync(
+                _writer, frame.Type, frame.Payload, FrameFlags.None, timeout.Token).ConfigureAwait(false);
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            Abort();
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 把队列里剩余的帧全部尽力写出（写失败即停，不重试——重试属于上层重连逻辑）。
+    /// 每帧同样限时：这条路径是关闭时的收尾，不能因为对端不读就把关连接挂在这里。
+    /// </summary>
     private async Task DrainPendingAsync()
     {
         while (_outbound.Reader.TryRead(out var frame))
         {
+            using var timeout = new CancellationTokenSource(WriteTimeout);
             try
             {
                 await _frameWriter.WriteAsync(
-                    _writer, frame.Type, frame.Payload, FrameFlags.None, CancellationToken.None)
+                    _writer, frame.Type, frame.Payload, FrameFlags.None, timeout.Token)
                     .ConfigureAwait(false);
             }
             catch (Exception)
@@ -262,6 +323,23 @@ public sealed class PeerConnection : IAsyncDisposable
                 return;
             }
         }
+    }
+
+    /// <summary>掐掉 socket 让卡住的写立刻失败。只用于"这条连接已经不可用"的场合。</summary>
+    private void Abort()
+    {
+        MarkClosed();
+
+        try
+        {
+            _tcp.Client.Shutdown(SocketShutdown.Both);
+        }
+        catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
+        {
+            // 已经断了：目的达成。
+        }
+
+        _tcp.Dispose();
     }
 
     private void MarkClosed()

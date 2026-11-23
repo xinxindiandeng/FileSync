@@ -84,6 +84,7 @@ public sealed class PeerConnector : IDisposable
         try
         {
             await tcp.ConnectAsync(endpoint, deadline.Token).ConfigureAwait(false);
+            ConfigureSocket(tcp);
 
             var ssl = new SslStream(
                 tcp.GetStream(),
@@ -152,6 +153,7 @@ public sealed class PeerConnector : IDisposable
 
         try
         {
+            ConfigureSocket(tcp);
             var ssl = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false);
 
             // 握手超时：对端连上却不发 TLS 数据时会永久占住 accept 调用方，所以必须自己限时。
@@ -206,6 +208,36 @@ public sealed class PeerConnector : IDisposable
     public void Dispose() => _listener.Stop();
 
     private static ConnectResult Fail(ConnectOutcome outcome) => new(outcome, null);
+
+    /// <summary>
+    /// 套接字选项。默认值在这条链路上都不合适：
+    /// * Nagle（<c>NoDelay = false</c>）会把小帧攒到 200 ms 再发 —— 块请求/响应都是小帧，
+    ///   每一次往返都白等一个 Nagle 窗口；
+    /// * KeepAlive 默认关：半开连接（对端断电、网线拔掉）永远不会被内核发现，
+    ///   只能靠写超时（30 s）兜底。
+    /// </summary>
+    private static void ConfigureSocket(TcpClient tcp)
+    {
+        tcp.NoDelay = true;
+
+        try
+        {
+            tcp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+
+            if (OperatingSystem.IsWindows())
+            {
+                // 30 s 空闲后开始探测，5 s 一次、3 次无应答即判定断开（约 45 s 发现半开连接）。
+                tcp.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, 30);
+                tcp.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, 5);
+                tcp.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, 3);
+            }
+        }
+        catch (Exception ex) when (ex is SocketException or PlatformNotSupportedException)
+        {
+            // 选项不被平台支持不是致命问题：功能照常，只是半开连接发现得慢一些。
+            // 不静默吞掉的是 NoDelay —— 那一条在任何平台都支持，失败说明 socket 已经不健康。
+        }
+    }
 
     /// <summary>TLS/握手阶段可能出现的可预期失败；其余异常照常上抛。</summary>
     private static bool IsTransportFailure(Exception ex) =>
