@@ -409,7 +409,7 @@ internal static class IndexerCommand
     }
 
     /// <summary>JSON 字符串转义：只要路径里出现反斜杠（Windows 必然出现）就必须做，否则输出不是合法 JSON。</summary>
-    private static string Esc(string value) =>
+    internal static string Esc(string value) =>
         value.Replace("\\", "\\\\", StringComparison.Ordinal)
              .Replace("\"", "\\\"", StringComparison.Ordinal);
 

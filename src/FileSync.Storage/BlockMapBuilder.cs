@@ -55,15 +55,20 @@ public static class BlockMapBuilder
     /// 主路径：按路径读。文件消失 → <see cref="BlockMap.Missing"/>；
     /// 被独占 → <see cref="BlockMap.Locked"/>；其它 I/O 失败照常抛，由上层按 <see cref="Errors"/> 归类。
     /// 共享模式含 <c>Delete</c>（I2-01）：读取期间允许对端删除/改名，不制造虚假占用。
+    ///
+    /// ⚠ 这个方法**必须 `await` 到底**再离开 `using`：它以前是"返回一个已完成 ValueTask"，
+    /// 于是 `using var handle` 在读取全部发生在同一次调用内时才碰巧安全。读取改成异步之后，
+    /// 直接 `return BuildFromHandleAsync(...)` 会在 ValueTask 还没完成时就释放句柄
+    /// （use-after-dispose），症状是随机的 <c>ObjectDisposedException</c> 或读到 0 字节。
     /// </summary>
-    public static ValueTask<BlockMap> BuildAsync(string fullPath, CancellationToken ct)
+    public static async ValueTask<BlockMap> BuildAsync(string fullPath, CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(fullPath);
         ct.ThrowIfCancellationRequested();
 
         if (!File.Exists(fullPath))
         {
-            return ValueTask.FromResult(BlockMap.Missing);
+            return BlockMap.Missing;
         }
 
         try
@@ -73,24 +78,28 @@ public static class BlockMapBuilder
                 FileMode.Open,
                 FileAccess.Read,
                 FileShare.Read | FileShare.Delete);
-            return BuildFromHandleAsync(handle, RandomAccess.GetLength(handle), ct);
+            return await BuildFromHandleAsync(handle, RandomAccess.GetLength(handle), ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
-            return ValueTask.FromResult(BlockMap.Missing);
+            return BlockMap.Missing;
         }
         catch (IOException ex) when ((ex.HResult & 0xFFFF) is 0x20 or 0x21)
         {
             // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION
-            return ValueTask.FromResult(BlockMap.Locked);
+            return BlockMap.Locked;
         }
     }
 
     /// <summary>
     /// 主路径的真实实现：句柄已由 <c>PathRealizer</c> 复核过（STOR-M07），这里不再碰路径。
     /// <paramref name="size"/> 由调用方给出，避免"打开后又 stat 一次"的 TOCTOU 窗口。
+    ///
+    /// 读用 <see cref="RandomAccess.ReadAsync"/>：冷启动会 4 路并发构建，
+    /// 同步读会把 4 个线程池线程按在盘上；异步读让"4 路并发"真的是 I/O 并发而不是 4 个阻塞线程。
+    /// CPU 部分（FastCDC 切点 + SHA-256）仍是同步的 —— 它本来就是 CPU 工作。
     /// </summary>
-    public static ValueTask<BlockMap> BuildFromHandleAsync(SafeFileHandle handle, long size, CancellationToken ct)
+    public static async ValueTask<BlockMap> BuildFromHandleAsync(SafeFileHandle handle, long size, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(handle);
         ArgumentOutOfRangeException.ThrowIfNegative(size);
@@ -99,7 +108,7 @@ public static class BlockMapBuilder
         var parameters = CdcParams.ForFileSize(size);
         if (size == 0)
         {
-            return ValueTask.FromResult(new BlockMap { Blocks = [], CdcVersion = parameters.Version, Size = 0 });
+            return new BlockMap { Blocks = [], CdcVersion = parameters.Version, Size = 0 };
         }
 
         // 窗口不超过 Max；小文件（版本 1 的 Max = int.MaxValue）自然退化成"整文件一个窗口"。
@@ -118,12 +127,13 @@ public static class BlockMapBuilder
                 ct.ThrowIfCancellationRequested();
 
                 var wanted = (int)Math.Min(window, size - offset);
-                var available = ReadFull(handle, buffer.AsSpan(0, wanted), offset);
+                var available = await ReadFullAsync(handle, buffer, wanted, offset, ct).ConfigureAwait(false);
                 if (available == 0)
                 {
                     break; // 读取期间被截断：按已读到的前缀产出
                 }
 
+                // Span 只在 await 之后取（Y1-09：不跨 await 持 Span）。
                 var span = buffer.AsSpan(0, available);
                 var cutCount = FastCdc.Split(span, parameters, cuts);
 
@@ -159,12 +169,12 @@ public static class BlockMapBuilder
             ArrayPool<byte>.Shared.Return(buffer);
         }
 
-        return ValueTask.FromResult(new BlockMap
+        return new BlockMap
         {
             Blocks = blocks,
             CdcVersion = parameters.Version,
             Size = size,
-        });
+        };
     }
 
     /// <summary>把一个块区间算成 <see cref="BlockRef"/>。空区间不产出条目。</summary>
@@ -189,14 +199,23 @@ public static class BlockMapBuilder
 
     /// <summary>
     /// 读满目标缓冲区；只有遇到 EOF 才返回不足量。
-    /// <see cref="RandomAccess.Read"/> 允许短读，直接用它会让切点计算拿错数据。
+    /// <see cref="RandomAccess.ReadAsync"/> 允许短读，直接用它会让切点计算拿错数据。
+    /// 参数用 <c>(buffer, 起, 长)</c> 而不是 <c>Memory</c>：调用方手里只有 <c>byte[]</c>，
+    /// 在这里切一次比在每个调用点切一次更难写错（Span 不能跨 await，返回后由调用方重新切）。
     /// </summary>
-    private static int ReadFull(SafeFileHandle handle, Span<byte> destination, long offset)
+    private static async ValueTask<int> ReadFullAsync(
+        SafeFileHandle handle,
+        byte[] buffer,
+        int count,
+        long offset,
+        CancellationToken ct)
     {
         var total = 0;
-        while (total < destination.Length)
+        while (total < count)
         {
-            var read = RandomAccess.Read(handle, destination[total..], offset + total);
+            var read = await RandomAccess
+                .ReadAsync(handle, buffer.AsMemory(total, count - total), offset + total, ct)
+                .ConfigureAwait(false);
             if (read <= 0)
             {
                 break;

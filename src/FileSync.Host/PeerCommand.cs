@@ -82,10 +82,11 @@ internal static class PeerCommand
 
             Console.WriteLine($"构建索引快照：{folder.Id} → {folder.LocalPath}（首次会按需计算块哈希）");
             var started = DateTimeOffset.Now;
+            var progress = new SnapshotProgressPrinter();
 
             // 必须带墓碑：不带就等于告诉对端"这些文件我这儿没有"，删除永远传不出去（还会被拉回来）。
             var snapshot = await IndexSnapshot
-                .BuildAsync(store, folder, new BlockMapProvider(store), ct, includeTombstones: true)
+                .BuildAsync(store, folder, new BlockMapProvider(store), ct, includeTombstones: true, progress: progress)
                 .ConfigureAwait(false);
 
             var blocked = 0;
@@ -114,7 +115,8 @@ internal static class PeerCommand
 
             Console.WriteLine(
                 $"快照：文件 {snapshot.Files.Count - tombstones}，目录 {snapshot.Directories.Count}，字节 {snapshot.TotalBytes}，" +
-                $"不可读 {blocked}，墓碑 {tombstones}，耗时 {(DateTimeOffset.Now - started).TotalMilliseconds:F0} ms");
+                $"不可读 {blocked}，墓碑 {tombstones}，耗时 {(DateTimeOffset.Now - started).TotalMilliseconds:F0} ms" +
+                $"（块表构建 {progress.Last.Built}，缓存 {progress.Last.Cached}，库内提交 {store.BlockTableCommits} 次）");
 
             using var identity = DeviceIdentity.LoadOrCreate(IdentityPath(request.ConfigPath));
             var listen = new IPEndPoint(ParseBind(request.Bind), request.Port);
@@ -961,19 +963,19 @@ internal static class PeerCommand
 
     private static async ValueTask<int> SendIndexAsync(PeerConnection connection, IndexSnapshot snapshot, CancellationToken ct)
     {
-        // 两趟：切批按字节，但 batch_count 必须先写进每一批的帧头，所以先量尺寸再切批。
+        var total = snapshot.Directories.Count + snapshot.Files.Count;
+
+        // 两趟：切批按字节，但 batch_count 必须先写进每一批的帧头，所以"切几批"必须在发第一帧之前定下来。
         // 尺寸一律问 protobuf 的 CalculateSize()，不自己估 —— 估算就是"按条数切"的老问题。
-        var entries = new List<(WireFileEntry Entry, int Size)>(snapshot.Directories.Count + snapshot.Files.Count);
+        //
+        // 第 1 趟**只量尺寸，构造完立即丢弃**：峰值内存从"全部条目"降到"一条"。
+        // 100 万文件时这不是优化，是"能不能跑"的区别（全量物化是数百 MB）。
+        // 代价是构造两遍（纯 CPU、不碰磁盘），换来内存与规模解耦。
+        var sizes = new int[total];
         var degraded = 0;
-
-        foreach (var dir in snapshot.Directories)
+        for (var i = 0; i < total; i++)
         {
-            AddEntry(entries, ToWireEntry(dir), ref degraded);
-        }
-
-        foreach (var file in snapshot.Files)
-        {
-            AddEntry(entries, ToWireEntry(file), ref degraded);
+            sizes[i] = BuildEntry(snapshot, i, ref degraded).CalculateSize();
         }
 
         if (degraded > 0)
@@ -982,12 +984,6 @@ internal static class PeerCommand
             // 根因（单条块表超过预算）只有这里能解释。
             Console.Error.WriteLine(
                 $"索引：{degraded} 个条目单条超过 {MaxIndexBatchBytes} B，已降级为\"无块表 + Invalid\"");
-        }
-
-        var sizes = new int[entries.Count];
-        for (var i = 0; i < entries.Count; i++)
-        {
-            sizes[i] = entries[i].Size;
         }
 
         var spans = PlanBatches(sizes, MaxIndexBatchBytes, MaxEntriesPerBatch);
@@ -1005,9 +1001,11 @@ internal static class PeerCommand
                 BatchCount = (uint)spans.Count,
             };
 
+            // 第 2 趟：只构造这一批，发完就丢。降级计数在第 1 趟已经报过，这里不再重复。
+            var ignored = 0;
             for (var i = from; i < from + count; i++)
             {
-                message.Entries.Add(entries[i].Entry);
+                message.Entries.Add(BuildEntry(snapshot, i, ref ignored));
             }
 
             if (!await connection.SendAsync(message, ct).ConfigureAwait(false))
@@ -1017,6 +1015,26 @@ internal static class PeerCommand
         }
 
         return spans.Count;
+    }
+
+    /// <summary>
+    /// 构造第 <paramref name="index"/> 条线上条目：**目录在前、文件在后**（接收侧按父先于子的顺序落库）。
+    /// 单条超预算时**降级这一条**（摘块表 + 标 Invalid），而不是让它独占一批 ——
+    /// 独占一批仍然装不进帧，等于换一种方式拖垮整个索引。
+    /// </summary>
+    private static WireFileEntry BuildEntry(IndexSnapshot snapshot, int index, ref int degraded)
+    {
+        var entry = index < snapshot.Directories.Count
+            ? ToWireEntry(snapshot.Directories[index])
+            : ToWireEntry(snapshot.Files[index - snapshot.Directories.Count]);
+
+        if (entry.CalculateSize() > MaxIndexBatchBytes)
+        {
+            ShrinkEntry(entry);
+            degraded++;
+        }
+
+        return entry;
     }
 
     /// <summary>
@@ -1050,23 +1068,6 @@ internal static class PeerCommand
 
         spans.Add((from, count));
         return spans;
-    }
-
-    /// <summary>
-    /// 加一条并量尺寸。单条超预算时**降级这一条**（摘块表 + 标 Invalid），而不是让它独占一批：
-    /// 独占一批仍然装不进帧，等于换一种方式拖垮整个索引。
-    /// </summary>
-    private static void AddEntry(List<(WireFileEntry Entry, int Size)> entries, WireFileEntry entry, ref int degraded)
-    {
-        var size = entry.CalculateSize();
-        if (size > MaxIndexBatchBytes)
-        {
-            ShrinkEntry(entry);
-            size = entry.CalculateSize();
-            degraded++;
-        }
-
-        entries.Add((entry, size));
     }
 
     /// <summary>摘掉块表并标 Invalid，让对端按"暂时给不了数据"处理。墓碑不动（它本来就没有块表）。</summary>
@@ -1139,7 +1140,8 @@ internal static class PeerCommand
         return new LocalIndexView(entries, new HashSet<BlockHash>());
     }
 
-    private static async ValueTask<FolderRow?> ResolveFolderAsync(
+    /// <summary>把 --folder / --path 解析成一个同步根；库里没有就按配置补建根条目。</summary>
+    internal static async ValueTask<FolderRow?> ResolveFolderAsync(
         IndexStore store,
         AppConfig config,
         string? folderId,
@@ -1182,7 +1184,7 @@ internal static class PeerCommand
     }
 
     /// <summary>读配置 + 解析索引库路径。配置坏了就返回退出码 5，不在这里抛。</summary>
-    private static async ValueTask<(string Db, AppConfig Config, int ExitCode)> TryOpenStoreAsync(
+    internal static async ValueTask<(string Db, AppConfig Config, int ExitCode)> TryOpenStoreAsync(
         string? dbPath,
         string? configPath)
     {

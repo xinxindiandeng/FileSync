@@ -10,6 +10,7 @@ src/FileSync.Host/IndexerCommand.cs	5
 src/FileSync.Host/IpcServer.cs	15
 src/FileSync.Host/PeerCommand.cs	11
 src/FileSync.Host/Program.cs	6
+src/FileSync.Host/SnapshotCommand.cs	1
 src/FileSync.Ipc/NdjsonCodec.cs	1
 src/FileSync.Protocol/MessageCatalog.cs	1
 src/FileSync.Scanner/FswWatcher.cs	2
@@ -24,7 +25,7 @@ src/FileSync.Storage/EntryBatchWriter.cs	1
 src/FileSync.Storage/FailureStore.cs	6
 src/FileSync.Storage/FileTimes.cs	1
 src/FileSync.Storage/FolderStore.cs	1
-src/FileSync.Storage/IndexStore.Blocks.cs	1
+src/FileSync.Storage/IndexStore.Blocks.cs	2
 src/FileSync.Storage/IndexStore.cs	3
 src/FileSync.Storage/IndexStore.Deleted.cs	2
 src/FileSync.Storage/IndexStore.Ids.cs	1

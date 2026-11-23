@@ -67,6 +67,20 @@ if (args.Contains("--conflicts"))
         configPath, ArgValue(args, "--db"), ArgValue(args, "--folder"), json, CancellationToken.None);
 }
 
+// 冷启动诊断（离线命令，不联网）：只建索引快照 + 块表，回答"首次 --serve 慢在哪"。
+//   fsyncd --snapshot [--folder <id>|--path <目录>] [--db] [--config] [--json]
+if (args.Contains("--snapshot"))
+{
+    return await SnapshotCommand.RunAsync(
+        new SnapshotRequest(
+            ArgValue(args, "--db"),
+            configPath,
+            ArgValue(args, "--folder"),
+            ArgValue(args, "--path"),
+            json),
+        CancellationToken.None);
+}
+
 // 真网络通路（离线命令，与互斥体无关）：
 //   被拉方：fsyncd --serve [--folder <id>|--path <目录>] [--port 22000] [--bind 127.0.0.1] [--id-file f] [--once]
 //   拉取方：fsyncd --pull <主机> --peer-id <Base32> --into <目录> [--port] [--folder] [--limit-kbps] [--json]
@@ -209,6 +223,7 @@ if (args.Length > 0 && !IsDaemonInvocation(args))
     Console.WriteLine("      FileSync.Host --scan-all [--db] [--config] [--json]");
     Console.WriteLine("      FileSync.Host --folders [--db] [--config] [--json]");
     Console.WriteLine("      FileSync.Host --conflicts [--folder <id>] [--db] [--config] [--json]");
+    Console.WriteLine("      FileSync.Host --snapshot [--folder <id>|--path <目录>] [--db] [--config] [--json]");
     Console.WriteLine("      FileSync.Host --serve [--folder <id>|--path <目录>] [--port <端口>] [--bind <地址>] [--id-file <路径>] [--once]");
     Console.WriteLine("      FileSync.Host --pull <主机> --peer-id <Base32> --into <目录> [--port] [--folder <id>] [--limit-kbps N] [--allow-deletes] [--json]");
     Console.WriteLine("      FileSync.Host --delete <相对路径> [--folder <id>|--path <目录>] [--db] [--config] [--json]");

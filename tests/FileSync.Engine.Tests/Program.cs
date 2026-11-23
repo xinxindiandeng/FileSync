@@ -1080,8 +1080,143 @@ finally
     }
 }
 
+Console.WriteLine();
+Console.WriteLine("== 快照块表批构建（冷启动） ==");
+// 判据不是"块表算出来了"，而是四件决定冷启动量级的事：
+//   1. 一批 200 个文件**只提交一次**（逐文件提交是 5 万次 BEGIN IMMEDIATE）；
+//   2. 热跑一条都不建、一次都不提交（缓存真的生效）；
+//   3. 读不到的文件**不落库**（把临时占用写成"空文件"会让对端白传一轮）；
+//   4. 进度必须报到底（首次 --serve 不该看起来像卡死）。
+var snapDbDir = Path.Join(Path.GetTempPath(), "fsync-snapdb-" + Guid.NewGuid().ToString("N"));
+var snapRoot = Path.Join(Path.GetTempPath(), "fsync-snap-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(snapDbDir);
+Directory.CreateDirectory(Path.Join(snapRoot, "sub"));
+
+try
+{
+    // > 200 × 2 个文件 → 至少三批，才能证明"批"是真的存在，而不是碰巧一次装得下。
+    const int Files = 450;
+    for (var i = 0; i < Files; i++)
+    {
+        await File.WriteAllTextAsync(Path.Join(snapRoot, $"f{i:D3}.txt"), $"chunk-{i}");
+    }
+
+    await File.WriteAllTextAsync(Path.Join(snapRoot, "empty.bin"), string.Empty);
+    await File.WriteAllTextAsync(Path.Join(snapRoot, "sub", "nested.txt"), "nested");
+
+    using (var store = IndexStore.Open(Path.Join(snapDbDir, "index.db")))
+    {
+        store.Migrate();
+        var folder = await new FolderStore(store).UpsertAsync("f-snap", "快照", snapRoot, 0, 0, default);
+        var writer = new EntryBatchWriter(store, folder.Id);
+        var ingestor = new ScanIngestor(store, writer, folder.RootEntryId, device: 7);
+        await new FullScanner().ScanAsync(snapRoot, ingestor, default);
+        await writer.FlushAsync(default);
+
+        var provider = new BlockMapProvider(store);
+
+        var coldReports = new List<SnapshotProgress>();
+        var commitsBefore = store.BlockTableCommits;
+        var cold = await IndexSnapshot.BuildAsync(
+            store, folder, provider, default, includeTombstones: true, progress: new CollectingProgress(coldReports));
+        var coldCommits = store.BlockTableCommits - commitsBefore;
+
+        var live = cold.Files.Where(f => !f.Row.Deleted).ToList();
+        var withBytes = live.Where(f => f.Row.Size > 0).ToList();
+        var empty = live.Where(f => f.Row.Size == 0).ToList();
+
+        Check("冷启动：每个活文件都拿到块表（没有 Missing/Locked）",
+            live.Count > 0 && live.All(f => !f.Map.IsMissing && !f.Map.IsLocked));
+        Check("冷启动：有内容的文件都切出了块",
+            withBytes.Count == live.Count - empty.Count && withBytes.All(f => f.Map.Blocks.Count > 0));
+        Check("冷启动：空文件是空块表而不是 Missing（否则每轮都重算）",
+            empty.Count == 1 && empty[0].Map.IsEmpty && !empty[0].Map.IsMissing);
+
+        var expectedCommits = (live.Count + 199) / 200;
+        Check($"冷启动：提交 {coldCommits} 次 = ceil({live.Count}/200)，不是逐文件提交",
+            coldCommits == expectedCommits && coldCommits > 1);
+
+        Check("进度：报了不止一次", coldReports.Count > 1);
+        Check("进度：最后一条覆盖全部文件且全部构建",
+            coldReports[^1].FilesDone == cold.Files.Count
+            && coldReports[^1].Built == live.Count
+            && coldReports[^1].Cached == 0
+            && coldReports[^1].Unreadable == 0);
+
+        // ---- 热跑：同一个库再走一遍 ----
+        var warmReports = new List<SnapshotProgress>();
+        commitsBefore = store.BlockTableCommits;
+        var warm = await IndexSnapshot.BuildAsync(
+            store, folder, provider, default, includeTombstones: true, progress: new CollectingProgress(warmReports));
+        Check("热启动：0 构建 / 全部命中缓存",
+            warmReports[^1].Built == 0 && warmReports[^1].Cached == live.Count);
+        Check("热启动：0 提交（块表没有被重写）", store.BlockTableCommits - commitsBefore == 0);
+        Check("热启动：块表内容与冷启动一致",
+            warm.TryGetFile("f000.txt", out var warmFile)
+            && cold.TryGetFile("f000.txt", out var coldFile)
+            && warmFile.Map.Blocks.Count == coldFile.Map.Blocks.Count
+            && warmFile.Map.Blocks[0].Hash == coldFile.Map.Blocks[0].Hash);
+
+        // ---- 读不到的文件：不落库、计入不可读、不影响别人 ----
+        // 造"块表还没有、文件也没了"：删文件 + 把版本位清 0（模拟从未建过块表）。
+        File.Delete(Path.Join(snapRoot, "f002.txt"));
+        using (var reset = store.Connection.CreateCommand())
+        {
+            reset.CommandText = "UPDATE entry SET block_size = 0 WHERE name = 'f002.txt'";
+            reset.ExecuteNonQuery();
+        }
+
+        var goneReports = new List<SnapshotProgress>();
+        var gone = await IndexSnapshot.BuildAsync(
+            store, folder, provider, default, includeTombstones: true, progress: new CollectingProgress(goneReports));
+        Check("磁盘上没有了 → Missing", gone.TryGetFile("f002.txt", out var goneFile) && goneFile.Map.IsMissing);
+        Check("Missing 不落库（版本位仍是 0）",
+            gone.TryGetFile("f002.txt", out var goneRow) && (await store.GetById(goneRow.Row.Id, default))!.BlockSize == 0);
+        Check("进度把不可读单独计数", goneReports[^1].Unreadable == 1);
+        Check("一个文件读不到不影响其余命中", goneReports[^1].Cached == live.Count - 1);
+
+        // ---- 墓碑：出现在快照里，但不取块表、也不算不可读 ----
+        var doomed = await store.GetByParentName(folder.RootEntryId, "f003.txt".AsSpan(), default);
+        await store.MarkDeletedAsync(
+            doomed!.Id, FileVersion.Encode(new FileVersion(VersionVector.Empty.Increment(9), 0)), default);
+
+        var tombReports = new List<SnapshotProgress>();
+        var tombSnapshot = await IndexSnapshot.BuildAsync(
+            store, folder, provider, default, includeTombstones: true, progress: new CollectingProgress(tombReports));
+        Check("墓碑在快照里但块表为空",
+            tombSnapshot.TryGetFile("f003.txt", out var tombFile) && tombFile.Row.Deleted && tombFile.Map.IsMissing);
+        Check("墓碑不取块表（不读盘、不算不可读）", tombReports[^1].Unreadable == 1);
+    }
+}
+catch (Exception ex)
+{
+    failures++;
+    checks++;
+    Console.WriteLine($"  FAIL  快照块构建用例异常：{ex.GetType().Name} {ex.Message}");
+}
+finally
+{
+    foreach (var dir in new[] { snapRoot, snapDbDir })
+    {
+        try
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+        catch (IOException)
+        {
+            // 句柄释放延迟。
+        }
+    }
+}
+
 Console.WriteLine(failures == 0 ? $"全部通过：{checks} 项检查" : $"失败 {failures} / {checks} 项");
 return failures == 0 ? 0 : 1;
+
+/// <summary>把进度逐条收下来：断言要看的是"最后一条覆盖全部"，不是"随便有输出"。</summary>
+internal sealed class CollectingProgress(List<SnapshotProgress> sink) : IProgress<SnapshotProgress>
+{
+    public void Report(SnapshotProgress value) => sink.Add(value);
+}
 
 /// <summary>内存块源：用委托决定某一块给什么字节，null 表示 Unavailable。</summary>
 internal sealed class FakeBlockSource(DeviceId device, Func<int, byte[]?> read) : IBlockSource

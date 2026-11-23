@@ -1245,6 +1245,98 @@ finally
     }
 }
 
+// ---------- 块表批写（冷启动的时间几乎全花在事务边界上）----------
+// 这一段的判据不是"行写进去了"，而是三件决定冷启动量级的事：
+//   1. N 个条目只提交**一次**（逐文件提交是 5 万次 BEGIN IMMEDIATE）；
+//   2. 批里的**每条**都是整表替换（旧行不能留下，否则块表在旧区间上越堆越多）；
+//   3. 批量读按 entry_id 分组，不存在的条目**不出现**（"查不到"≠"空块表"）。
+Console.WriteLine("== 块表批写 ==");
+var batchDir = Path.Join(Path.GetTempPath(), "fsync-storage-batch-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(batchDir);
+try
+{
+    var dbPath = Path.Join(batchDir, "batch.db");
+    var version = FileVersion.Encode(new FileVersion(VersionVector.Empty, 0));
+
+    using (var bootstrap = IndexStore.Open(dbPath))
+    {
+        bootstrap.Migrate();
+    }
+
+    using (var raw = OpenRaw(dbPath))
+    using (var tx = raw.BeginTransaction())
+    {
+        InsertEntry(raw, tx, 1, 0, "f1", false, 1, null, version);
+        InsertEntry(raw, tx, 2, 0, "f2", false, 2, null, version);
+        InsertEntry(raw, tx, 3, 0, "f3", false, 3, null, version);
+        tx.Commit();
+    }
+
+    using (var store = IndexStore.Open(dbPath))
+    {
+        var h1 = BlockHasher.Compute("abcdefghij"u8);
+        var h2 = BlockHasher.Compute("klmnopqrst"u8);
+
+        var map1 = new BlockMap { Blocks = [new BlockRef(0, 10, h1)], CdcVersion = 1, Size = 10 };
+        var map2 = new BlockMap
+        {
+            Blocks = [new BlockRef(0, 5, h1), new BlockRef(5, 5, h2)],
+            CdcVersion = 2,
+            Size = 10,
+        };
+
+        var before = store.BlockTableCommits;
+        var written = await store.ReplaceBlocksBatchAsync([(1L, map1), (2L, map2), (3L, map1)], default);
+
+        Check("批写返回条目数", written == 3);
+        Check("3 个条目只提交一次", store.BlockTableCommits - before == 1);
+
+        var row1 = await store.GetBlocksAsync(1, default);
+        var row2 = await store.GetBlocksAsync(2, default);
+        Check("块行按 idx 顺序读回", row2.Count == 2 && row2[0].Size == 5 && row2[1].Offset == 5);
+        Check("哈希原样往返", row1.Count == 1 && row1[0].Hash == h1 && row2[1].Hash == h2);
+        Check("版本位随批一起写", (await store.GetById(2, default))!.BlockSize == 2);
+
+        // 整表替换：改小之后不能残留旧行（否则块表在旧区间上多出几行，读的人会以为文件变长了）。
+        var fewer = new BlockMap { Blocks = [new BlockRef(0, 10, h2)], CdcVersion = 3, Size = 10 };
+        before = store.BlockTableCommits;
+        await store.ReplaceBlocksBatchAsync([(2L, fewer)], default);
+        var replaced = await store.GetBlocksAsync(2, default);
+        Check("整表替换不留旧行", replaced.Count == 1 && replaced[0].Hash == h2);
+        Check("单条批也是一次提交", store.BlockTableCommits - before == 1);
+        Check("版本位跟随替换", (await store.GetById(2, default))!.BlockSize == 3);
+
+        var many = await store.GetBlocksManyAsync([1L, 2L, 3L], default);
+        Check("批量读三条都返回", many.Count == 3 && many[3].Count == 1);
+        Check("批量读按 entry_id 分组（不串行）", many[1][0].Hash == h1 && many[2][0].Hash == h2);
+
+        var partial = await store.GetBlocksManyAsync([1L, 999L], default);
+        Check("批量读：不存在的条目不出现在结果里", partial.Count == 1 && !partial.ContainsKey(999));
+        Check("批量读空列表 → 空结果", (await store.GetBlocksManyAsync([], default)).Count == 0);
+
+        before = store.BlockTableCommits;
+        Check("空批返回 0", await store.ReplaceBlocksBatchAsync([], default) == 0);
+        Check("空批不产生提交", store.BlockTableCommits == before);
+    }
+}
+catch (Exception ex)
+{
+    failures++;
+    checks++;
+    Console.WriteLine($"  FAIL  块表批写用例异常：{ex.GetType().Name} {ex.Message}");
+}
+finally
+{
+    try
+    {
+        Directory.Delete(batchDir, recursive: true);
+    }
+    catch (IOException)
+    {
+        // 句柄释放延迟。
+    }
+}
+
 Console.WriteLine();
 Console.WriteLine(failures == 0 ? $"全部通过：{checks} 项检查" : $"失败 {failures} / {checks} 项检查");
 return failures == 0 ? 0 : 1;

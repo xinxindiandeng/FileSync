@@ -6,7 +6,7 @@
 #   bash tools/run-all.sh --fast   # 跳过 AOT 发布（改代码时用这个）
 #
 # 覆盖：构建、7 个自检程序、daemon --selftest、静态门禁、端到端传输/删除/冲突/方向模式、
-#       大文件（257/300 MiB，跨 CDC 第 4 档）、AOT 门禁。
+#       大文件（257/300 MiB，跨 CDC 第 4 档）、冷启动（5 万文件的批量提交与时间预算）、AOT 门禁。
 # 不覆盖：UI 的 AOT 发布（体积大、耗时长，单独由 tools/check-aot-ui.sh 跑）；
 #         跨机器网络（check-transfer/check-delete/check-conflict/check-bigfile 走回环）；
 #         断点续传（STOR-M04/M07 的恢复路径未接）。
@@ -55,12 +55,12 @@ fi
 # name|dll|PASS 下限（下限 = 当前值留约 5% 余量；删减检查项必须有意为之并同步改这里）
 TESTS="
 Core|tests/FileSync.Core.Tests/bin/Debug/net11.0/FileSync.Core.Tests.dll|186
-Engine|tests/FileSync.Engine.Tests/bin/Debug/net11.0/FileSync.Engine.Tests.dll|145
+Engine|tests/FileSync.Engine.Tests/bin/Debug/net11.0/FileSync.Engine.Tests.dll|158
 Integration|tests/FileSync.Integration.Tests/bin/Debug/net11.0/FileSync.Integration.Tests.dll|20
 FaultInjection|tests/FileSync.FaultInjection/bin/Debug/net11.0/FileSync.FaultInjection.dll|14
 Protocol|tests/FileSync.Protocol.Tests/bin/Debug/net11.0/FileSync.Protocol.Tests.dll|46
 Scanner|tests/FileSync.Scanner.Tests/bin/Debug/net11.0/FileSync.Scanner.Tests.dll|59
-Storage|tests/FileSync.Storage.Tests/bin/Debug/net11.0/FileSync.Storage.Tests.dll|170
+Storage|tests/FileSync.Storage.Tests/bin/Debug/net11.0/FileSync.Storage.Tests.dll|185
 Transport|tests/FileSync.Transport.Tests/bin/Debug/net11.0/FileSync.Transport.Tests.dll|60
 Ui.Core|tests/FileSync.Ui.Core.SelfCheck/bin/Debug/net11.0/FileSync.Ui.Core.SelfCheck.dll|28
 "
@@ -99,7 +99,7 @@ else
 fi
 
 # 静态门禁（依赖边/禁用 API/UI 令牌/异常冻结清单等 10 项）已收敛到 gate.ps1；
-# 行为级场景门禁（index/config/mode/transfer/delete/conflict/bigfile）是 daemon 端到端断言，
+# 行为级场景门禁（index/config/mode/transfer/delete/conflict/bigfile/coldstart）是 daemon 端到端断言，
 # 与 C# 自检互补，保留。pwsh 在本仓库为硬依赖（Windows 开发机默认可用）。
 #
 # ⚠ 路径必须自己转成 Windows 形态：本脚本开头设了 MSYS_NO_PATHCONV=1（否则 dotnet 会把 /g/...
@@ -117,7 +117,7 @@ else
   bad "gate.ps1 静态门禁" "$(grep -E 'FAIL' "$ROOT/out/gate-ps1.log" | head -3 | tr '\n' ' ')"
 fi
 
-GATES="check-index check-config check-mode check-transfer check-delete check-conflict check-bigfile"
+GATES="check-index check-config check-mode check-transfer check-delete check-conflict check-bigfile check-coldstart"
 if [ "$FAST" -eq 0 ]; then
   GATES="$GATES check-aot"
 fi
@@ -139,5 +139,5 @@ for gate in $GATES; do
   fi
 done
 
-MIN_CHECKS="${MIN_CHECKS:-19}"
+MIN_CHECKS="${MIN_CHECKS:-20}"
 summary

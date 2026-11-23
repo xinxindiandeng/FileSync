@@ -11,6 +11,18 @@ public sealed record SnapshotFile(string Path, EntryRow Row, BlockMap Map);
 public sealed record SnapshotDir(string Path, EntryRow Row);
 
 /// <summary>
+/// 块表构建的进度（给"首次 --serve 看起来像卡死"一个可解释的输出）。
+/// 计数是**累计**的，最后一条的 <see cref="FilesDone"/> 一定等于 <see cref="FilesTotal"/>。
+/// 引擎只报数字，怎么节流/写到哪儿由 Host 决定（引擎不碰 Console）。
+/// </summary>
+public readonly record struct SnapshotProgress(
+    int FilesDone,
+    int FilesTotal,
+    int Built,
+    int Cached,
+    int Unreadable);
+
+/// <summary>
 /// 一个文件夹的索引快照（ENGN-M04 的输入端）：从根条目做 BFS，把 <c>(parent_id, name)</c>
 /// 还原成 <c>/</c> 分隔的相对路径，并顺手把每个文件的块表取出来（按需构建）。
 ///
@@ -26,6 +38,18 @@ public sealed record SnapshotDir(string Path, EntryRow Row);
 /// </summary>
 public sealed class IndexSnapshot
 {
+    /// <summary>
+    /// 冷启动时"一次提交覆盖多少个文件"。200 不是拍出来的：块表平均几十行，
+    /// 200 个文件 ≈ 数千行，一个 WAL 事务放得下，而提交次数从"每个文件一次"降到"每 200 个一次"。
+    /// </summary>
+    private const int FilesPerChunk = 200;
+
+    /// <summary>
+    /// 读盘构建的并发度。4 是"盘能排上队、线程池不被压满"的折中：
+    /// 构建是 CPU（FastCDC + SHA-256）与 I/O 交替，8 路在机械盘上只会互相抢磁头。
+    /// </summary>
+    private const int MaxConcurrentBuilds = 4;
+
     private readonly Dictionary<string, SnapshotFile> _files;
     private readonly Dictionary<string, SnapshotDir> _dirs;
 
@@ -89,13 +113,24 @@ public sealed class IndexSnapshot
     /// 墓碑目录**要递归**：接收方删目录的唯一判据是"目录里已经空了"，
     /// 子项墓碑不发出去，对端就永远删不空（`Deferred` 一直不消，目录成了永久残留）。
     /// 误删的担心由接收侧兜住：文件墓碑要过版本比较，目录只有空了才删。
+    ///
+    /// **块表走三段流水线**（冷启动从"每次提交"变成"每 200 文件一次提交"）：
+    /// <list type="number">
+    /// <item>BFS 只查库（N 次 <c>GetChildren</c>），先把"有哪些文件"收齐，块表留空占位；</item>
+    /// <item>每 200 个文件一块：一条 <c>IN</c> 查询读缓存 → 未命中的 4 路并发读盘构建 →
+    /// 整块**一个事务**写回 → 报一次进度；</item>
+    /// <item>块表读不到的（文件被删/被独占）**不落库**，只在本轮标成 <c>Missing</c>/<c>Locked</c>。</item>
+    /// </list>
+    /// 为什么必须分块而不是"先全查缓存再全构建"：缓存命中的块表也是内存，5 万个文件的块表
+    /// 一次全读出来就是几百 MB；分块让峰值内存与批大小成正比，而不是与库大小成正比。
     /// </summary>
     public static async ValueTask<IndexSnapshot> BuildAsync(
         IndexStore store,
         FolderRow folder,
         BlockMapProvider? provider,
         CancellationToken ct,
-        bool includeTombstones = false)
+        bool includeTombstones = false,
+        IProgress<SnapshotProgress>? progress = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(folder);
@@ -148,17 +183,144 @@ public sealed class IndexSnapshot
                     continue;
                 }
 
-                var map = provider is null
-                    ? BlockMap.Missing
-                    : await provider
-                        .GetOrBuildAsync(PathGuard.Join(folder.LocalPath, path), child, ct)
-                        .ConfigureAwait(false);
-
-                files.Add(new SnapshotFile(path, child, map));
+                // 块表留空占位，等 BFS 收齐后**分块**填（见 FillBlockMapsAsync）。
+                files.Add(new SnapshotFile(path, child, BlockMap.Missing));
             }
         }
 
+        if (provider is not null)
+        {
+            await FillBlockMapsAsync(provider, folder, files, progress, ct).ConfigureAwait(false);
+        }
+
         return new IndexSnapshot(folder.Id, folder.LocalPath, files, dirs);
+    }
+
+    /// <summary>
+    /// 分块填块表：批量查缓存 → 并发建未命中的 → 整块一个事务写回 → 报进度。
+    /// 例外语义与单文件路径一致：读盘失败（Missing/Locked）**不落库**，
+    /// 意外的 I/O 异常仍然让整次构建失败（不把"磁盘坏了"伪装成"文件是空的"）。
+    /// </summary>
+    private static async ValueTask FillBlockMapsAsync(
+        BlockMapProvider provider,
+        FolderRow folder,
+        List<SnapshotFile> files,
+        IProgress<SnapshotProgress>? progress,
+        CancellationToken ct)
+    {
+        var total = files.Count;
+        var done = 0;
+        var built = 0;
+        var cached = 0;
+        var unreadable = 0;
+
+        progress?.Report(new SnapshotProgress(0, total, 0, 0, 0));
+
+        for (var start = 0; start < total; start += FilesPerChunk)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            var count = Math.Min(FilesPerChunk, total - start);
+            var rows = new EntryRow?[count];
+            var live = new List<EntryRow>(count);
+
+            for (var i = 0; i < count; i++)
+            {
+                var row = files[start + i].Row;
+                if (row.Deleted)
+                {
+                    // 墓碑没有块表：不查、不建、不写（写了也会被当成"这个文件有内容"，删除就传不出去）。
+                    continue;
+                }
+
+                rows[i] = row;
+                live.Add(row);
+            }
+
+            var maps = new BlockMap?[count];
+            var fromCache = new bool[count];
+
+            var hits = await provider.GetCachedBatchAsync(live, ct).ConfigureAwait(false);
+            for (var i = 0; i < count; i++)
+            {
+                if (rows[i] is { } row && hits.TryGetValue(row.Id, out var hit))
+                {
+                    maps[i] = hit;
+                    fromCache[i] = true;
+                }
+            }
+
+            var pending = new List<int>(count);
+            for (var i = 0; i < count; i++)
+            {
+                if (rows[i] is not null && maps[i] is null)
+                {
+                    pending.Add(i);
+                }
+            }
+
+            if (pending.Count > 0)
+            {
+                var fresh = new BlockMap[pending.Count];
+                await Parallel.ForEachAsync(
+                    Enumerable.Range(0, pending.Count),
+                    new ParallelOptions { MaxDegreeOfParallelism = MaxConcurrentBuilds, CancellationToken = ct },
+                    async (k, token) =>
+                    {
+                        var file = files[start + pending[k]];
+                        fresh[k] = await provider
+                            .BuildAsync(PathGuard.Join(folder.LocalPath, file.Path), token)
+                            .ConfigureAwait(false);
+                    }).ConfigureAwait(false);
+
+                var persist = new List<(long, BlockMap)>(pending.Count);
+                for (var k = 0; k < pending.Count; k++)
+                {
+                    var slot = pending[k];
+                    var map = fresh[k];
+                    maps[slot] = map;
+
+                    // 只写"真的读到了块"的：把一次临时占用写成"这个文件没有块"，
+                    // 等于让对端以为文件是空的，那一轮就白传了。
+                    if (!map.IsMissing && !map.IsLocked && rows[slot] is { } row)
+                    {
+                        persist.Add((row.Id, map));
+                    }
+                }
+
+                if (persist.Count > 0)
+                {
+                    await provider.PersistAsync(persist, ct).ConfigureAwait(false);
+                }
+            }
+
+            for (var i = 0; i < count; i++)
+            {
+                done++;
+                if (rows[i] is null)
+                {
+                    continue; // 墓碑：Map 保持 Missing
+                }
+
+                var map = maps[i] ?? BlockMap.Missing;
+                files[start + i] = files[start + i] with { Map = map };
+
+                if (map.IsMissing || map.IsLocked)
+                {
+                    unreadable++;
+                }
+                else if (fromCache[i])
+                {
+                    cached++;
+                }
+                else
+                {
+                    built++;
+                }
+            }
+
+            progress?.Report(new SnapshotProgress(done, total, built, cached, unreadable));
+        }
     }
 
     public bool TryGetFile(string path, out SnapshotFile file) => _files.TryGetValue(path, out file!);
