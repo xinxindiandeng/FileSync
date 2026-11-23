@@ -15,8 +15,16 @@ namespace FileSync.Core;
 /// </summary>
 public sealed class BlockPayload : IDisposable
 {
-    /// <summary>单块上限。16 MiB 覆盖 CDC 最大档的 Max（16 MiB），再大就是协议违约。</summary>
-    public const int MaxBlockBytes = 16 << 20;
+    /// <summary>
+    /// 单块上限 8 MiB。它同时是 CDC 第 4 档的 <c>Max</c>（见 <see cref="CdcParams"/>），
+    /// 也是帧上限的基数（<c>FrameWriter.MaxFrameBytes = MaxBlockBytes + 包装余量</c>）。
+    ///
+    /// **这个值不是随手定的**：上一版这里是 16 MiB，而帧上限是 8 MiB，于是 >256 MiB 的文件
+    /// 必然产生装不进帧的块 —— 写泵抛异常、连接被关，大文件永远传不完。两个常量分处两个项目、
+    /// 各自看着都"合理"，直到真的传一个 300 MiB 的文件才碰面（`tools/check-bigfile.sh` 就是那次碰面）。
+    /// 现在的关系是单向派生：块上限是事实，帧上限由它算出来，改一处不会漏另一处。
+    /// </summary>
+    public const int MaxBlockBytes = 8 << 20;
 
     private byte[]? _buffer;
 

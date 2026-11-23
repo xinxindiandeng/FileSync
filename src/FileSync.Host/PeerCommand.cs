@@ -29,7 +29,18 @@ namespace FileSync.Host;
 /// </summary>
 internal static class PeerCommand
 {
-    /// <summary>一批索引最多多少条。20000 × 约 200 B ≈ 4 MB，安全落在 8 MiB 帧上限内。</summary>
+    /// <summary>
+    /// 一批索引的目标序列化字节数。帧上限约 8 MiB，这里取一半：留余量给 <c>IndexMessage</c>
+    /// 自身字段与序列化抖动。
+    ///
+    /// **必须按字节切，不能按条数猜**：条目的真实大小由块表决定，一个 100 MB 文件
+    /// （4 MiB 块）就有 25 条 <c>Block</c> ≈ 1.1 KB；按"2 万条 ≈ 4 MB"估，真实值能到 22 MB，
+    /// 于是写泵拒绝、连接被关，客户端连需求都算不出来。这与 P1-1 是同一类错误：
+    /// 拿平均数当上界。
+    /// </summary>
+    private const int MaxIndexBatchBytes = 4 << 20;
+
+    /// <summary>一批最多多少条（防"每条都很小但条数极多"把消息头与数组开销放大）。</summary>
     private const int MaxEntriesPerBatch = 20_000;
 
     private static readonly TimeSpan IndexTimeout = TimeSpan.FromSeconds(60);
@@ -950,73 +961,53 @@ internal static class PeerCommand
 
     private static async ValueTask<int> SendIndexAsync(PeerConnection connection, IndexSnapshot snapshot, CancellationToken ct)
     {
-        var entries = new List<WireFileEntry>(snapshot.Directories.Count + snapshot.Files.Count);
+        // 两趟：切批按字节，但 batch_count 必须先写进每一批的帧头，所以先量尺寸再切批。
+        // 尺寸一律问 protobuf 的 CalculateSize()，不自己估 —— 估算就是"按条数切"的老问题。
+        var entries = new List<(WireFileEntry Entry, int Size)>(snapshot.Directories.Count + snapshot.Files.Count);
+        var degraded = 0;
 
         foreach (var dir in snapshot.Directories)
         {
-            entries.Add(new WireFileEntry
-            {
-                Path = dir.Path,
-                Type = EntryType.Directory,
-                Version = ByteString.CopyFrom(dir.Row.Version),
-                MtimeUtc = ToUnixSeconds(dir.Row.MtimeUtc),
-                MtimeNs = ToNanos(dir.Row.MtimeUtc),
-                BlockSize = (uint)Math.Max(0, dir.Row.BlockSize),
-                Deleted = dir.Row.Deleted,
-            });
+            AddEntry(entries, ToWireEntry(dir), ref degraded);
         }
 
         foreach (var file in snapshot.Files)
         {
-            var proto = new WireFileEntry
-            {
-                Path = file.Path,
-                Type = EntryType.File,
-                Size = file.Row.Size,
-                Version = ByteString.CopyFrom(file.Row.Version),
-                MtimeUtc = ToUnixSeconds(file.Row.MtimeUtc),
-                MtimeNs = ToNanos(file.Row.MtimeUtc),
-
-                // 墓碑既没有块表也不"不可读"：把墓碑标成 Invalid 会让对端按"暂不可提供数据"处理，
-                // 于是删除被降级成 DEFER，永远走不到删除那一步。
-                Invalid = !file.Row.Deleted && (file.Map.IsMissing || file.Map.IsLocked),
-                BlockSize = file.Row.Deleted ? 0 : (uint)Math.Max(0, file.Map.CdcVersion),
-                FileId = file.Row.FsFileId is { Length: FsFileIdCodec.Size } raw ? FsFileIdCodec.Unpack(raw) : 0,
-                Deleted = file.Row.Deleted,
-            };
-
-            foreach (var block in file.Map.Blocks)
-            {
-                proto.Blocks.Add(new Block
-                {
-                    Offset = block.Offset,
-                    Size = block.Size,
-                    Hash = ByteString.CopyFrom(ToArray(block.Hash)),
-                });
-            }
-
-            entries.Add(proto);
+            AddEntry(entries, ToWireEntry(file), ref degraded);
         }
 
-        var batchCount = Math.Max(1, (entries.Count + MaxEntriesPerBatch - 1) / MaxEntriesPerBatch);
+        if (degraded > 0)
+        {
+            // 不静默：对端只会看到这些条目 Invalid（当成"暂时给不了数据"），
+            // 根因（单条块表超过预算）只有这里能解释。
+            Console.Error.WriteLine(
+                $"索引：{degraded} 个条目单条超过 {MaxIndexBatchBytes} B，已降级为\"无块表 + Invalid\"");
+        }
+
+        var sizes = new int[entries.Count];
+        for (var i = 0; i < entries.Count; i++)
+        {
+            sizes[i] = entries[i].Size;
+        }
+
+        var spans = PlanBatches(sizes, MaxIndexBatchBytes, MaxEntriesPerBatch);
         var indexId = ByteString.CopyFrom(snapshot.FolderId.Length == 0 ? [] : System.Text.Encoding.UTF8.GetBytes(snapshot.FolderId));
 
-        for (var batch = 0; batch < batchCount; batch++)
+        for (var batch = 0; batch < spans.Count; batch++)
         {
+            var (from, count) = spans[batch];
             var message = new IndexMessage
             {
                 Folder = snapshot.FolderId,
                 IndexId = indexId,
                 Full = true,
                 Batch = (uint)batch,
-                BatchCount = (uint)batchCount,
+                BatchCount = (uint)spans.Count,
             };
 
-            var from = batch * MaxEntriesPerBatch;
-            var to = Math.Min(entries.Count, from + MaxEntriesPerBatch);
-            for (var i = from; i < to; i++)
+            for (var i = from; i < from + count; i++)
             {
-                message.Entries.Add(entries[i]);
+                message.Entries.Add(entries[i].Entry);
             }
 
             if (!await connection.SendAsync(message, ct).ConfigureAwait(false))
@@ -1025,7 +1016,111 @@ internal static class PeerCommand
             }
         }
 
-        return batchCount;
+        return spans.Count;
+    }
+
+    /// <summary>
+    /// 把每条的字节数切成若干批：累计到 <paramref name="byteBudget"/>（或条数上限）就断开。
+    /// **空输入也返回一批**（<c>(0,0)</c>）：接收方按 <c>batch_count</c> 等齐，发 0 批会让它一直等。
+    /// </summary>
+    internal static List<(int From, int Count)> PlanBatches(IReadOnlyList<int> sizes, int byteBudget, int maxEntries)
+    {
+        ArgumentNullException.ThrowIfNull(sizes);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(byteBudget);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxEntries);
+
+        var spans = new List<(int From, int Count)>();
+        var from = 0;
+        var bytes = 0;
+        var count = 0;
+
+        for (var i = 0; i < sizes.Count; i++)
+        {
+            if (count > 0 && (bytes + sizes[i] > byteBudget || count >= maxEntries))
+            {
+                spans.Add((from, count));
+                from = i;
+                bytes = 0;
+                count = 0;
+            }
+
+            bytes += sizes[i];
+            count++;
+        }
+
+        spans.Add((from, count));
+        return spans;
+    }
+
+    /// <summary>
+    /// 加一条并量尺寸。单条超预算时**降级这一条**（摘块表 + 标 Invalid），而不是让它独占一批：
+    /// 独占一批仍然装不进帧，等于换一种方式拖垮整个索引。
+    /// </summary>
+    private static void AddEntry(List<(WireFileEntry Entry, int Size)> entries, WireFileEntry entry, ref int degraded)
+    {
+        var size = entry.CalculateSize();
+        if (size > MaxIndexBatchBytes)
+        {
+            ShrinkEntry(entry);
+            size = entry.CalculateSize();
+            degraded++;
+        }
+
+        entries.Add((entry, size));
+    }
+
+    /// <summary>摘掉块表并标 Invalid，让对端按"暂时给不了数据"处理。墓碑不动（它本来就没有块表）。</summary>
+    internal static void ShrinkEntry(WireFileEntry entry)
+    {
+        entry.Blocks.Clear();
+        if (!entry.Deleted)
+        {
+            entry.BlockSize = 0;
+            entry.Invalid = true;
+        }
+    }
+
+    private static WireFileEntry ToWireEntry(SnapshotDir dir) => new()
+    {
+        Path = dir.Path,
+        Type = EntryType.Directory,
+        Version = ByteString.CopyFrom(dir.Row.Version),
+        MtimeUtc = ToUnixSeconds(dir.Row.MtimeUtc),
+        MtimeNs = ToNanos(dir.Row.MtimeUtc),
+        BlockSize = (uint)Math.Max(0, dir.Row.BlockSize),
+        Deleted = dir.Row.Deleted,
+    };
+
+    private static WireFileEntry ToWireEntry(SnapshotFile file)
+    {
+        var proto = new WireFileEntry
+        {
+            Path = file.Path,
+            Type = EntryType.File,
+            Size = file.Row.Size,
+            Version = ByteString.CopyFrom(file.Row.Version),
+            MtimeUtc = ToUnixSeconds(file.Row.MtimeUtc),
+            MtimeNs = ToNanos(file.Row.MtimeUtc),
+
+            // 墓碑既没有块表也不"不可读"：把墓碑标成 Invalid 会让对端按"暂不可提供数据"处理，
+            // 于是删除被降级成 DEFER，永远走不到删除那一步。
+            Invalid = !file.Row.Deleted && (file.Map.IsMissing || file.Map.IsLocked),
+            BlockSize = file.Row.Deleted ? 0 : (uint)Math.Max(0, file.Map.CdcVersion),
+            FileId = file.Row.FsFileId is { Length: FsFileIdCodec.Size } raw ? FsFileIdCodec.Unpack(raw) : 0,
+            Deleted = file.Row.Deleted,
+        };
+
+        foreach (var block in file.Map.Blocks)
+        {
+            proto.Blocks.Add(new Block
+            {
+                Offset = block.Offset,
+                Size = block.Size,
+                Hash = ByteString.CopyFrom(ToArray(block.Hash)),
+            });
+        }
+
+        return proto;
     }
 
     private static LocalIndexView BuildLocalView(IndexSnapshot local)

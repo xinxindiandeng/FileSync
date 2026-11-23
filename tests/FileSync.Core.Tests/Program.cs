@@ -380,7 +380,17 @@ Check("4 MiB → 版本 2（64K/256K/1M）",
 Check("1 MiB 边界进入版本 2", CdcParams.ForFileSize(1L << 20).Version == 2);
 Check("8 MiB 边界进入版本 3", CdcParams.ForFileSize(8L << 20).Version == 3);
 Check("256 MiB 边界仍为版本 3", CdcParams.ForFileSize(256L << 20).Version == 3);
-Check("超过 256 MiB → 版本 4", CdcParams.ForFileSize((256L << 20) + 1).Version == 4);
+
+// 版本 4 → 5：第 4 档的 Max 从 16 MiB 降到 8 MiB。旧块表里可能有 16 MiB 的块，
+// 版本位不前进就会被当成"当前参数下的有效块表"继续使用，而那些块装不进帧。
+var tier4 = CdcParams.ForFileSize((256L << 20) + 1);
+Check("超过 256 MiB → 版本 5", tier4.Version == 5);
+
+// 结构性不变量：CDC 产出的最大块，必须能被 BlockPayload 接管（否则读块/收块时会越界）。
+Check("第 4 档 Max == BlockPayload.MaxBlockBytes", tier4.Max == BlockPayload.MaxBlockBytes);
+Check("任何档位的 Max 都不超过块上限", tier4.Max <= BlockPayload.MaxBlockBytes
+    && tier2.Max <= BlockPayload.MaxBlockBytes
+    && CdcParams.ForFileSize(200L << 20).Max <= BlockPayload.MaxBlockBytes);
 Throws<ArgumentOutOfRangeException>("负文件大小抛异常", () => CdcParams.ForFileSize(-1));
 
 var cdcData = MakeData(4 * 1024 * 1024, 42);

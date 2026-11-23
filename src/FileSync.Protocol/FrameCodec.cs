@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.IO.Pipelines;
+using FileSync.Core;
 
 namespace FileSync.Protocol;
 
@@ -16,8 +17,22 @@ public sealed class FrameWriter
 
     public const int HeaderSize = 16;
 
-    /// <summary>payload 上限 8 MiB（4 MiB 块 + protobuf 余量）。超限对端必须断开。</summary>
-    public const int MaxFrameBytes = 8 * 1024 * 1024;
+    /// <summary>
+    /// 块载荷之外的包装余量：protobuf 的 <c>request_id/status/current_version</c> 加起来不到 64 B，
+    /// 这里给 64 KiB，是为了让"块上限"成为唯一需要人判断的数字。
+    /// </summary>
+    public const int BlockEnvelopeBytes = 64 << 10;
+
+    /// <summary>
+    /// payload 上限 = 单块上限 + 包装余量。**由 <see cref="BlockPayload.MaxBlockBytes"/> 派生**，
+    /// 不另写一个字面量：块上限与帧上限曾经一个 16 MiB、一个 8 MiB，各自都"合理"，
+    /// 结果 >256 MiB 的文件必然产生发不出去的块。
+    ///
+    /// 改动这条会同时改变收发两侧的读缓冲大小（<c>PeerConnection</c> 按它 rent），
+    /// 所以只应在"块上限变了"时跟着变，不要为了装下别的东西（比如整批索引）调大它 ——
+    /// 那类问题该在发送侧按字节切批（见 <c>PeerCommand.SendIndexAsync</c>）。
+    /// </summary>
+    public const int MaxFrameBytes = BlockPayload.MaxBlockBytes + BlockEnvelopeBytes;
 
     /// <summary>
     /// 写一帧并 flush。<paramref name="payload"/> 超过 <see cref="MaxFrameBytes"/>

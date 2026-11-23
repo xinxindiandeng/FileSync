@@ -1,7 +1,12 @@
 using System.Diagnostics;
 using System.Text;
+using FileSync.Core;
 using FileSync.Ipc;
+using FileSync.Protocol;
+using FileSync.Protocol.Wire;
 using FileSync.Storage;
+using Google.Protobuf;
+using WireFileEntry = FileSync.Protocol.Wire.FileEntry;
 
 namespace FileSync.Host;
 
@@ -16,7 +21,7 @@ namespace FileSync.Host;
 internal static class HostSelfTest
 {
     /// <summary>期望覆盖的检查项数量；少于此数说明自检骨架被删过。</summary>
-    public const int MinimumChecks = 26;
+    public const int MinimumChecks = 33;
 
     public static async Task<bool> RunAsync(int injectFailure = 0)
     {
@@ -99,6 +104,49 @@ internal static class HostSelfTest
         }
 
         Check("帧：超限即拒绝", () => oversizedRejected);
+
+        // ───────── 索引切批：按字节，不按条数（P1-2）─────────
+        // 5000 个"各 64 块"的条目 ≈ 每个 1.2 KB（块表占大头）。按条数切（2 万条/批）
+        // 会拼出 20 多 MB 的单帧 —— 写泵拒收、连接被关。这里钉住"每批都落在字节预算内"。
+        const int batchBudget = 4 << 20;
+        var sampleEntry = SyntheticEntry(blocks: 64);
+        var sampleSize = sampleEntry.CalculateSize();
+
+        var sizes = new int[5_000];
+        Array.Fill(sizes, sampleSize);
+        var spans = PeerCommand.PlanBatches(sizes, batchBudget, 20_000);
+
+        var largest = 0;
+        foreach (var (from, count) in spans)
+        {
+            var sum = 0;
+            for (var i = from; i < from + count; i++)
+            {
+                sum += sizes[i];
+            }
+
+            largest = Math.Max(largest, sum);
+        }
+
+        Check("切批：每批字节数不超预算", () => largest <= batchBudget);
+        Check("切批：一条都不丢", () => spans.Sum(s => s.Count) == sizes.Length);
+        Check("切批：确实分成了多批（单批装不下）", () => spans.Count > 1);
+        Check("对照：按 2 万条切会超帧（修之前的行为）",
+            () => (long)sampleSize * 20_000 > FrameWriter.MaxFrameBytes);
+
+        var emptySpans = PeerCommand.PlanBatches([], batchBudget, 20_000);
+        Check("切批：空索引也发一批（否则接收方等不齐 batch_count）",
+            () => emptySpans.Count == 1 && emptySpans[0].From == 0 && emptySpans[0].Count == 0);
+
+        var tiny = new int[100];
+        Array.Fill(tiny, 1);
+        Check("切批：条数上限仍然生效（100 条 / 每批 30 → 4 批）",
+            () => PeerCommand.PlanBatches(tiny, batchBudget, 30).Count == 4);
+
+        var shrunk = SyntheticEntry(blocks: 64);
+        PeerCommand.ShrinkEntry(shrunk);
+        Check("单条超预算 → 摘块表 + 标 Invalid（不拖垮整批）",
+            () => shrunk.Blocks.Count == 0 && shrunk.Invalid && shrunk.BlockSize == 0);
 
         // ───────── HOST-M02：真实数据源（配置 + 索引，不碰演示数据）─────────
         // 用真实临时目录、真实文件：这条链路的价值在于"配置 → 磁盘 → 索引 → IPC DTO"，
@@ -446,5 +494,34 @@ internal static class HostSelfTest
             ? $"自检通过：{index} 项  checks={index} failed=0"
             : $"自检失败：{failed} 项未通过  checks={index} failed={failed}");
         return failed == 0;
+    }
+
+    /// <summary>
+    /// 造一个"大文件"的索引条目：<paramref name="blocks"/> 个 4 MiB 块。
+    /// 切批逻辑只关心字节数，所以不需要真的造 5000 个对象 —— 但每个块都是**真实**的
+    /// protobuf 字段，量出来的尺寸才是线上尺寸（自己估算就是 P1-2 的成因）。
+    /// </summary>
+    private static WireFileEntry SyntheticEntry(int blocks)
+    {
+        var entry = new WireFileEntry
+        {
+            Path = "media/2026/clip.mp4",
+            Type = EntryType.File,
+            Size = (long)blocks * (4 << 20),
+            Version = ByteString.CopyFrom(new byte[24]),
+            BlockSize = 3,
+        };
+
+        for (var i = 0; i < blocks; i++)
+        {
+            entry.Blocks.Add(new Block
+            {
+                Offset = (long)i * (4 << 20),
+                Size = 4 << 20,
+                Hash = ByteString.CopyFrom(new byte[32]),
+            });
+        }
+
+        return entry;
     }
 }

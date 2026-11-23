@@ -193,6 +193,39 @@ Throws<InvalidOperationException>(
         (FrameFlags)0x8000,
         default).AsTask().GetAwaiter().GetResult());
 
+// ── 结构性不变量：满块必须装得进一帧 ──
+// 这不是"再测一遍常数"，而是钉住那条曾经被漏掉的关系：块上限 16 MiB vs 帧上限 8 MiB
+// 让 >256 MiB 的文件必然传不完（P1-1）。序列化一个真实满块并真的写一帧，
+// 任何一侧再改动都会在这里立刻变红。
+Console.WriteLine("== 满块装帧 ==");
+var fullBlock = new BlockData
+{
+    Id = 1,
+    Data = ByteString.CopyFrom(new byte[FileSync.Core.BlockPayload.MaxBlockBytes]),
+    Status = 0,
+    LastOfFile = true,
+    CurrentVersion = ByteString.CopyFrom(new byte[24]),
+};
+var fullBlockBytes = fullBlock.ToByteArray();
+Check("满块序列化不超帧上限", fullBlockBytes.Length <= FrameWriter.MaxFrameBytes);
+
+// 管道必须给足暂停阈值：默认 64 KiB 时写 8 MiB 会等读者消费，测试自己把自己挂住。
+var fitPipe = new Pipe(new PipeOptions(
+    pauseWriterThreshold: 32 << 20,
+    resumeWriterThreshold: 16 << 20,
+    useSynchronizationContext: false));
+var fitWriteFailed = false;
+try
+{
+    await new FrameWriter().WriteAsync(fitPipe.Writer, FrameType.Response, fullBlockBytes, FrameFlags.None, default);
+}
+catch (InvalidOperationException)
+{
+    fitWriteFailed = true;
+}
+
+Check("满块能真的写进写泵（这正是 P1-1 断连的那一步）", !fitWriteFailed);
+
 Console.WriteLine("== 消息目录 ==");
 var knownTypes = new[]
 {

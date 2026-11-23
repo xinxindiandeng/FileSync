@@ -5,9 +5,10 @@
 #   bash tools/run-all.sh          # 全量（含 AOT 发布，约 1–2 分钟）
 #   bash tools/run-all.sh --fast   # 跳过 AOT 发布（改代码时用这个）
 #
-# 覆盖：构建、7 个自检程序、daemon --selftest、静态门禁、端到端传输/删除/冲突/方向模式、AOT 门禁。
+# 覆盖：构建、7 个自检程序、daemon --selftest、静态门禁、端到端传输/删除/冲突/方向模式、
+#       大文件（257/300 MiB，跨 CDC 第 4 档）、AOT 门禁。
 # 不覆盖：UI 的 AOT 发布（体积大、耗时长，单独由 tools/check-aot-ui.sh 跑）；
-#         跨机器网络（check-transfer/check-delete/check-conflict 走回环）；
+#         跨机器网络（check-transfer/check-delete/check-conflict/check-bigfile 走回环）；
 #         断点续传（STOR-M04/M07 的恢复路径未接）。
 #
 # 判定纪律：每个测试不只判退出码，还判 **PASS 条数下限**。
@@ -53,11 +54,11 @@ fi
 
 # name|dll|PASS 下限（下限 = 当前值留约 5% 余量；删减检查项必须有意为之并同步改这里）
 TESTS="
-Core|tests/FileSync.Core.Tests/bin/Debug/net11.0/FileSync.Core.Tests.dll|175
+Core|tests/FileSync.Core.Tests/bin/Debug/net11.0/FileSync.Core.Tests.dll|186
 Engine|tests/FileSync.Engine.Tests/bin/Debug/net11.0/FileSync.Engine.Tests.dll|145
 Integration|tests/FileSync.Integration.Tests/bin/Debug/net11.0/FileSync.Integration.Tests.dll|20
 FaultInjection|tests/FileSync.FaultInjection/bin/Debug/net11.0/FileSync.FaultInjection.dll|14
-Protocol|tests/FileSync.Protocol.Tests/bin/Debug/net11.0/FileSync.Protocol.Tests.dll|42
+Protocol|tests/FileSync.Protocol.Tests/bin/Debug/net11.0/FileSync.Protocol.Tests.dll|46
 Scanner|tests/FileSync.Scanner.Tests/bin/Debug/net11.0/FileSync.Scanner.Tests.dll|59
 Storage|tests/FileSync.Storage.Tests/bin/Debug/net11.0/FileSync.Storage.Tests.dll|170
 Transport|tests/FileSync.Transport.Tests/bin/Debug/net11.0/FileSync.Transport.Tests.dll|50
@@ -91,34 +92,52 @@ SELF_LOG="$ROOT/out/test-host-selftest.log"
 dotnet "src/FileSync.Host/bin/Debug/net11.0/FileSync.Host.dll" --selftest > "$SELF_LOG" 2>&1
 self_code=$?
 self_pass="$(grep -c '^PASS' "$SELF_LOG" || true)"
-if [ "$self_code" -eq 0 ] && [ "$self_pass" -ge 25 ]; then
+if [ "$self_code" -eq 0 ] && [ "$self_pass" -ge 33 ]; then
   ok "daemon --selftest：$self_pass 项通过"
 else
-  bad "daemon --selftest：exit=$self_code PASS=$self_pass（下限 25）" "$(grep '^FAIL' "$SELF_LOG" | head -2 | tr '\n' ' ')"
+  bad "daemon --selftest：exit=$self_code PASS=$self_pass（下限 33）" "$(grep '^FAIL' "$SELF_LOG" | head -2 | tr '\n' ' ')"
 fi
 
 # 静态门禁（依赖边/禁用 API/UI 令牌/异常冻结清单等 10 项）已收敛到 gate.ps1；
-# 行为级场景门禁（index/config/mode/transfer/delete/conflict）是 daemon 端到端断言，
+# 行为级场景门禁（index/config/mode/transfer/delete/conflict/bigfile）是 daemon 端到端断言，
 # 与 C# 自检互补，保留。pwsh 在本仓库为硬依赖（Windows 开发机默认可用）。
-if pwsh -NoProfile -File "$ROOT/tools/gates/gate.ps1" all > "$ROOT/out/gate-ps1.log" 2>&1; then
+#
+# ⚠ 路径必须自己转成 Windows 形态：本脚本开头设了 MSYS_NO_PATHCONV=1（否则 dotnet 会把 /g/...
+# 当成开关），代价是**传给原生程序时 /g/... 不再自动转换** —— pwsh 于是报"无法识别为脚本文件名"。
+# 用参数展开转，不用 sed（反斜杠在 sed 里是双重转义，已经踩过一次）。
+GATE_PS1="$ROOT/tools/gates/gate.ps1"
+if [[ "$GATE_PS1" =~ ^/([a-zA-Z])/(.*)$ ]]; then
+  GATE_PS1="${BASH_REMATCH[1]^^}:\\${BASH_REMATCH[2]}"
+  GATE_PS1="${GATE_PS1//\//\\}"
+fi
+
+if pwsh -NoProfile -File "$GATE_PS1" all > "$ROOT/out/gate-ps1.log" 2>&1; then
   ok "gate.ps1 静态门禁（10 项）"
 else
   bad "gate.ps1 静态门禁" "$(grep -E 'FAIL' "$ROOT/out/gate-ps1.log" | head -3 | tr '\n' ' ')"
 fi
 
-GATES="check-index check-config check-mode check-transfer check-delete check-conflict"
+GATES="check-index check-config check-mode check-transfer check-delete check-conflict check-bigfile"
 if [ "$FAST" -eq 0 ]; then
   GATES="$GATES check-aot"
 fi
 
 for gate in $GATES; do
   GLOG="$ROOT/out/gate-$gate.log"
-  if bash "$ROOT/tools/$gate.sh" > "$GLOG" 2>&1 && grep -q '^RESULT=PASS' "$GLOG"; then
+
+  # 大文件门禁在 fast 模式下用 257 MiB：刚好跨过 256 MiB（第 4 档）这道门槛，
+  # 仍然会让"块上限 vs 帧上限"这条不变量碰面，但省掉 40 MiB 的生成与传输。
+  GATE_ENV=""
+  if [ "$gate" = "check-bigfile" ] && [ "$FAST" -eq 1 ]; then
+    GATE_ENV="BIGFILE_MIB=257"
+  fi
+
+  if env $GATE_ENV bash "$ROOT/tools/$gate.sh" > "$GLOG" 2>&1 && grep -q '^RESULT=PASS' "$GLOG"; then
     ok "$gate"
   else
     bad "$gate" "$(grep -E '^  FAIL' "$GLOG" | head -3 | tr '\n' ' ')"
   fi
 done
 
-MIN_CHECKS="${MIN_CHECKS:-18}"
+MIN_CHECKS="${MIN_CHECKS:-19}"
 summary

@@ -25,8 +25,11 @@ public readonly record struct CdcParams(int Min, int Average, int Max, int Versi
             // 8–256 MiB：256K / 1M / 4M（默认档）
             <= 256L << 20 => new CdcParams(256 << 10, 1 << 20, 4 << 20, 3),
 
-            // > 256 MiB：1M / 4M / 16M，控制块数量
-            _ => new CdcParams(1 << 20, 4 << 20, 16 << 20, 4),
+            // > 256 MiB：1M / 4M / 8M，控制块数量。
+            // Max 必须 ≤ BlockPayload.MaxBlockBytes：块是要装进帧里的，超过就发不出去。
+            // Version 4 → 5 是因为 Max 从 16 MiB 降到 8 MiB —— 旧块表里可能有 16 MiB 的块，
+            // 版本位不前进的话它们会被当成"当前参数下的有效块表"继续使用。
+            _ => new CdcParams(1 << 20, 4 << 20, BlockPayload.MaxBlockBytes, 5),
         };
     }
 }
