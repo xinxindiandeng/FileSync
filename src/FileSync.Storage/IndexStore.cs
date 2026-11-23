@@ -121,7 +121,7 @@ public sealed partial class IndexStore : IDisposable
 public static class Migrator
 {
     /// <summary>本程序期望的库版本。加一版 = 加一个 <c>case</c> 和一个 <c>V*Schema</c> 常量。</summary>
-    public const int CurrentVersion = 5;
+    public const int CurrentVersion = 6;
 
     public static void Migrate(SqliteConnection connection)
     {
@@ -163,6 +163,7 @@ public static class Migrator
             3 => V3Schema,
             4 => V4Schema,
             5 => V5Schema,
+            6 => V6Schema,
             _ => throw new StorageException($"没有版本 {version} 的迁移步骤"),
         };
 
@@ -355,5 +356,24 @@ public static class Migrator
         UPDATE entry SET folder_id = t.folder_id
           FROM tree t
          WHERE entry.id = t.id AND entry.folder_id = '';
+        """;
+
+    /// <summary>
+    /// V6：冲突两侧证据。旧表只有路径与时间，UI 只能展示"哪里冲突了"，
+    /// 说不出"两边各是什么（设备/大小/时间/全文哈希）"。
+    ///
+    /// 哈希存 BLOB（32 字节）而不是 HEX 文本：HEX 翻倍占空间，且比较/展示都可在读取时再做。
+    /// <c>local_*</c> 是**改名前的败方**，<c>remote_*</c> 是**胜方**；不是"本地/远端"的字面方向，
+    /// 而是"被改名的一方/保留原名的一方"，两端读同一行时含义一致。
+    /// </summary>
+    private const string V6Schema = """
+        ALTER TABLE conflict ADD COLUMN local_device TEXT NOT NULL DEFAULT '';
+        ALTER TABLE conflict ADD COLUMN local_size INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE conflict ADD COLUMN local_mtime_utc INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE conflict ADD COLUMN local_hash BLOB;
+        ALTER TABLE conflict ADD COLUMN remote_device TEXT NOT NULL DEFAULT '';
+        ALTER TABLE conflict ADD COLUMN remote_size INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE conflict ADD COLUMN remote_mtime_utc INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE conflict ADD COLUMN remote_hash BLOB;
         """;
 }

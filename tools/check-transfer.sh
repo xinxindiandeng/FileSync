@@ -73,7 +73,8 @@ esac
 
 start_serve() {
   local log="$1" idfile="$2"
-  host --serve --folder tree --db "$DB_A" --config "$CFG_A" --port 0 \
+  # 直接后台化 dotnet：经 shell 函数后台化时 $! 是子 shell，kill/wait 都打不到 daemon。
+  dotnet "$DLL_REL" --serve --folder tree --db "$DB_A" --config "$CFG_A" --port 0 \
     --id-file "$(to_win "$idfile")" --once > "$log" 2>&1 &
   SERVE_PID=$!
 

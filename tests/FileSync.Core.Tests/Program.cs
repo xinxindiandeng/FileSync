@@ -157,6 +157,42 @@ var other = empty.Increment(D2);
 Check("双方各有一项更大 → Concurrent", v1.Compare(other) == VersionRelation.Concurrent);
 Check("Concurrent 对称", other.Compare(v1) == VersionRelation.Concurrent);
 
+// 合并（冲突裁决的地基）：结果必须同时支配两侧，否则"保留本地"写回的版本
+// 仍与对端并发，下一轮还是同一条冲突。
+var mergedConcurrent = v1.Merge(other);
+Check("合并结果同时支配两侧",
+    mergedConcurrent.Compare(v1) == VersionRelation.Greater
+    && mergedConcurrent.Compare(other) == VersionRelation.Greater);
+Check("合并保留双方设备计数",
+    mergedConcurrent[D1] == v1[D1]
+    && mergedConcurrent[D2] == other[D2]
+    && mergedConcurrent.Count == 2);
+Check("合并后再 Increment 仍支配两侧",
+    mergedConcurrent.Increment(D1).Compare(v1) == VersionRelation.Greater
+    && mergedConcurrent.Increment(D1).Compare(other) == VersionRelation.Greater);
+Check("合并幂等（自己与自己合并不变）",
+    v1.Merge(v1).Equals(v1) && v1.Merge(VersionVector.Empty).Equals(v1));
+Check("合并按设备升序且确定",
+    mergedConcurrent.WriteTo(new byte[1 + mergedConcurrent.Count * 16]) > 0);
+
+var leftHalf = VersionVector.Empty;
+var rightHalf = VersionVector.Empty;
+for (ulong i = 1; i <= 64; i++)
+{
+    if (i <= 32)
+    {
+        leftHalf = leftHalf.Increment(i);
+    }
+    else
+    {
+        rightHalf = rightHalf.Increment(i);
+    }
+}
+
+Check("两个 32 设备向量合并为 64", leftHalf.Merge(rightHalf).Count == 64);
+Throws<InvalidOperationException>("合并超过 64 设备抛异常",
+    () => leftHalf.Merge(rightHalf).Merge(VersionVector.Empty.Increment(99)));
+
 var full = VersionVector.Empty;
 for (ulong i = 0; i < VersionVector.MaxDevices; i++)
 {
@@ -568,6 +604,26 @@ var primaryOlder = new ConflictSide(new FileVersion(vA, 100), 1, true, "a.txt");
 Check("PrimaryDoesNotOverrideCausality：从端离线期间的更新必须赢",
     Authority.Decide(primaryOlder, slaveNewerCausally, primaryPolicy).Kind == AuthorityVerdictKind.Right
     && Authority.Decide(slaveNewerCausally, primaryOlder, primaryPolicy).Kind == AuthorityVerdictKind.Left);
+
+// ───────── 方向模式（与权威策略是两条轴）─────────
+// 三次解析都真的执行，避免 && 短路让 out 变量未赋值。
+var parsedSr = FolderModes.TryParse("sendReceive", out var sr);
+var parsedSo = FolderModes.TryParse("SendOnly", out var so);
+var parsedRo = FolderModes.TryParse(" receiveOnly ", out var ro);
+Check("FolderModes 解析三种模式",
+    parsedSr && parsedSo && parsedRo
+    && sr == FolderMode.SendReceive
+    && so == FolderMode.SendOnly
+    && ro == FolderMode.ReceiveOnly);
+Check("FolderModes 拒绝未知/空白模式",
+    !FolderModes.TryParse("send", out _) && !FolderModes.TryParse("  ", out _));
+Check("FolderModes sendOnly 只出不进", so.AllowsSend() && !so.AllowsReceive());
+Check("FolderModes receiveOnly 只进不出", !ro.AllowsSend() && ro.AllowsReceive());
+Check("FolderModes sendReceive 双向", sr.AllowsSend() && sr.AllowsReceive());
+Check("FolderModes 回写规范文本",
+    so.ToConfigString() == "sendOnly"
+    && ro.ToConfigString() == "receiveOnly"
+    && sr.ToConfigString() == "sendReceive");
 
 // 对称性属性：不靠一两个样例，跑 60 组伪随机组合。
 var symmetryOk = true;

@@ -88,16 +88,25 @@ public readonly record struct NeedTally(int All, int Partial, int None, int Conf
     public int Total => All + Partial + None + Conflict + Push + Deleted + Unreadable;
 }
 
+/// <summary>一个并发条目：对端文件 + 本地一侧的版本。冲突编排需要两者都在手上。</summary>
+public sealed record ConflictCandidate(RemoteFile File, LocalEntry Local);
+
 /// <summary>
 /// 选择结果：要传的条目 + 分类计数 + 要删的路径。
 /// <see cref="Deletions"/> 只包含 **<c>RemoteDeleted</c>** 的路径 —— 即"对端有墓碑、本地有内容且本地没有更新"。
 /// 本地墓碑压过远端内容（<c>DeletePropagate</c>）不进这里：那是"把删除推出去"，属于推送通路，
 /// 与"删本地"是两件不同的事，混在一个列表里迟早会把方向搞反。
+///
+/// <see cref="Conflicts"/> 是并发条目，**不进传送计划**：先由 <c>ConflictCoordinator</c> 把败方改名，
+/// 再由上层把胜方作为普通拉取项加入计划。混进 <see cref="Items"/> 会直接覆盖本地未同步的修改。
 /// </summary>
 public sealed record TransferSelection(IReadOnlyList<TransferItem> Items, NeedTally Tally)
 {
     /// <summary>本轮应删除的本地相对路径（升序）。</summary>
     public IReadOnlyList<string> Deletions { get; init; } = [];
+
+    /// <summary>本轮需要做冲突编排的条目。</summary>
+    public IReadOnlyList<ConflictCandidate> Conflicts { get; init; } = [];
 }
 
 /// <summary>
@@ -135,7 +144,17 @@ public static class TransferPlanner
         }
 
         var needs = NeedCalculator.CalculateAll(local, entries);
+
+        // CalculateAll 按路径排序后返回，不能按下标与 remote 对齐 —— 否则路径顺序一变就会把 A 的需求
+        // 用到 B 上（"冲突"被当成"整份拉取"，直接覆盖本地未同步的修改）。
+        var needsByPath = new Dictionary<string, Need>(needs.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var item in needs)
+        {
+            needsByPath[item.Path] = item.Need;
+        }
+
         var items = new List<TransferItem>();
+        var conflicts = new List<ConflictCandidate>();
         var deletions = new List<string>();
         var all = 0;
         var partial = 0;
@@ -145,16 +164,15 @@ public static class TransferPlanner
         var deleted = 0;
         var unreadable = 0;
 
-        for (var i = 0; i < remote.Count; i++)
+        foreach (var file in remote)
         {
-            var file = remote[i];
-            var need = i < needs.Count ? needs[i].Need : Need.None;
+            var need = needsByPath.TryGetValue(file.Path, out var found) ? found : Need.None;
 
             switch (need.Kind)
             {
                 case NeedKind.All:
                 case NeedKind.Partial:
-                    if (file.Blocks.Count == 0 && file.Size > 0)
+                    if (ToTransferItem(file) is not { } item)
                     {
                         // 对端索引里没有块表（它也没构建）：这一条无法用块请求表达。
                         // 计为 Unreadable 而不是"成功传了 0 字节"。
@@ -162,20 +180,7 @@ public static class TransferPlanner
                         continue;
                     }
 
-                    var wanted = new int[file.Blocks.Count];
-                    for (var b = 0; b < wanted.Length; b++)
-                    {
-                        wanted[b] = b;
-                    }
-
-                    items.Add(new TransferItem(
-                        file.Path,
-                        file.Size,
-                        file.MtimeUtcTicks,
-                        FileVersion.Encode(file.Entry.Version),
-                        file.Entry.Version,
-                        file.Blocks,
-                        wanted));
+                    items.Add(item);
 
                     if (need.Kind == NeedKind.All)
                     {
@@ -194,6 +199,11 @@ public static class TransferPlanner
 
                 case NeedKind.Conflict:
                     conflict++;
+                    if (local.Entries.TryGetValue(file.Path, out var mine))
+                    {
+                        conflicts.Add(new ConflictCandidate(file, mine));
+                    }
+
                     break;
 
                 case NeedKind.PushToPeer:
@@ -218,7 +228,37 @@ public static class TransferPlanner
             new NeedTally(all, partial, none, conflict, push, deleted, unreadable))
         {
             Deletions = deletions,
+            Conflicts = conflicts,
         };
+    }
+
+    /// <summary>
+    /// 把一条远端文件变成"整份拉取"的传输项。块表缺失（大小 &gt; 0 却没有块）返回 null：
+    /// 这种条目无法用块请求表达，硬发会变成"成功传了 0 字节"。
+    /// </summary>
+    public static TransferItem? ToTransferItem(RemoteFile file)
+    {
+        ArgumentNullException.ThrowIfNull(file);
+
+        if (file.Blocks.Count == 0 && file.Size > 0)
+        {
+            return null;
+        }
+
+        var wanted = new int[file.Blocks.Count];
+        for (var b = 0; b < wanted.Length; b++)
+        {
+            wanted[b] = b;
+        }
+
+        return new TransferItem(
+            file.Path,
+            file.Size,
+            file.MtimeUtcTicks,
+            FileVersion.Encode(file.Entry.Version),
+            file.Entry.Version,
+            file.Blocks,
+            wanted);
     }
 
     /// <summary>

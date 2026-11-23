@@ -976,13 +976,38 @@ Console.WriteLine("== 文件夹作用域（STOR-M11 / ADR-016）==");
         _ = await journal.EnqueueAsync(new JournalItem(0, "home", 3, JournalAction.Push, JournalState.Pending, 0, 0, null), default);
 
         var conflicts = new ConflictStore(store);
-        _ = await conflicts.RecordAsync("home", "a.txt", "a.sync-conflict-1.txt", 1_700_000_000_000, default);
+        _ = await conflicts.RecordAsync(
+            "home", "a.txt", "a.sync-conflict-1.txt", 1_700_000_000_000,
+            new ConflictSideRow("device-a", 10, 1_700_000_000_000, null),
+            new ConflictSideRow("device-b", 12, 1_700_000_000_500, null),
+            default);
 
         Check("待办按文件夹计数", await store.CountPendingJournalAsync("work", default) == 1
             && await store.CountPendingJournalAsync("home", default) == 2
             && await store.CountPendingJournalAsync(default) == 3);
         Check("冲突按文件夹计数", await store.CountUnresolvedConflictsAsync("work", default) == 0
             && await store.CountUnresolvedConflictsAsync("home", default) == 1);
+
+        // 证据字段随行存取：旧库没有这些列时是 0/空，新写入必须原样读回。
+        var localHash = Enumerable.Repeat((byte)0x11, 32).ToArray();
+        var remoteHash = Enumerable.Repeat((byte)0x22, 32).ToArray();
+        var evidenceId = await conflicts.RecordAsync(
+            "home", "b.txt", "b.sync-conflict-1.txt", 1_700_000_002_000,
+            new ConflictSideRow("device-local", 20, 1_700_000_001_000, localHash),
+            new ConflictSideRow("device-remote", 22, 1_700_000_002_000, remoteHash),
+            default);
+        var evidenceRow = await conflicts.GetAsync(evidenceId, default);
+        Check("冲突证据字段原样读回",
+            evidenceRow is not null
+            && evidenceRow.Local.Device == "device-local"
+            && evidenceRow.Local.Size == 20
+            && evidenceRow.Local.MtimeUtc == 1_700_000_001_000
+            && evidenceRow.Local.Hash is not null
+            && evidenceRow.Local.Hash.AsSpan().SequenceEqual(localHash)
+            && evidenceRow.Remote.Device == "device-remote"
+            && evidenceRow.Remote.Size == 22
+            && evidenceRow.Remote.Hash is not null
+            && evidenceRow.Remote.Hash.AsSpan().SequenceEqual(remoteHash));
     }
 
     // ---- 升级路径：把库退回"没有 folder_id 列"的 V4 形态，再让 Migrator 走一遍 ----
@@ -992,6 +1017,14 @@ Console.WriteLine("== 文件夹作用域（STOR-M11 / ADR-016）==");
         {
             "DROP INDEX ix_entry_folder",
             "ALTER TABLE entry DROP COLUMN folder_id",
+            "ALTER TABLE conflict DROP COLUMN local_device",
+            "ALTER TABLE conflict DROP COLUMN local_size",
+            "ALTER TABLE conflict DROP COLUMN local_mtime_utc",
+            "ALTER TABLE conflict DROP COLUMN local_hash",
+            "ALTER TABLE conflict DROP COLUMN remote_device",
+            "ALTER TABLE conflict DROP COLUMN remote_size",
+            "ALTER TABLE conflict DROP COLUMN remote_mtime_utc",
+            "ALTER TABLE conflict DROP COLUMN remote_hash",
             "PRAGMA user_version = 4",
         })
         {
@@ -1021,6 +1054,11 @@ Console.WriteLine("== 文件夹作用域（STOR-M11 / ADR-016）==");
             Convert.ToInt64(Scalar(store.Connection, "SELECT COUNT(*) FROM entry WHERE folder_id = ''")) == 1
             && Convert.ToInt64(Scalar(store.Connection, "SELECT COUNT(*) FROM entry WHERE id = " + workFileId + " AND folder_id = 'work'")) == 1
             && Convert.ToInt64(Scalar(store.Connection, "SELECT COUNT(*) FROM entry WHERE folder_id = 'home'")) == 2);
+        Check("V4 → V6：冲突证据列已补齐",
+            Convert.ToInt64(Scalar(store.Connection,
+                "SELECT COUNT(*) FROM pragma_table_info('conflict') " +
+                "WHERE name IN ('local_device','local_size','local_mtime_utc','local_hash'," +
+                "'remote_device','remote_size','remote_mtime_utc','remote_hash')")) == 8);
         Check("回填不猜孤儿行", Convert.ToInt64(
             Scalar(store.Connection, "SELECT COUNT(*) FROM entry WHERE id = 90001 AND folder_id = ''")) == 1);
         Check("回填后按文件夹统计恢复", (await store.GetStatsAsync("work", default)) is { Files: 2, TotalBytes: 120 });

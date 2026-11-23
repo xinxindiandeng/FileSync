@@ -12,11 +12,12 @@ public sealed record FolderStep(int Recovered, FolderStatus Status)
 /// ENGN-M01 协调器（骨架）。
 ///
 /// **本版只做两件事**：启动时恢复 journal、每拍读取状态。
-/// 它**故意不领取 journal 项**：领取会把状态置 <c>Inflight</c>，而执行者（M04 传输编排）
-/// 还不存在 —— 领了不做就是"制造需要重启才能恢复的假进行中"。宁可空转，也不制造悬挂状态。
+/// 它**不领取 journal 项**：journal 的领取/结算已由 <see cref="JournalScheduler"/> 承担；
+/// 本类保留给模拟器做"单步观察"（§9.4），不再作为 daemon 的驱动循环。
+/// 领了不执行就是"制造需要重启才能恢复的假进行中"，空转比悬挂好。
 ///
-/// 待 M04 落地后，<see cref="StepAsync"/> 的形状不变，只是中间多一段
-/// "claim → plan → execute → settle"；这正是把它抽成单独类型的原因。
+/// 待 M04 传输编排接入后台循环后，<see cref="StepAsync"/> 可作为
+/// "claim → plan → execute → settle" 的单步入口；这正是把它抽成单独类型的原因。
 /// </summary>
 public sealed class FolderReconciler(string folderId, JournalStore journal, StatusReader status)
 {

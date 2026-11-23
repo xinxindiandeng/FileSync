@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using System.Text;
 using FileSync.Ipc;
+using FileSync.Storage;
 
 namespace FileSync.Host;
 
@@ -14,7 +16,7 @@ namespace FileSync.Host;
 internal static class HostSelfTest
 {
     /// <summary>期望覆盖的检查项数量；少于此数说明自检骨架被删过。</summary>
-    public const int MinimumChecks = 18;
+    public const int MinimumChecks = 26;
 
     public static async Task<bool> RunAsync(int injectFailure = 0)
     {
@@ -98,38 +100,183 @@ internal static class HostSelfTest
 
         Check("帧：超限即拒绝", () => oversizedRejected);
 
-        var data = new DemoData();
-        Check("演示数据：有文件夹", () => data.Folders().Length > 0);
-        Check("演示数据：状态有版本号", () => !string.IsNullOrEmpty(data.Status().DaemonVersion));
+        // ───────── HOST-M02：真实数据源（配置 + 索引，不碰演示数据）─────────
+        // 用真实临时目录、真实文件：这条链路的价值在于"配置 → 磁盘 → 索引 → IPC DTO"，
+        // 用内存对象替代任何一段都会让自检退化成"方法能调用"。
+        var liveDir = Path.Join(Path.GetTempPath(), "fsync-live-" + Guid.NewGuid().ToString("N"));
+        var liveTree = Path.Join(liveDir, "tree");
+        var liveCfg = Path.Join(liveDir, "fsync.json");
+        var liveDb = Path.Join(liveDir, "index.db");
+        Directory.CreateDirectory(liveTree);
+        await File.WriteAllTextAsync(Path.Join(liveTree, "a.txt"), "hello");
 
-        Check("命令：暂停后状态变为已暂停", () =>
+        try
         {
-            var folder = data.Folders()[0];
-            var paused = data.Pause(folder.Id);
-            return paused.Ok && data.Folders().Any(f => f.Id == folder.Id && f.State == "paused");
-        });
+            var seed = await ConfigLoader.LoadAsync(liveCfg, CancellationToken.None);
+            seed = seed with
+            {
+                Folders = [new FolderSection { Id = "live", Label = "实时", Path = liveTree }],
+            };
+            await ConfigLoader.SaveAsync(seed, liveCfg, CancellationToken.None);
 
-        Check("命令：恢复后回到同步中", () =>
-        {
-            var folder = data.Folders()[0];
-            var resumed = data.Resume(folder.Id);
-            return resumed.Ok && data.Folders().Any(f => f.Id == folder.Id && f.State != "paused");
-        });
+            await using var live = await DaemonData.OpenAsync(liveCfg, liveDb, CancellationToken.None);
 
-        // 未知文件夹必须**抛错**，不能返回 Ok=false 就当作"已处理"：
-        // IPC 层把 Ok=false 映射成可展示的失败，把伪造成功映射成"什么都没发生"。
-        Check("未知文件夹：拒绝而不是伪造成功", () =>
+            await CheckAsync("实数据：扫描前 0 个文件", async () =>
+                (await live.FoldersAsync(CancellationToken.None))[0].Files == 0);
+
+            await CheckAsync("实数据：扫描后 1 个文件", async () =>
+            {
+                await live.ScanFolderNowAsync("live", CancellationToken.None);
+                var folder = (await live.FoldersAsync(CancellationToken.None))[0];
+                return folder.Files == 1 && folder.TotalBytes > 0;
+            });
+
+            await CheckAsync("实数据：状态有版本号且文件夹数为 1", async () =>
+            {
+                var status = await live.StatusAsync(CancellationToken.None);
+                return !string.IsNullOrEmpty(status.DaemonVersion) && status.Folders == 1;
+            });
+
+            await CheckAsync("命令：暂停后配置也已落盘", async () =>
+            {
+                await live.PauseAsync("live", CancellationToken.None);
+                var folder = (await live.FoldersAsync(CancellationToken.None))[0];
+                var reloaded = await ConfigLoader.LoadAsync(liveCfg, CancellationToken.None);
+                return folder.State == "paused" && reloaded.Folders[0].Paused;
+            });
+
+            await CheckAsync("命令：恢复后回到空闲", async () =>
+            {
+                await live.ResumeAsync("live", CancellationToken.None);
+                var folder = (await live.FoldersAsync(CancellationToken.None))[0];
+                return folder.State != "paused";
+            });
+
+            // ───────── 后台闭环：FSW → 去抖 → journal → 自动扫描 ─────────
+            // 判据是"文件到底有没有进索引"，所以每条都要真写文件、真等后台跑完，
+            // 再读回文件夹状态；只看事件日志等于相信自己的实现。
+            static async Task<bool> WaitForAsync(Func<Task<bool>> condition, TimeSpan timeout)
+            {
+                var watch = Stopwatch.StartNew();
+                while (watch.Elapsed < timeout)
+                {
+                    if (await condition().ConfigureAwait(false))
+                    {
+                        return true;
+                    }
+
+                    await Task.Delay(100).ConfigureAwait(false);
+                }
+
+                return await condition().ConfigureAwait(false);
+            }
+
+            live.StartBackground(CancellationToken.None);
+
+            await CheckAsync("后台：启动即自动核对一次", async () =>
+                await WaitForAsync(async () =>
+                {
+                    var folder = (await live.FoldersAsync(CancellationToken.None))[0];
+                    return folder.Files == 1 && folder.Pending == 0;
+                }, TimeSpan.FromSeconds(10)));
+
+            await CheckAsync("后台：新文件数秒内自动进索引", async () =>
+            {
+                await File.WriteAllTextAsync(Path.Join(liveTree, "b.txt"), "watched");
+                return await WaitForAsync(async () =>
+                {
+                    var folder = (await live.FoldersAsync(CancellationToken.None))[0];
+                    return folder.Files == 2 && folder.Pending == 0;
+                }, TimeSpan.FromSeconds(10));
+            });
+
+            await CheckAsync("后台：暂停后新文件不进索引", async () =>
+            {
+                await live.PauseAsync("live", CancellationToken.None);
+                var idle = await WaitForAsync(async () =>
+                {
+                    var folder = (await live.FoldersAsync(CancellationToken.None))[0];
+                    return folder.State == "paused" && folder.Pending == 0;
+                }, TimeSpan.FromSeconds(5));
+                if (!idle)
+                {
+                    return false;
+                }
+
+                await File.WriteAllTextAsync(Path.Join(liveTree, "c.txt"), "while-paused");
+                await Task.Delay(1500);
+                var paused = (await live.FoldersAsync(CancellationToken.None))[0];
+                return paused.Files == 2;
+            });
+
+            await CheckAsync("后台：恢复后补上暂停期间的变更", async () =>
+            {
+                await live.ResumeAsync("live", CancellationToken.None);
+                return await WaitForAsync(async () =>
+                {
+                    var folder = (await live.FoldersAsync(CancellationToken.None))[0];
+                    return folder.Files == 3 && folder.Pending == 0;
+                }, TimeSpan.FromSeconds(10));
+            });
+
+            // 未知文件夹必须**抛错**，不能返回 Ok=false 就当作"已处理"：
+            // IPC 层把 Ok=false 映射成可展示的失败，把伪造成功映射成"什么都没发生"。
+            await CheckAsync("未知文件夹：拒绝而不是伪造成功", async () =>
+            {
+                try
+                {
+                    await live.PauseAsync("不存在的文件夹", CancellationToken.None);
+                    return false;
+                }
+                catch (IpcFaultException)
+                {
+                    return true;
+                }
+            });
+
+            await CheckAsync("冲突：两侧证据从索引读回 IPC", async () =>
+            {
+                using (var raw = IndexStore.Open(liveDb))
+                {
+                    var store = new ConflictStore(raw);
+                    _ = await store.RecordAsync(
+                        "live",
+                        "a.txt",
+                        "a.sync-conflict-test.txt",
+                        DateTimeOffset.Now.ToUnixTimeSeconds(),
+                        new ConflictSideRow(
+                            "dev-local", 5,
+                            new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc).Ticks,
+                            [0xAB]),
+                        new ConflictSideRow(
+                            "dev-remote", 7,
+                            new DateTime(2026, 1, 2, 0, 0, 0, DateTimeKind.Utc).Ticks,
+                            [0xCD]),
+                        CancellationToken.None);
+                }
+
+                var conflicts = await live.ConflictsAsync(CancellationToken.None);
+                return conflicts.Length == 1
+                       && conflicts[0].Local.Size == 5
+                       && conflicts[0].Remote.Size == 7
+                       && conflicts[0].Local.Hash == "ab"
+                       && conflicts[0].Remote.Hash == "cd"
+                       && conflicts[0].Local.Device == "dev-local"
+                       && conflicts[0].Remote.Device == "dev-remote"
+                       && !string.IsNullOrEmpty(conflicts[0].IfUnchanged);
+            });
+        }
+        finally
         {
             try
             {
-                _ = data.Pause("不存在的文件夹");
-                return false;
+                Directory.Delete(liveDir, recursive: true);
             }
-            catch (DemoException)
+            catch (IOException)
             {
-                return true;
+                // 句柄释放延迟；临时目录残留不影响结论。
             }
-        });
+        }
 
         // ───────── HOST-M03：配置 ─────────
         // 用真实临时目录、真实文件：配置这段的失败几乎都发生在 IO（原子替换、编码、路径解析），
@@ -176,6 +323,43 @@ internal static class HostSelfTest
             });
 
             Check("配置：原子保存不留 .tmp", () => !File.Exists(configPath + ".tmp"));
+
+            await CheckAsync("配置：mode 写法不规范 → 规范回写", async () =>
+            {
+                var current = await ConfigLoader.LoadAsync(configPath, CancellationToken.None);
+                await ConfigLoader.SaveAsync(
+                    current with
+                    {
+                        Folders = [new FolderSection { Id = "m", Label = "m", Path = configDir, Mode = "SendOnly" }],
+                    },
+                    configPath,
+                    CancellationToken.None);
+
+                var reloaded = await ConfigLoader.LoadAsync(configPath, CancellationToken.None);
+                return reloaded.Folders.Length == 1 && reloaded.Folders[0].Mode == "sendOnly";
+            });
+
+            await CheckAsync("配置：未知 mode → ConfigInvalid", async () =>
+            {
+                var current = await ConfigLoader.LoadAsync(configPath, CancellationToken.None);
+                await ConfigLoader.SaveAsync(
+                    current with
+                    {
+                        Folders = [new FolderSection { Id = "m", Label = "m", Path = configDir, Mode = "sendo" }],
+                    },
+                    configPath,
+                    CancellationToken.None);
+
+                try
+                {
+                    _ = await ConfigLoader.LoadAsync(configPath, CancellationToken.None);
+                    return false;
+                }
+                catch (ConfigException ex)
+                {
+                    return ex.Code == FileSync.Core.ErrorCode.ConfigInvalid && ex.Message.Contains("mode");
+                }
+            });
 
             await CheckAsync("配置：语法错 → ConfigException 带行号", async () =>
             {

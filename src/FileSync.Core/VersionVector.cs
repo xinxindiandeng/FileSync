@@ -81,6 +81,89 @@ public sealed class VersionVector : IEquatable<VersionVector>
     }
 
     /// <summary>
+    /// 合并两个向量（逐设备取最大计数）。冲突裁决用：合并结果同时支配双方，
+    /// 再 <see cref="Increment"/> 一次，才能让"保留本地"的版本压过对端的并发版本。
+    /// 只 <c>Increment</c> 不合并是不够的 —— 对方独有的设备计数会让关系仍是 Concurrent。
+    /// 计数为 0 的条目等价于"没有"，不保留。
+    /// </summary>
+    public VersionVector Merge(VersionVector other)
+    {
+        ArgumentNullException.ThrowIfNull(other);
+        if (ReferenceEquals(this, other))
+        {
+            return this;
+        }
+
+        var merged = new List<(ulong Device, ulong Counter)>(_entries.Length + other._entries.Length);
+        var i = 0;
+        var j = 0;
+
+        while (i < _entries.Length && j < other._entries.Length)
+        {
+            var a = _entries[i];
+            var b = other._entries[j];
+
+            if (a.Device == b.Device)
+            {
+                var counter = Math.Max(a.Counter, b.Counter);
+                if (counter > 0)
+                {
+                    merged.Add((a.Device, counter));
+                }
+
+                i++;
+                j++;
+            }
+            else if (a.Device < b.Device)
+            {
+                if (a.Counter > 0)
+                {
+                    merged.Add(a);
+                }
+
+                i++;
+            }
+            else
+            {
+                if (b.Counter > 0)
+                {
+                    merged.Add(b);
+                }
+
+                j++;
+            }
+        }
+
+        while (i < _entries.Length)
+        {
+            if (_entries[i].Counter > 0)
+            {
+                merged.Add(_entries[i]);
+            }
+
+            i++;
+        }
+
+        while (j < other._entries.Length)
+        {
+            if (other._entries[j].Counter > 0)
+            {
+                merged.Add(other._entries[j]);
+            }
+
+            j++;
+        }
+
+        if (merged.Count > MaxDevices)
+        {
+            throw new InvalidOperationException(
+                $"合并后版本向量有 {merged.Count} 个设备，超过上限 {MaxDevices}；应退化为按 mtime+device 裁决");
+        }
+
+        return new VersionVector(merged.ToArray());
+    }
+
+    /// <summary>
     /// 按文档契约比较：全等 → Equal；一方处处不小于且至少一处更大 → Greater/Less；
     /// 双方各有一处更大 → Concurrent。
     /// </summary>

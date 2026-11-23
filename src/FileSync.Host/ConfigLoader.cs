@@ -282,7 +282,19 @@ public static class ConfigLoader
                 throw new ConfigException($"同步根 {folder.Id} 的 path 必须是绝对路径：{folder.Path}", ErrorCode.ConfigInvalid);
             }
 
-            folders[i] = folder with { Path = Path.GetFullPath(folder.Path) };
+            // mode 是用户手写的方向开关。未知值必须在这里判死：静默退回 sendReceive
+            // 会让"我以为只收不发"变成"双向都开"，这是安全语义，不能猜。
+            // 显式写 null/空白视为未配置（老配置没有这个字段），按默认双向处理。
+            var modeText = string.IsNullOrWhiteSpace(folder.Mode) ? "sendReceive" : folder.Mode;
+            if (!FolderModes.TryParse(modeText, out var mode))
+            {
+                throw new ConfigException(
+                    $"同步根 {folder.Id} 的 mode 非法：{PathGuard.SanitizeForLog(folder.Mode)}" +
+                    "（可选 sendReceive / sendOnly / receiveOnly）",
+                    ErrorCode.ConfigInvalid);
+            }
+
+            folders[i] = folder with { Path = Path.GetFullPath(folder.Path), Mode = mode.ToConfigString() };
         }
 
         foreach (var peer in peers)

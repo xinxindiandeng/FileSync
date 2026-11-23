@@ -1,0 +1,1148 @@
+using FileSync.Core;
+using FileSync.Engine;
+using FileSync.Ipc;
+using FileSync.Scanner;
+using FileSync.Storage;
+
+namespace FileSync.Host;
+
+/// <summary>
+/// daemon 的真实数据源（HOST-M02）：配置 + 索引库，而不是硬编码的演示对象。
+///
+/// 它回答的问题只有两类：
+///   1. 现在磁盘上有什么（文件夹、文件数、失败项、冲突及两侧证据）；
+///   2. 用户刚点的那一下做了什么（暂停/恢复/重扫/裁决/设置）。
+///
+/// **不伪造的东西**：传输速率、今日流量、对端握手延迟、事件历史。
+/// 这些在当前实现里没有真实来源，硬填 0 或假数字比留空更糟 —— UI 会以为"同步在跑"。
+/// 事件只保留本进程生命周期内的环形缓冲，重启即空；这是诚实边界，不是遗漏。
+///
+/// 单连接约束：所有索引读写都经 <c>_dbGate</c> 串行化。重扫另开一条连接
+/// （与 CLI 的行为一致），否则一次全量扫描会把状态查询堵在门外几十秒。
+/// </summary>
+public sealed class DaemonData : IAsyncDisposable
+{
+    private const string DaemonVersion = "0.1.0-demo";
+
+    private readonly IndexStore _store;
+    private readonly FolderStore _folders;
+    private readonly ConflictStore _conflicts;
+    private readonly FailureStore _failures;
+    private readonly SemaphoreSlim _dbGate = new(1, 1);
+    private readonly SemaphoreSlim _configGate = new(1, 1);
+    private readonly object _eventGate = new();
+    private readonly object _stateGate = new();
+    private readonly List<EventDto> _events = [];
+    private readonly List<EventDto> _pendingEvents = [];
+    private readonly HashSet<string> _scanning = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, FolderWatch> _watches = new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim _workSignal = new(0, int.MaxValue);
+    private readonly string _configPath;
+    private readonly string _dbPath;
+    private readonly ulong _deviceShort;
+    private readonly DateTimeOffset _startedAt = DateTimeOffset.Now;
+    private AppConfig _config;
+    private long _seq;
+    private string? _conflictSignature;
+    private JournalScheduler? _scheduler;
+    private CancellationTokenSource? _backgroundCts;
+    private Task? _backgroundTask;
+    private bool _disposed;
+
+    private DaemonData(
+        AppConfig config,
+        string configPath,
+        string dbPath,
+        IndexStore store,
+        ulong deviceShort)
+    {
+        _config = config;
+        _configPath = configPath;
+        _dbPath = dbPath;
+        _store = store;
+        _deviceShort = deviceShort;
+        _folders = new FolderStore(store);
+        _conflicts = new ConflictStore(store);
+        _failures = new FailureStore(store);
+
+        AddEvent("info", "daemon", $"服务已启动，索引库 {dbPath}");
+    }
+
+    public string DbPath => _dbPath;
+
+    public string ConfigPath => _configPath;
+
+    /// <summary>打开配置与索引。配置缺失时按 HOST-M03 生成默认并落盘。</summary>
+    public static async ValueTask<DaemonData> OpenAsync(
+        string? configPath,
+        string? dbPath,
+        CancellationToken ct)
+    {
+        var path = string.IsNullOrWhiteSpace(configPath) ? ConfigLoader.DefaultPath : configPath;
+        var config = await ConfigLoader.LoadAsync(path, ct).ConfigureAwait(false);
+        var db = string.IsNullOrWhiteSpace(dbPath)
+            ? ConfigLoader.ResolveDbPath(config, path)
+            : Path.GetFullPath(dbPath);
+
+        var directory = Path.GetDirectoryName(db);
+        if (!string.IsNullOrEmpty(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        var store = IndexStore.Open(db);
+        try
+        {
+            store.Migrate();
+        }
+        catch
+        {
+            store.Dispose();
+            throw;
+        }
+
+        var shortId = DeviceId.TryParse(config.Device.Id, out var identity) ? identity.Short : 1;
+        return new DaemonData(config, path, db, store, shortId);
+    }
+
+    /// <summary>全局单调序号。事件与推送共用，客户端才能统一去重。</summary>
+    public long NextSeq() => Interlocked.Increment(ref _seq);
+
+    /// <summary>状态与文件夹列表一起取：两者共享同一轮查询，避免每秒重复读库。</summary>
+    public async ValueTask<DaemonSnapshot> SnapshotAsync(CancellationToken ct)
+    {
+        var config = _config;
+        await _dbGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var list = new List<FolderDto>(config.Folders.Length);
+            var pending = 0;
+            var conflicts = 0;
+            var failed = 0;
+
+            foreach (var folder in config.Folders)
+            {
+                var item = await LoadFolderAsync(folder, ct).ConfigureAwait(false);
+                list.Add(item.Dto);
+                pending += item.Pending;
+                conflicts += item.Conflicts;
+                failed += item.Dto.Failures;
+            }
+
+            var status = new StatusDto(
+                DaemonVersion,
+                (int)(DateTimeOffset.Now - _startedAt).TotalSeconds,
+                "running",
+                config.Folders.Length,
+                pending,
+                0,
+                conflicts,
+                failed,
+                0);
+
+            return new DaemonSnapshot(status, [.. list]);
+        }
+        finally
+        {
+            _dbGate.Release();
+        }
+    }
+
+    public async ValueTask<StatusDto> StatusAsync(CancellationToken ct) =>
+        (await SnapshotAsync(ct).ConfigureAwait(false)).Status;
+
+    public async ValueTask<FolderDto[]> FoldersAsync(CancellationToken ct) =>
+        (await SnapshotAsync(ct).ConfigureAwait(false)).Folders;
+
+    public async ValueTask<FolderDetailDto> FolderAsync(string id, CancellationToken ct)
+    {
+        var folder = FindFolder(id);
+        await _dbGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var item = await LoadFolderAsync(folder, ct).ConfigureAwait(false);
+            return new FolderDetailDto(item.Dto, Unreadable: item.Failures.Pending,
+                Quarantined: item.Failures.Quarantined, Skipped: item.Failures.Skipped);
+        }
+        finally
+        {
+            _dbGate.Release();
+        }
+    }
+
+    public async ValueTask<PageDto<FailureDto>> FailuresAsync(string id, CancellationToken ct)
+    {
+        var folder = FindFolder(id);
+        await _dbGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var rows = await _failures
+                .ListAsync(folder.Id, state: null, limit: 200, ct)
+                .ConfigureAwait(false);
+            var items = rows.Select(ToFailure).ToArray();
+            return new PageDto<FailureDto>(items, null);
+        }
+        finally
+        {
+            _dbGate.Release();
+        }
+    }
+
+    /// <summary>暂停只影响调度：配置与索引各写一次，UI 立刻能看到，重启后仍然生效。</summary>
+    public async ValueTask<CommandResultDto> PauseAsync(string id, CancellationToken ct)
+    {
+        var folder = FindFolder(id);
+        await SetPausedAsync(folder.Id, paused: true, ct).ConfigureAwait(false);
+        StopWatch(folder.Id);
+        AddEvent("info", folder.Label, "已暂停同步");
+        return new CommandResultDto(true, "已暂停");
+    }
+
+    public async ValueTask<CommandResultDto> ResumeAsync(string id, CancellationToken ct)
+    {
+        var folder = FindFolder(id);
+        await SetPausedAsync(folder.Id, paused: false, ct).ConfigureAwait(false);
+        StartWatch(folder, CurrentBackgroundToken());
+        RequestScan(folder.Id);
+        AddEvent("info", folder.Label, "已恢复同步");
+        return new CommandResultDto(true, "已恢复");
+    }
+
+    /// <summary>
+    /// 触发一次全量扫描。**立刻返回**：扫描在独立连接上进行，进度查询不被它堵住。
+    /// 命令只表示"已受理"，完成后由事件与下一次状态推送体现。
+    /// </summary>
+    public ValueTask<CommandResultDto> RescanAsync(string id, CancellationToken ct)
+    {
+        var folder = FindFolder(id);
+        if (!TryBeginScan(folder.Id))
+        {
+            return ValueTask.FromResult(new CommandResultDto(false, "该文件夹正在扫描"));
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var added = await ScanFolderNowAsync(folder.Id, CancellationToken.None).ConfigureAwait(false);
+                AddEvent("info", folder.Label, $"扫描完成，新增或更新 {added} 个条目");
+            }
+            catch (Exception ex) when (ex is StorageException or IOException or UnauthorizedAccessException)
+            {
+                AddEvent("error", folder.Label, $"扫描失败：{ex.Message}", "FS-1001");
+            }
+            finally
+            {
+                EndScan(folder.Id);
+            }
+        });
+
+        return ValueTask.FromResult(new CommandResultDto(true, "已开始扫描"));
+    }
+
+    /// <summary>
+    /// 同步扫完一个文件夹并返回落库新增数。自检用它把"配置 → 磁盘 → 索引"走成一条真链路，
+    /// 也给后台重扫复用；不写控制台，daemon 的 stdout 只属于生命周期日志。
+    /// </summary>
+    public async ValueTask<long> ScanFolderNowAsync(string id, CancellationToken ct)
+    {
+        var folder = FindFolder(id);
+        if (!Directory.Exists(folder.Path))
+        {
+            throw new StorageException($"目录不存在：{PathGuard.SanitizeForLog(folder.Path)}");
+        }
+
+        // 独立连接：与 CLI 的 --scan 同一行为，避免长扫描占住 daemon 的读连接。
+        using var store = IndexStore.Open(_dbPath);
+        store.Migrate();
+
+        var folders = new FolderStore(store);
+        var row = await folders
+            .UpsertAsync(folder.Id, Label(folder), folder.Path, type: 0, blockPolicy: 0, ct)
+            .ConfigureAwait(false);
+
+        var writer = new EntryBatchWriter(store, row.Id);
+        var ingestor = new ScanIngestor(store, writer, row.RootEntryId, _deviceShort);
+        var summary = await new FullScanner().ScanAsync(folder.Path, ingestor, ct).ConfigureAwait(false);
+        await writer.FlushAsync(ct).ConfigureAwait(false);
+
+        return ingestor.Stats.Added + ingestor.Stats.Updated + ingestor.Stats.Moved;
+    }
+
+    public async ValueTask<ConflictDto[]> ConflictsAsync(CancellationToken ct)
+    {
+        var config = _config;
+        await _dbGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var rows = await _conflicts.ListAsync(null, includeResolved: false, ct).ConfigureAwait(false);
+            return rows.Select(row => ToConflict(row, config)).ToArray();
+        }
+        finally
+        {
+            _dbGate.Release();
+        }
+    }
+
+    public async ValueTask<ConflictExplainDto> ExplainAsync(string id, CancellationToken ct)
+    {
+        if (!long.TryParse(id, out var conflictId) || conflictId <= 0)
+        {
+            throw new IpcFaultException("FS-4004", $"冲突 id 不合法：{id}");
+        }
+
+        var config = _config;
+        await _dbGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var row = await _conflicts.GetAsync(conflictId, ct).ConfigureAwait(false)
+                      ?? throw new IpcFaultException("FS-5001", "冲突不存在或已被处理");
+            var dto = ToConflict(row, config);
+            return new ConflictExplainDto(dto.Local, dto.Remote, dto.Reason, dto.Suggestion);
+        }
+        finally
+        {
+            _dbGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// 裁决冲突。磁盘动作全部交给 <see cref="ConflictCommands"/>：
+    /// 这里只做乐观并发校验（IfUnchanged）与结果播报。
+    /// </summary>
+    public async ValueTask<CommandResultDto> ResolveConflictAsync(
+        ConflictResolveDto request,
+        CancellationToken ct)
+    {
+        if (!long.TryParse(request.Id, out var conflictId) || conflictId <= 0)
+        {
+            return new CommandResultDto(false, "冲突 id 不合法");
+        }
+
+        var choice = request.Keep.ToLowerInvariant() switch
+        {
+            "local" => ConflictChoice.KeepLocal,
+            "remote" => ConflictChoice.KeepRemote,
+            "both" => ConflictChoice.KeepBoth,
+            _ => (ConflictChoice?)null,
+        };
+        if (choice is null)
+        {
+            return new CommandResultDto(false, "未知的裁决选项");
+        }
+
+        await _dbGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var row = await _conflicts.GetAsync(conflictId, ct).ConfigureAwait(false);
+            if (row is null || row.Resolved)
+            {
+                return new CommandResultDto(false, "冲突不存在或已裁决（状态已变，请刷新）");
+            }
+
+            if (!string.Equals(Token(row), request.IfUnchanged, StringComparison.Ordinal))
+            {
+                return new CommandResultDto(false, "冲突状态已变化，请刷新后重试");
+            }
+
+            var commands = new ConflictCommands(_store, _deviceShort);
+            var resolved = await commands.ResolveAsync(conflictId, choice.Value, ct).ConfigureAwait(false);
+            if (!resolved)
+            {
+                return new CommandResultDto(false, "文件缺失或状态已变，请刷新后重试");
+            }
+
+            AddEvent("info", "conflicts", $"冲突已裁决：{row.Path}（{choice.Value}）");
+            return new CommandResultDto(true, "已提交裁决");
+        }
+        finally
+        {
+            _dbGate.Release();
+        }
+    }
+
+    public PeerDto[] Peers()
+    {
+        var config = _config;
+        return config.Peers
+            .OrderBy(p => p.Name, StringComparer.Ordinal)
+            .Select(p => new PeerDto(
+                p.DeviceId,
+                string.IsNullOrWhiteSpace(p.Name) ? p.DeviceId : p.Name,
+                "offline",
+                string.IsNullOrWhiteSpace(p.Address) ? "—" : p.Address,
+                0,
+                0,
+                "—",
+                DateTimeOffset.MinValue))
+            .ToArray();
+    }
+
+    public async ValueTask<CommandResultDto> AddPeerAsync(PeerAddDto request, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(request.DeviceId) || string.IsNullOrWhiteSpace(request.Fingerprint))
+        {
+            return new CommandResultDto(false, "设备 ID 与指纹不能为空");
+        }
+
+        await UpdateConfigAsync(
+            cfg => cfg with
+            {
+                Peers = [.. cfg.Peers.Where(p => p.DeviceId != request.DeviceId),
+                    new PeerSection
+                    {
+                        DeviceId = request.DeviceId,
+                        Name = request.DeviceId,
+                        Address = request.Address ?? string.Empty,
+                        Fingerprint = request.Fingerprint,
+                    }],
+            },
+            ct).ConfigureAwait(false);
+
+        AddEvent("info", "peers", $"已添加设备 {request.DeviceId}，等待首次握手");
+        return new CommandResultDto(true, "设备已添加");
+    }
+
+    public async ValueTask<CommandResultDto> RemovePeerAsync(PeerRemoveDto request, CancellationToken ct)
+    {
+        if (_config.Peers.All(p => p.DeviceId != request.DeviceId))
+        {
+            return new CommandResultDto(false, "设备不存在");
+        }
+
+        await UpdateConfigAsync(
+            cfg => cfg with { Peers = cfg.Peers.Where(p => p.DeviceId != request.DeviceId).ToArray() },
+            ct).ConfigureAwait(false);
+
+        AddEvent("warning", "peers", $"已移除设备 {request.DeviceId}");
+        return new CommandResultDto(true, "设备已移除");
+    }
+
+    public PageDto<EventDto> Events(EventQueryDto query)
+    {
+        lock (_eventGate)
+        {
+            var items = _events
+                .Where(e => query.Since is null || e.Seq > query.Since)
+                .Where(e => string.IsNullOrEmpty(query.Level) || e.Level == query.Level)
+                .Where(e => string.IsNullOrEmpty(query.FolderId) || e.Folder == query.FolderId)
+                .Take(Math.Clamp(query.Limit, 1, 500))
+                .ToArray();
+            return new PageDto<EventDto>(items, null);
+        }
+    }
+
+    public SettingsDto Settings()
+    {
+        var config = _config;
+        return new SettingsDto(
+            AutoStart: false,
+            CloseToTray: false,
+            Language: "zh-CN",
+            Theme: "system",
+            Accent: "blue",
+            Motion: "auto",
+            ListenPort: config.Server.Port,
+            LimitUpKbps: config.Limits.UpKbps,
+            LimitDownKbps: config.Limits.DownKbps,
+            IndexPath: _dbPath,
+            LogLevel: "info",
+            ConcurrentConnections: config.Limits.Connections,
+            Version: DaemonVersion);
+    }
+
+    /// <summary>
+    /// 只持久化 daemon 真正拥有的设置（端口/限速/并发/索引位置）。
+    /// 主题、语言、托盘行为属于 UI 状态（HOST-M03 明确不写进配置），这里回执成功但不落盘。
+    /// </summary>
+    public async ValueTask<SettingsUpdateResultDto> UpdateSettingsAsync(
+        SettingsPatchDto patch,
+        CancellationToken ct)
+    {
+        var old = _config;
+        var restart = false;
+
+        if (patch.ListenPort is int port && (port is < 1 or > 65535))
+        {
+            return new SettingsUpdateResultDto(false, false, "端口必须在 1–65535 之间");
+        }
+
+        if (patch.ConcurrentConnections is int connections && (connections is < 1 or > 64))
+        {
+            return new SettingsUpdateResultDto(false, false, "并发连接数必须在 1–64 之间");
+        }
+
+        var next = old with
+        {
+            Server = old.Server with { Port = patch.ListenPort ?? old.Server.Port },
+            Limits = old.Limits with
+            {
+                UpKbps = patch.LimitUpKbps ?? old.Limits.UpKbps,
+                DownKbps = patch.LimitDownKbps ?? old.Limits.DownKbps,
+                Connections = patch.ConcurrentConnections ?? old.Limits.Connections,
+            },
+            Index = string.IsNullOrWhiteSpace(patch.IndexPath)
+                ? old.Index
+                : old.Index with { File = patch.IndexPath },
+        };
+
+        restart = next.Server.Port != old.Server.Port
+                  || !string.Equals(next.Index.File, old.Index.File, StringComparison.Ordinal);
+
+        try
+        {
+            await UpdateConfigAsync(_ => next, ct).ConfigureAwait(false);
+        }
+        catch (ConfigException ex)
+        {
+            return new SettingsUpdateResultDto(false, false, ex.Message);
+        }
+
+        AddEvent("info", "settings", restart ? "设置已保存，部分设置需要重启服务" : "设置已保存");
+        return new SettingsUpdateResultDto(true, restart, restart ? "已保存，部分设置需要重启服务" : "已保存");
+    }
+
+    /// <summary>导出真实摘要。不是"假动作"：内容来自当前配置与索引。</summary>
+    public async ValueTask<DiagnosticsResultDto> ExportDiagnosticsAsync(CancellationToken ct)
+    {
+        var directory = Path.Join(Path.GetTempPath(), "fsync-diagnostics");
+        Directory.CreateDirectory(directory);
+        var path = Path.Join(directory, $"fsync-{DateTime.Now:yyyyMMdd-HHmmss}.txt");
+
+        var snapshot = await SnapshotAsync(ct).ConfigureAwait(false);
+        var lines = new List<string>
+        {
+            $"导出时间：{DateTimeOffset.Now:O}",
+            $"服务版本：{DaemonVersion}",
+            $"配置：{_configPath}",
+            $"索引库：{_dbPath}",
+            $"文件夹：{snapshot.Status.Folders}，冲突：{snapshot.Status.Conflicts}，失败项：{snapshot.Status.FailedItems}",
+            string.Empty,
+            "— 文件夹 —",
+        };
+        lines.AddRange(snapshot.Folders.Select(f =>
+            $"{f.Id} {f.Name} 文件 {f.Files} 字节 {f.TotalBytes} 待办 {f.Pending} 失败 {f.Failures} {f.State}"));
+
+        lock (_eventGate)
+        {
+            lines.Add(string.Empty);
+            lines.Add("— 最近事件（本进程）—");
+            lines.AddRange(_events.Select(e => $"{e.At:HH:mm:ss} [{e.Level}] {e.Folder} {e.Message}"));
+        }
+
+        await File.WriteAllLinesAsync(path, lines, ct).ConfigureAwait(false);
+        var info = new FileInfo(path);
+        AddEvent("info", "diagnostics", $"诊断包已导出：{path}");
+        return new DiagnosticsResultDto(path, info.Length);
+    }
+
+    /// <summary>每秒一次：只汇报"有没有新事件、冲突集合变没变"，不伪造进度。</summary>
+    public async ValueTask<TickResult> TickAsync(CancellationToken ct)
+    {
+        EventDto[] produced;
+        lock (_eventGate)
+        {
+            produced = [.. _pendingEvents];
+            _pendingEvents.Clear();
+        }
+
+        var config = _config;
+        await _dbGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var rows = await _conflicts.ListAsync(null, includeResolved: false, ct).ConfigureAwait(false);
+            var signature = string.Join('|', rows.Select(r => $"{r.Id}:{r.DetectedUtc}"));
+            var changed = !string.Equals(signature, _conflictSignature, StringComparison.Ordinal);
+            _conflictSignature = signature;
+
+            return new TickResult(
+                produced,
+                changed,
+                changed ? rows.Select(row => ToConflict(row, config)).ToArray() : []);
+        }
+        finally
+        {
+            _dbGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// 启动后台协调：本地变更（FSW）→ 去抖 → journal(Scan) → 扫描落库。
+    ///
+    /// 以**独立索引连接**跑 journal，避免后台写与 IPC 状态读抢同一条 SqliteConnection。
+    /// 只处理 Scan：Push/Pull 还没有执行器，领走不结算会制造悬挂的 Inflight。
+    /// 网络自动同步仍不在本方法内 —— 它需要先有对端地址/端口的确定契约。
+    /// </summary>
+    public void StartBackground(CancellationToken ct)
+    {
+        lock (_stateGate)
+        {
+            if (_disposed || _backgroundCts is not null)
+            {
+                return;
+            }
+
+            _backgroundCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var token = _backgroundCts.Token;
+            _backgroundTask = Task.Run(() => RunBackgroundAsync(token), CancellationToken.None);
+        }
+    }
+
+    private async Task RunBackgroundAsync(CancellationToken ct)
+    {
+        try
+        {
+            using var store = IndexStore.Open(_dbPath);
+            store.Migrate();
+
+            var scheduler = new JournalScheduler(new JournalStore(store));
+            lock (_stateGate)
+            {
+                _scheduler = scheduler;
+            }
+
+            var recovered = await scheduler.RecoverAsync(ct).ConfigureAwait(false);
+            if (recovered > 0)
+            {
+                AddEvent("warn", "daemon", $"恢复 {recovered} 条上次中断的任务");
+            }
+
+            // 启动即核对一次：离线期间的变更不会触发 FSW，但必须进索引。
+            foreach (var folder in _config.Folders)
+            {
+                if (ct.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                if (folder.Paused)
+                {
+                    continue;
+                }
+
+                StartWatch(folder, ct);
+                if (await scheduler.ScheduleScanAsync(folder.Id, ct).ConfigureAwait(false))
+                {
+                    _workSignal.Release();
+                }
+            }
+
+            while (!ct.IsCancellationRequested)
+            {
+                var items = await scheduler.ClaimScansAsync(4, ct).ConfigureAwait(false);
+                if (items.Count == 0)
+                {
+                    _ = await _workSignal.WaitAsync(TimeSpan.FromSeconds(1), ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                foreach (var item in items)
+                {
+                    if (ct.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    await ExecuteScanAsync(scheduler, item, ct).ConfigureAwait(false);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // 正常退出。
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"后台同步已停止：{ex}");
+            AddEvent("error", "daemon", $"后台同步已停止：{ex.Message}", "FS-1001");
+        }
+        finally
+        {
+            lock (_stateGate)
+            {
+                _scheduler = null;
+            }
+        }
+    }
+
+    private async ValueTask ExecuteScanAsync(
+        JournalScheduler scheduler,
+        JournalItem item,
+        CancellationToken ct)
+    {
+        var folder = _config.Folders.FirstOrDefault(f => f.Id == item.FolderId);
+        if (folder is null || folder.Paused)
+        {
+            await scheduler.SettleAsync(
+                item,
+                JournalState.Done,
+                folder is null ? "文件夹已移除" : "已暂停",
+                retryAfter: null,
+                CancellationToken.None).ConfigureAwait(false);
+            return;
+        }
+
+        if (!TryBeginScan(folder.Id))
+        {
+            // 手动重扫正在跑：把 journal 项退回 Pending 并短延后，不叠第二遍扫描。
+            await scheduler.SettleAsync(
+                item,
+                JournalState.Pending,
+                "已有扫描在进行",
+                TimeSpan.FromSeconds(1),
+                CancellationToken.None).ConfigureAwait(false);
+            return;
+        }
+
+        try
+        {
+            var changed = await ScanFolderNowAsync(folder.Id, ct).ConfigureAwait(false);
+            await scheduler.SettleAsync(
+                item,
+                JournalState.Done,
+                error: null,
+                retryAfter: null,
+                CancellationToken.None).ConfigureAwait(false);
+            AddEvent(
+                "info",
+                Label(folder),
+                changed > 0 ? $"自动扫描完成，更新 {changed} 个条目" : "自动扫描完成，无变化");
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is StorageException or IOException or UnauthorizedAccessException)
+        {
+            var delay = JournalScheduler.NextDelay(item.Attempts, TimeProvider.System);
+            await scheduler.SettleAsync(
+                item,
+                JournalState.Failed,
+                ex.Message,
+                delay,
+                CancellationToken.None).ConfigureAwait(false);
+            AddEvent("warn", Label(folder), $"自动扫描失败（第 {item.Attempts + 1} 次）：{ex.Message}", "FS-1001");
+        }
+        finally
+        {
+            EndScan(folder.Id);
+        }
+    }
+
+    private void StartWatch(FolderSection folder, CancellationToken token)
+    {
+        if (folder.Paused || !Directory.Exists(folder.Path))
+        {
+            return;
+        }
+
+        lock (_stateGate)
+        {
+            if (_backgroundCts is null || _scheduler is null || _watches.ContainsKey(folder.Id))
+            {
+                return;
+            }
+
+            var scheduler = _scheduler;
+            var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            var feed = new ChangeFeed();
+            var watcher = new FswWatcher();
+
+            try
+            {
+                var subscription = watcher.Start(
+                    folder.Path,
+                    e => feed.Push(e),
+                    ex => OnWatchError(folder.Id, ex));
+                var drain = Task.Run(
+                    () => DrainWatchAsync(folder, feed, scheduler, cts.Token),
+                    CancellationToken.None);
+                _watches[folder.Id] = new FolderWatch(subscription, cts, drain);
+                AddEvent("info", Label(folder), "已开始监视本地变更");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                watcher.Dispose();
+                cts.Cancel();
+                AddEvent("warn", Label(folder), $"无法监视本地变更：{ex.Message}", "FS-1001");
+            }
+        }
+    }
+
+    private async Task DrainWatchAsync(
+        FolderSection folder,
+        ChangeFeed feed,
+        JournalScheduler scheduler,
+        CancellationToken ct)
+    {
+        try
+        {
+            await foreach (var batch in feed.DrainAsync(ct).ConfigureAwait(false))
+            {
+                var scheduled = await scheduler.ScheduleScanAsync(folder.Id, ct).ConfigureAwait(false);
+                if (scheduled)
+                {
+                    _workSignal.Release();
+                    AddEvent("info", Label(folder), $"检测到 {batch.Count} 处变更，已安排核对");
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // 暂停或退出。
+        }
+        catch (Exception ex)
+        {
+            // drain 死掉后 feed 会一直涨到把 FSW 回调线程堵住；宁可停掉监听并留一次全量核对。
+            AddEvent("error", Label(folder), $"变更消费已停止：{ex.Message}", "FS-1001");
+            RequestScan(folder.Id);
+            StopWatch(folder.Id);
+        }
+    }
+
+    private void OnWatchError(string folderId, Exception ex)
+    {
+        var folder = _config.Folders.FirstOrDefault(f => f.Id == folderId);
+        AddEvent("warn", folder is null ? folderId : Label(folder), $"变更监听中断：{ex.Message}，安排全量核对");
+        RequestScan(folderId);
+    }
+
+    /// <summary>后台安排一次扫描。调用方不等待；失败必须变成事件，而不是吞进无人观察的 Task。</summary>
+    private void RequestScan(string folderId)
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                JournalScheduler? scheduler;
+                lock (_stateGate)
+                {
+                    scheduler = _scheduler;
+                }
+
+                if (scheduler is not null
+                    && await scheduler.ScheduleScanAsync(folderId, CancellationToken.None).ConfigureAwait(false))
+                {
+                    _workSignal.Release();
+                }
+            }
+            catch (Exception ex)
+            {
+                AddEvent("error", folderId, $"安排扫描失败：{ex.Message}", "FS-1001");
+            }
+        });
+    }
+
+    private void StopWatch(string folderId)
+    {
+        FolderWatch? watch;
+        lock (_stateGate)
+        {
+            _watches.TryGetValue(folderId, out watch);
+            _watches.Remove(folderId);
+        }
+
+        watch?.Dispose();
+    }
+
+    private CancellationToken CurrentBackgroundToken()
+    {
+        lock (_stateGate)
+        {
+            return _backgroundCts?.Token ?? CancellationToken.None;
+        }
+    }
+
+    private bool TryBeginScan(string folderId)
+    {
+        lock (_stateGate)
+        {
+            return _scanning.Add(folderId);
+        }
+    }
+
+    private void EndScan(string folderId)
+    {
+        lock (_stateGate)
+        {
+            _scanning.Remove(folderId);
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+
+        CancellationTokenSource? background;
+        Task? backgroundTask;
+        FolderWatch[] watches;
+        lock (_stateGate)
+        {
+            background = _backgroundCts;
+            backgroundTask = _backgroundTask;
+            watches = [.. _watches.Values];
+            _watches.Clear();
+            _scheduler = null;
+        }
+
+        background?.Cancel();
+        foreach (var watch in watches)
+        {
+            watch.Dispose();
+        }
+
+        if (backgroundTask is not null)
+        {
+            try
+            {
+                await backgroundTask.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                // 扫描可能在提交一个大批次；退出阶段不再等它。
+            }
+            catch (OperationCanceledException)
+            {
+                // 正常退出。
+            }
+        }
+
+        background?.Dispose();
+        _store.Dispose();
+        _dbGate.Dispose();
+        _configGate.Dispose();
+        _workSignal.Dispose();
+    }
+
+    // ───────────────────────── 内部 ─────────────────────────
+
+    private async ValueTask<FolderLoad> LoadFolderAsync(FolderSection folder, CancellationToken ct)
+    {
+        var stats = await _store.GetStatsAsync(folder.Id, ct).ConfigureAwait(false);
+        var pending = await _store.CountPendingJournalAsync(folder.Id, ct).ConfigureAwait(false);
+        var conflicts = await _store.CountUnresolvedConflictsAsync(folder.Id, ct).ConfigureAwait(false);
+        var failures = await _failures
+            .ListAsync(folder.Id, state: null, limit: 500, ct)
+            .ConfigureAwait(false);
+
+        var quarantined = failures.Count(f => f.State == FailureState.Quarantined);
+        var skipped = failures.Count(f => f.State == FailureState.Skipped);
+        var retryable = failures.Count(f => f.State == FailureState.Pending);
+
+        var state = folder.Paused
+            ? "paused"
+            : IsScanning(folder.Id) ? "syncing"
+            : quarantined > 0 ? "error"
+            : "idle";
+
+        var dto = new FolderDto(
+            folder.Id,
+            Label(folder),
+            folder.Path,
+            folder.Mode,
+            state,
+            stats.Files,
+            pending,
+            stats.Files,
+            failures.Count(f => f.State != FailureState.Resolved),
+            stats.TotalBytes,
+            stats.TotalBytes,
+            0,
+            DateTimeOffset.MinValue);
+
+        return new FolderLoad(dto, pending, conflicts, new FailureCounts(retryable, quarantined, skipped));
+    }
+
+    private async ValueTask SetPausedAsync(string id, bool paused, CancellationToken ct)
+    {
+        await UpdateConfigAsync(
+            cfg => cfg with
+            {
+                Folders = cfg.Folders.Select(f => f.Id == id ? f with { Paused = paused } : f).ToArray(),
+            },
+            ct).ConfigureAwait(false);
+
+        await _dbGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            _ = await _folders.SetPausedAsync(id, paused, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _dbGate.Release();
+        }
+    }
+
+    private async ValueTask UpdateConfigAsync(Func<AppConfig, AppConfig> change, CancellationToken ct)
+    {
+        await _configGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var next = change(_config);
+            await ConfigLoader.SaveAsync(next, _configPath, ct).ConfigureAwait(false);
+            _config = next;
+        }
+        finally
+        {
+            _configGate.Release();
+        }
+    }
+
+    private bool IsScanning(string folderId)
+    {
+        lock (_stateGate)
+        {
+            return _scanning.Contains(folderId);
+        }
+    }
+
+    private FolderSection FindFolder(string id)
+    {
+        var folder = _config.Folders.FirstOrDefault(f => f.Id == id);
+        return folder ?? throw new IpcFaultException("FS-4004", $"文件夹不存在：{id}");
+    }
+
+    private static string Label(FolderSection folder) =>
+        string.IsNullOrWhiteSpace(folder.Label)
+            ? Path.GetFileName(folder.Path.TrimEnd('\\', '/'))
+            : folder.Label;
+
+    private static FailureDto ToFailure(FailureView row) =>
+        new(
+            row.RelPath,
+            row.Phase.ToString().ToLowerInvariant(),
+            $"FS-{(int)row.Code}",
+            row.Detail ?? Errors.Describe(row.Code),
+            row.Attempts,
+            row.State.ToString().ToLowerInvariant());
+
+    private ConflictDto ToConflict(ConflictRow row, AppConfig config) =>
+        new(
+            row.Id.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            row.Path,
+            FromTicks(row.DetectedUtc),
+            ToSide(row.Local, config),
+            ToSide(row.Remote, config),
+            "两端都修改了同一文件，系统已保留两份",
+            "选择要沿用的版本：另一份会移入版本库，保留下来的那份继续同步",
+            Token(row));
+
+    private static ConflictSideDto ToSide(ConflictSideRow side, AppConfig config) =>
+        new(
+            DisplayDevice(side.Device, config),
+            FromTicks(side.MtimeUtc),
+            side.Size,
+            side.Hash is null ? string.Empty : Convert.ToHexString(side.Hash).ToLowerInvariant(),
+            CopyPath: null);
+
+    private static string DisplayDevice(string device, AppConfig config)
+    {
+        if (string.IsNullOrWhiteSpace(device))
+        {
+            return "未知设备";
+        }
+
+        if (string.Equals(device, config.Device.Id, StringComparison.Ordinal))
+        {
+            return string.IsNullOrWhiteSpace(config.Device.Name) ? "本机" : config.Device.Name;
+        }
+
+        var peer = config.Peers.FirstOrDefault(p => string.Equals(p.DeviceId, device, StringComparison.Ordinal));
+        if (peer is not null)
+        {
+            return string.IsNullOrWhiteSpace(peer.Name) ? Shorten(device) : peer.Name;
+        }
+
+        return Shorten(device);
+    }
+
+    private static string Shorten(string device) => device.Length <= 12 ? device : device[..8] + "…";
+
+    /// <summary>冲突的乐观并发令牌。内容不变即可重试；任何一侧被裁决后令牌随之失效。</summary>
+    private static string Token(ConflictRow row) =>
+        $"v1:{row.Id}:{row.DetectedUtc}";
+
+    private static DateTimeOffset FromTicks(long ticks)
+    {
+        if (ticks <= 0 || ticks > DateTime.MaxValue.Ticks)
+        {
+            return DateTimeOffset.MinValue;
+        }
+
+        return new DateTimeOffset(new DateTime(ticks, DateTimeKind.Utc));
+    }
+
+    private EventDto AddEvent(string level, string folder, string message, string? code = null)
+    {
+        var dto = new EventDto(NextSeq(), DateTimeOffset.Now, level, folder, message, code);
+        lock (_eventGate)
+        {
+            _events.Insert(0, dto);
+            if (_events.Count > 500)
+            {
+                _events.RemoveRange(500, _events.Count - 500);
+            }
+
+            _pendingEvents.Add(dto);
+            if (_pendingEvents.Count > 200)
+            {
+                _pendingEvents.RemoveRange(0, _pendingEvents.Count - 200);
+            }
+        }
+
+        return dto;
+    }
+
+    private readonly record struct FolderLoad(
+        FolderDto Dto,
+        int Pending,
+        int Conflicts,
+        FailureCounts Failures);
+
+    private sealed class FolderWatch(IDisposable subscription, CancellationTokenSource cts, Task drain) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            cts.Cancel();
+            subscription.Dispose();
+
+            // CTS 的释放放到 drain 结束之后：提前 Dispose 会让仍在退出的
+            // WaitAsync/Delay 抛 ObjectDisposedException，看起来像监听器自己坏了。
+            _ = drain.ContinueWith(
+                static (_, state) => ((CancellationTokenSource)state!).Dispose(),
+                cts,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+    }
+
+    private readonly record struct FailureCounts(int Pending, int Quarantined, int Skipped);
+
+    /// <summary>一次推送所需的全部状态。</summary>
+    public sealed record DaemonSnapshot(StatusDto Status, FolderDto[] Folders);
+
+    /// <summary>一次 tick 的推送素材。</summary>
+    public sealed record TickResult(
+        IReadOnlyList<EventDto> NewEvents,
+        bool ConflictsChanged,
+        ConflictDto[] Conflicts);
+}
+
+/// <summary>IPC 可展示的业务失败。与"未知异常"分开，前者带错误码。</summary>
+public sealed class IpcFaultException(string code, string message) : Exception(message)
+{
+    public string Code { get; } = code;
+}

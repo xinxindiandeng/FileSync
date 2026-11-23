@@ -1,5 +1,7 @@
+using FileSync.Core;
 using FileSync.Host;
 using FileSync.Ipc;
+using System.Diagnostics;
 
 // 演示 daemon 入口（HOST-M01：入口分派）。
 // 真实产品的 daemon 还会做 SCM 集成与日志落盘；这里保持最小。
@@ -57,12 +59,32 @@ if (args.Contains("--folders"))
     return await IndexerCommand.ListFoldersAsync(configPath, ArgValue(args, "--db"), json, CancellationToken.None);
 }
 
+// 冲突证据查询（只读）：未解决冲突 + 两侧设备/大小/时间/全文哈希。
+//   fsyncd --conflicts [--folder <id>] [--db] [--config] [--json]
+if (args.Contains("--conflicts"))
+{
+    return await IndexerCommand.ListConflictsAsync(
+        configPath, ArgValue(args, "--db"), ArgValue(args, "--folder"), json, CancellationToken.None);
+}
+
 // 真网络通路（离线命令，与互斥体无关）：
 //   被拉方：fsyncd --serve [--folder <id>|--path <目录>] [--port 22000] [--bind 127.0.0.1] [--id-file f] [--once]
 //   拉取方：fsyncd --pull <主机> --peer-id <Base32> --into <目录> [--port] [--folder] [--limit-kbps] [--json]
 if (args.Contains("--serve"))
 {
     var portText = ArgValue(args, "--port");
+
+    // 孤儿守护：UI（或其它启动方）崩溃后 daemon 不能永久留存。
+    // 给了 --parent-pid 就盯着父进程，父进程一死 serve 优雅退出。
+    var ct = CancellationToken.None;
+    var parentPidText = ArgValue(args, "--parent-pid");
+    if (int.TryParse(parentPidText, out var parentPid))
+    {
+        var orphanCts = new CancellationTokenSource();
+        _ = WatchParentAsync(parentPid, orphanCts);
+        ct = orphanCts.Token;
+    }
+
     return await PeerCommand.ServeAsync(
         new PeerServeRequest(
             ArgValue(args, "--db"),
@@ -73,7 +95,35 @@ if (args.Contains("--serve"))
             ArgValue(args, "--bind"),
             ArgValue(args, "--id-file"),
             args.Contains("--once")),
-        CancellationToken.None);
+        ct);
+}
+
+/// <summary>轮询父进程存活，死亡即触发退出信号。轮询 1s 粒度足够——UI 重启会重拉 daemon。</summary>
+static async Task WatchParentAsync(int pid, CancellationTokenSource orphanCts)
+{
+    while (true)
+    {
+        await Task.Delay(1000, orphanCts.Token).ConfigureAwait(false);
+        try
+        {
+            using var parent = Process.GetProcessById(pid);
+            if (parent.HasExited)
+            {
+                orphanCts.Cancel();
+                return;
+            }
+        }
+        catch (ArgumentException)
+        {
+            // 进程已不存在（GetProcessById 找不到）→ 父进程死了。
+            orphanCts.Cancel();
+            return;
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+    }
 }
 
 var pullHost = ArgValue(args, "--pull");
@@ -121,17 +171,72 @@ if (deletePath is not null)
         CancellationToken.None);
 }
 
-if (args.Length > 0)
+// 冲突裁决（离线命令，只走 CLI）：本地保留哪一份由用户明确选择。
+//   fsyncd --resolve-conflict <id> --choice local|remote|both [--db] [--config] [--json]
+var resolveText = ArgValue(args, "--resolve-conflict");
+if (resolveText is not null)
+{
+    if (!long.TryParse(resolveText, out var conflictId) || conflictId <= 0)
+    {
+        Console.Error.WriteLine($"冲突 id 必须是正整数：{resolveText}");
+        return 2;
+    }
+
+    var choice = ArgValue(args, "--choice");
+    if (choice is null)
+    {
+        Console.Error.WriteLine("--resolve-conflict 需要 --choice local|remote|both");
+        return 2;
+    }
+
+    return await PeerCommand.ResolveConflictAsync(
+        new PeerResolveRequest(conflictId, choice, ArgValue(args, "--db"), configPath, json),
+        CancellationToken.None);
+}
+
+// daemon 模式：无参数，或只带 --config/--db。
+// 之前"有参数就打印用法"把 --config/--db 挡在 daemon 外，UI 想用非默认配置就无路可走。
+if (args.Length > 0 && !IsDaemonInvocation(args))
 {
     Console.WriteLine("用法：FileSync.Host [--version | --selftest [--inject-failure=N]]");
+    Console.WriteLine("      FileSync.Host [--config <配置路径>] [--db <索引库路径>]   # 启动 daemon");
     Console.WriteLine("      FileSync.Host --scan <目录> [--db <索引库路径>] [--folder <文件夹id>] [--config <配置路径>] [--json]");
     Console.WriteLine("      FileSync.Host --scan-all [--db] [--config] [--json]");
     Console.WriteLine("      FileSync.Host --folders [--db] [--config] [--json]");
+    Console.WriteLine("      FileSync.Host --conflicts [--folder <id>] [--db] [--config] [--json]");
     Console.WriteLine("      FileSync.Host --serve [--folder <id>|--path <目录>] [--port <端口>] [--bind <地址>] [--id-file <路径>] [--once]");
     Console.WriteLine("      FileSync.Host --pull <主机> --peer-id <Base32> --into <目录> [--port] [--folder <id>] [--limit-kbps N] [--allow-deletes] [--json]");
     Console.WriteLine("      FileSync.Host --delete <相对路径> [--folder <id>|--path <目录>] [--db] [--config] [--json]");
+    Console.WriteLine("      FileSync.Host --resolve-conflict <id> --choice local|remote|both [--db] [--config] [--json]");
     Console.WriteLine($"      默认配置：{ConfigLoader.DefaultPath}");
     return 2;
+}
+
+static bool IsDaemonInvocation(string[] argv)
+{
+    for (var i = 0; i < argv.Length; i++)
+    {
+        var arg = argv[i];
+        if (arg is "--config" or "--db")
+        {
+            if (i + 1 >= argv.Length)
+            {
+                return false;
+            }
+
+            i++;
+            continue;
+        }
+
+        if (arg.StartsWith("--config=", StringComparison.Ordinal) || arg.StartsWith("--db=", StringComparison.Ordinal))
+        {
+            continue;
+        }
+
+        return false;
+    }
+
+    return true;
 }
 
 static string? ArgValue(string[] argv, string name)
@@ -169,12 +274,33 @@ if (!createdNew)
     return 0;
 }
 
-var data = new DemoData();
+DaemonData data;
+try
+{
+    data = await DaemonData.OpenAsync(configPath, ArgValue(args, "--db"), CancellationToken.None);
+}
+catch (ConfigException ex)
+{
+    Console.Error.WriteLine($"配置无效（{ex.Code}）：{ex.Message}");
+    return 5;
+}
+catch (StorageException ex)
+{
+    Console.Error.WriteLine($"打开索引失败：{ex.Message}");
+    return 4;
+}
+
+await using var dataLifetime = data;
+
+// 后台协调与 IPC 接受循环并行；取消由同一个 cts 驱动。
+data.StartBackground(cts.Token);
 
 // 停止服务走 IPC：先回执，再稍等一拍让响应写完，然后取消接受循环。
 var server = new IpcServer(data, () => _ = Task.Delay(200).ContinueWith(_ => cts.Cancel()));
 
 Console.WriteLine($"FSync 演示服务已启动，管道：{IpcProtocol.PipePath}");
+Console.WriteLine($"配置：{data.ConfigPath}");
+Console.WriteLine($"索引：{data.DbPath}");
 Console.WriteLine("按 Ctrl+C 退出。");
 
 try

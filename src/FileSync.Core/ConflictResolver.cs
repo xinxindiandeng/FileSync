@@ -7,8 +7,16 @@ namespace FileSync.Core;
 /// 裁决结果只能由调用方传入的名字派生，因此在最小范围内补了 Name（两侧必须是同一逻辑文件的同一个名字）。
 /// </para>
 /// <c>IsLocal</c> 只用于 mtime/device 都相同的最终兜底，保证镜像对称。
+/// <c>Size</c> 与 <c>DeviceLabel</c> 是**证据字段**，不参与裁决：前者供冲突卡展示，后者是可读设备 ID。
+/// 给默认值是为了让裁决测试不必为与裁决无关的字段编造数据。
 /// </summary>
-public readonly record struct ConflictSide(FileVersion Version, ulong Device, bool IsLocal, string Name);
+public readonly record struct ConflictSide(
+    FileVersion Version,
+    ulong Device,
+    bool IsLocal,
+    string Name,
+    long Size = -1,
+    string? DeviceLabel = null);
 
 /// <summary>
 /// 裁决结果。<see cref="ALocalKeepsName"/> 表示第一个参数保留原名（false 表示第二个参数保留），

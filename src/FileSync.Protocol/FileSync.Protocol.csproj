@@ -25,5 +25,6 @@
     <InternalsVisibleTo Include="FileSync.Protocol.Tests" />
     <!-- Transport 的发送/接收循环直接用 MessageCatalog 做 FrameType ↔ 消息映射，不再抄一份。 -->
     <InternalsVisibleTo Include="FileSync.Transport" />
+    <InternalsVisibleTo Include="FileSync.Aot.Guards" />
   </ItemGroup>
 </Project>

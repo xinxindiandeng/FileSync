@@ -264,6 +264,74 @@ internal static class IndexerCommand
     }
 
     /// <summary>
+    /// 列出未解决的冲突及其两侧证据。只读：不裁决、不改文件。
+    /// 这是"冲突证据"离开数据库的第一条通路，门禁与 UI 都能据此验证字段不是摆设。
+    /// </summary>
+    public static async Task<int> ListConflictsAsync(
+        string? configPath,
+        string? dbPath,
+        string? folderId,
+        bool json,
+        CancellationToken ct)
+    {
+        var loaded = await TryLoadConfigAsync(configPath, ct).ConfigureAwait(false);
+        if (loaded.Config is null)
+        {
+            return loaded.ExitCode;
+        }
+
+        var config = loaded.Config;
+        var db = string.IsNullOrWhiteSpace(dbPath)
+            ? ConfigLoader.ResolveDbPath(config, configPath ?? ConfigLoader.DefaultPath)
+            : Path.GetFullPath(dbPath);
+
+        try
+        {
+            using var store = IndexStore.Open(db);
+            store.Migrate();
+
+            var rows = await new ConflictStore(store).ListAsync(folderId, includeResolved: false, ct).ConfigureAwait(false);
+
+            if (json)
+            {
+                var items = rows.Select(row =>
+                    $"{{\"id\":{row.Id},\"folder\":\"{Esc(row.FolderId)}\",\"path\":\"{Esc(row.Path)}\"," +
+                    $"\"loser\":\"{Esc(row.LoserPath)}\",\"detectedUtc\":{row.DetectedUtc}," +
+                    $"\"localDevice\":\"{Esc(row.Local.Device)}\",\"localSize\":{row.Local.Size}," +
+                    $"\"localMtimeUtc\":{row.Local.MtimeUtc},\"localHash\":{HashJson(row.Local.Hash)}," +
+                    $"\"remoteDevice\":\"{Esc(row.Remote.Device)}\",\"remoteSize\":{row.Remote.Size}," +
+                    $"\"remoteMtimeUtc\":{row.Remote.MtimeUtc},\"remoteHash\":{HashJson(row.Remote.Hash)}}}");
+
+                Console.WriteLine(
+                    $"{{\"db\":\"{Esc(db)}\",\"count\":{rows.Count},\"conflicts\":[{string.Join(',', items)}]}}");
+                return 0;
+            }
+
+            Console.WriteLine($"索引库：{db}");
+            Console.WriteLine($"未解决冲突：{rows.Count} 条");
+            foreach (var row in rows)
+            {
+                Console.WriteLine(
+                    $"#{row.Id} {row.Path} → {row.LoserPath}  本地 {row.Local.Device} {row.Local.Size} B " +
+                    $"{HashText(row.Local.Hash)}  远端 {row.Remote.Device} {row.Remote.Size} B {HashText(row.Remote.Hash)}");
+            }
+
+            return 0;
+        }
+        catch (StorageException ex)
+        {
+            Console.Error.WriteLine($"读取冲突失败：{ex.Message}");
+            return 4;
+        }
+    }
+
+    private static string HashJson(byte[]? hash) =>
+        hash is null ? "null" : $"\"{Convert.ToHexString(hash).ToLowerInvariant()}\"";
+
+    private static string HashText(byte[]? hash) =>
+        hash is null ? "(无哈希)" : Convert.ToHexString(hash).ToLowerInvariant();
+
+    /// <summary>
     /// 把刚扫过的文件夹写进配置。**幂等**：已经存在且路径没变就返回原对象
     /// （调用方据此判断"要不要落盘"，避免每次扫描都重写一次配置）。
     /// </summary>

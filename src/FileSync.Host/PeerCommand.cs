@@ -55,6 +55,14 @@ internal static class PeerCommand
                 return 2;
             }
 
+            var mode = ResolveMode(config, folder.Id);
+            if (!mode.AllowsSend())
+            {
+                Console.Error.WriteLine(
+                    $"同步根 {folder.Id} 是 receiveOnly：不向外提供数据（--serve 已拒绝；如果需要发布请改 mode）");
+                return 2;
+            }
+
             if (!Directory.Exists(folder.LocalPath))
             {
                 Console.Error.WriteLine($"同步根不存在：{folder.LocalPath}");
@@ -182,10 +190,6 @@ internal static class PeerCommand
     public static async Task<int> PullAsync(PeerPullRequest request, CancellationToken ct)
     {
         var target = Path.GetFullPath(request.Into);
-        if (!Directory.Exists(target))
-        {
-            Directory.CreateDirectory(target);
-        }
 
         if (!TryParsePeer(request.PeerId, out var peerId))
         {
@@ -201,11 +205,25 @@ internal static class PeerCommand
 
         try
         {
+            var folderId = FirstNonEmpty(request.FolderId, DeriveFolderId(target))!;
+            var mode = ResolveMode(config, folderId);
+            if (!mode.AllowsReceive())
+            {
+                Console.Error.WriteLine(
+                    $"同步根 {folderId} 是 sendOnly：不允许接收对端变更（pull 已拒绝，目标目录与索引均未写入）");
+                return 2;
+            }
+
+            // 目标目录在模式检查之后才创建：被拒绝的拉取不该在磁盘上留下任何痕迹。
+            if (!Directory.Exists(target))
+            {
+                Directory.CreateDirectory(target);
+            }
+
             using var store = IndexStore.Open(db);
             store.Migrate();
 
             var folders = new FolderStore(store);
-            var folderId = FirstNonEmpty(request.FolderId, DeriveFolderId(target))!;
             var label = FirstNonEmpty(request.Label, Path.GetFileName(target.TrimEnd('\\', '/')), folderId)!;
             var folder = await folders.UpsertAsync(folderId, label, target, type: 0, blockPolicy: 0, ct).ConfigureAwait(false);
 
@@ -314,10 +332,108 @@ internal static class PeerCommand
             var view = BuildLocalView(local);
 
             var selection = TransferPlanner.Select(remote, view);
-            var plan = TransferPlanner.Plan(folder.Id, selection.Items, [new PeerCapacity(connection.PeerId)]);
+
+            // ── 冲突：先把本地败方改名，再把胜方当普通文件拉下来 ──
+            // 顺序不能反：先拉胜方会直接覆盖本地未同步的修改，连版本库都来不及留。
+            var coordinator = new ConflictCoordinator(
+                new ConflictOptions(folder.Id, folder.RootEntryId, target, identity.Id.Short),
+                store);
+
+            var conflictOutcomes = new List<ConflictOutcome>();
+            var conflictFetches = new List<TransferItem>();
+            var pendingConflicts = new List<ConflictOutcome>();
+            var conflictsDeferred = 0;
+            var conflictsFailed = 0;
+
+            foreach (var candidate in selection.Conflicts)
+            {
+                if (!view.Entries.TryGetValue(candidate.File.Path, out var localEntry))
+                {
+                    conflictsDeferred++;
+                    continue;
+                }
+
+                ConflictOutcome outcome;
+                try
+                {
+                    outcome = await coordinator.HandleAsync(
+                        candidate.File.Path,
+                        new ConflictSide(
+                            localEntry.Version,
+                            identity.Id.Short,
+                            IsLocal: true,
+                            LastSegment(candidate.File.Path),
+                            Size: -1,
+                            DeviceLabel: identity.Id.ToBase32()),
+                        new ConflictSide(
+                            candidate.File.Entry.Version,
+                            connection.PeerId.Short,
+                            IsLocal: false,
+                            LastSegment(candidate.File.Path),
+                            Size: candidate.File.Size,
+                            DeviceLabel: connection.PeerId.ToBase32()),
+                        ct).ConfigureAwait(false);
+                }
+                catch (InvalidOperationException ex)
+                {
+                    // 调用方把非并发条目塞进来了：是需求计算的 bug，不是用户输入。
+                    conflictsFailed++;
+                    Console.Error.WriteLine($"冲突裁决失败：{candidate.File.Path}（{ex.Message}）");
+                    continue;
+                }
+
+                conflictOutcomes.Add(outcome);
+                switch (outcome.Status)
+                {
+                    case ConflictStatus.RemoteKeepsName:
+                    case ConflictStatus.AlreadyMoved:
+                        var fetch = TransferPlanner.ToTransferItem(candidate.File);
+                        if (fetch is null)
+                        {
+                            // 对端没有块表：改了名也拉不回来。立刻回滚 —— 原名下必须还有文件。
+                            if (await coordinator.RollbackAsync(outcome, ct).ConfigureAwait(false))
+                            {
+                                conflictsDeferred++;
+                            }
+                            else
+                            {
+                                conflictsFailed++;
+                            }
+
+                            Console.Error.WriteLine($"冲突条目没有块表，暂不处理：{candidate.File.Path}");
+                            break;
+                        }
+
+                        conflictFetches.Add(fetch);
+                        pendingConflicts.Add(outcome);
+                        break;
+
+                    case ConflictStatus.Deferred:
+                        conflictsDeferred++;
+                        Console.Error.WriteLine($"冲突挂起：{candidate.File.Path}（{outcome.Detail}）");
+                        break;
+
+                    case ConflictStatus.Failed:
+                        conflictsFailed++;
+                        Console.Error.WriteLine($"冲突失败：{candidate.File.Path}（{outcome.Detail}）");
+                        break;
+
+                    default:
+                        break;
+                }
+            }
+
+            var itemsToFetch = new List<TransferItem>(selection.Items.Count + conflictFetches.Count);
+            itemsToFetch.AddRange(selection.Items);
+            itemsToFetch.AddRange(conflictFetches);
+
+            var plan = TransferPlanner.Plan(folder.Id, itemsToFetch, [new PeerCapacity(connection.PeerId)]);
             Console.WriteLine(
                 $"需求：整份 {selection.Tally.All}，缺块 {selection.Tally.Partial}，相同 {selection.Tally.None}，" +
                 $"冲突 {selection.Tally.Conflict}，需推送 {selection.Tally.Push}，不可读 {selection.Tally.Unreadable}");
+            Console.WriteLine(
+                $"冲突：检测 {selection.Conflicts.Count}，待保留副本 {pendingConflicts.Count}，" +
+                $"挂起 {conflictsDeferred}，失败 {conflictsFailed}");
             Console.WriteLine($"计划：{plan.Files.Count} 个文件 / {plan.TotalBlocks} 块 / {plan.TotalBytes} 字节");
 
             var sources = new Dictionary<DeviceId, IBlockSource>
@@ -330,6 +446,48 @@ internal static class PeerCommand
             // 空目录没有任何文件会顺带建出来，必须显式补（否则它只存在于索引里）。
             var dirsCreated = executor.EnsureDirectories(dirs.Select(d => d.Path));
             var report = await executor.ExecuteAsync(plan, ct).ConfigureAwait(false);
+
+            // ── 冲突收尾：胜方真的落盘了才记账；否则把败方移回原名 ──
+            var committedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var outcome in report.Files)
+            {
+                if (outcome.Committed)
+                {
+                    committedPaths.Add(outcome.Item.Path);
+                }
+            }
+
+            var conflictCopies = new List<(ConflictOutcome Outcome, RemoteEntryWrite Write)>();
+            var conflictsRolledBack = 0;
+            foreach (var pending in pendingConflicts)
+            {
+                if (!committedPaths.Contains(pending.Path))
+                {
+                    if (await coordinator.RollbackAsync(pending, ct).ConfigureAwait(false))
+                    {
+                        conflictsRolledBack++;
+                    }
+                    else
+                    {
+                        conflictsFailed++;
+                        Console.Error.WriteLine(
+                            $"冲突回滚失败：{pending.Path}（副本保留在 {pending.ConflictPath}）");
+                    }
+
+                    continue;
+                }
+
+                conflictCopies.Add((pending, coordinator.BuildConflictWrite(pending)));
+            }
+
+            foreach (var failure in report.Failures)
+            {
+                if (failure.Path is not null && selection.Conflicts.Any(c =>
+                        string.Equals(c.File.Path, failure.Path, StringComparison.OrdinalIgnoreCase)))
+                {
+                    Console.Error.WriteLine($"冲突胜方传输失败：{failure.Path}（{failure.Status}）{failure.Detail}");
+                }
+            }
 
             // ── 删除：对端墓碑 + 本地有内容 + 本地没更新 → 删本地（先埋进版本库）──
             // 顺序在传输之后：删目录可能把刚建好的空目录去掉，反过来则会让"传进来的文件"落进一个已被删的父目录。
@@ -391,10 +549,17 @@ internal static class PeerCommand
             }
 
             // 落库：目录全部写（空目录也是内容），文件只写提交成功的那些，墓碑写"确实删掉的 + 已经不存在的"。
-            var writes = new List<RemoteEntryWrite>(dirs.Count + report.CommittedCount + deleteReport.Items.Count);
+            var writes = new List<RemoteEntryWrite>(
+                dirs.Count + report.CommittedCount + deleteReport.Items.Count + conflictCopies.Count);
             foreach (var dir in dirs)
             {
                 writes.Add(new RemoteEntryWrite(dir.Path, EntryType.Directory, 0, dir.MtimeUtcTicks, dir.VersionBytes, false, []));
+            }
+
+            // 冲突副本与"胜方落到原路径"在同一个事务里提交：只落一半会让下一轮以为副本不存在。
+            foreach (var (_, write) in conflictCopies)
+            {
+                writes.Add(write);
             }
 
             foreach (var outcome in report.Files)
@@ -435,6 +600,23 @@ internal static class PeerCommand
 
             var applied = await store.ApplyRemoteAsync(folder.Id, folder.RootEntryId, writes, ct).ConfigureAwait(false);
 
+            // 冲突行在索引事务之后写：宁可少一条 UI 记录，也不要出现"记了冲突但副本没入库"。
+            var conflictsRecorded = 0;
+            var conflictIds = new List<long>(conflictCopies.Count);
+            foreach (var (outcome, _) in conflictCopies)
+            {
+                try
+                {
+                    conflictIds.Add(await coordinator.RecordAsync(outcome, ct).ConfigureAwait(false));
+                    conflictsRecorded++;
+                }
+                catch (StorageException ex)
+                {
+                    conflictsFailed++;
+                    Console.Error.WriteLine($"冲突记录失败：{outcome.Path}（{ex.Message}）");
+                }
+            }
+
             // 传完就关：读循环的循环条件是"连接 Active"，不主动关就要一直等对端先断。
             await connection.DisposeAsync().ConfigureAwait(false);
             await loop.ConfigureAwait(false);
@@ -466,17 +648,28 @@ internal static class PeerCommand
                     $"{{\"peer\":\"{Esc(connection.PeerId.ToBase32())}\",\"folder\":\"{Esc(folder.Id)}\"," +
                     $"\"remote\":{liveRemoteFiles},\"remoteDirs\":{dirs.Count},\"tombstones\":{remoteTombstones}," +
                     $"\"need\":{selection.Tally.All + selection.Tally.Partial},\"none\":{selection.Tally.None}," +
+                    $"\"conflicts\":{selection.Conflicts.Count},\"conflictCopies\":{conflictCopies.Count}," +
+                    $"\"conflictDeferred\":{conflictsDeferred},\"conflictRolledBack\":{conflictsRolledBack}," +
+                    $"\"conflictRecords\":{conflictsRecorded},\"conflictFailed\":{conflictsFailed}," +
+                    $"\"conflictIds\":[{string.Join(',', conflictIds)}]," +
                     $"\"files\":{report.CommittedCount},\"blocks\":{report.Blocks},\"bytes\":{report.Bytes},\"dirs\":{dirsCreated}," +
                     $"\"failed\":{report.Failures.Count}," +
                     $"\"added\":{applied.Added},\"updated\":{applied.Updated},\"unchanged\":{applied.Unchanged}," +
                     $"\"deleted\":{deleteReport.Deleted},\"wouldDelete\":{deleteReport.WouldDelete}," +
                     $"\"blockedDeletes\":{blockedDeletes},\"backedUp\":{backedUp},\"deferred\":{deleteReport.Deferred}," +
                     $"\"tombstonesWritten\":{tombstonesWritten}}}");
-                return report.Failures.Count == 0 && deleteReport.Failed == 0 ? 0 : 7;
+                return report.Failures.Count == 0 && deleteReport.Failed == 0 && conflictsFailed == 0 ? 0 : 7;
             }
 
             Console.WriteLine($"传输：文件 {report.CommittedCount}，块 {report.Blocks}，字节 {report.Bytes}，失败 {report.Failures.Count}");
             Console.WriteLine($"落库：新增 {applied.Added}，更新 {applied.Updated}，未变 {applied.Unchanged}");
+            if (selection.Conflicts.Count > 0)
+            {
+                Console.WriteLine(
+                    $"冲突：检测 {selection.Conflicts.Count}，保留副本 {conflictCopies.Count}，" +
+                    $"记录 {conflictsRecorded}，挂起 {conflictsDeferred}，回滚 {conflictsRolledBack}，失败 {conflictsFailed}");
+            }
+
             if (deletions.Count > 0)
             {
                 Console.WriteLine(
@@ -484,7 +677,7 @@ internal static class PeerCommand
                     $"失败 {deleteReport.Failed}，墓碑入库 {tombstonesWritten}");
             }
 
-            return report.Failures.Count == 0 && deleteReport.Failed == 0 ? 0 : 7;
+            return report.Failures.Count == 0 && deleteReport.Failed == 0 && conflictsFailed == 0 ? 0 : 7;
         }
         catch (StorageException ex)
         {
@@ -529,6 +722,16 @@ internal static class PeerCommand
             if (folder is null)
             {
                 Console.Error.WriteLine("找不到同步根：给 --folder <id> 或 --path <目录>");
+                return 2;
+            }
+
+            // receiveOnly 的本地删除只影响本机视图，写墓碑等于把"镜像副本删了文件"当成事实外传。
+            // 拒绝写墓碑的同时不改磁盘：用户仍可本地删，下一轮同步会按源恢复。
+            var mode = ResolveMode(config, folder.Id);
+            if (!mode.AllowsSend())
+            {
+                Console.Error.WriteLine(
+                    $"同步根 {folder.Id} 是 receiveOnly：删除意图不外传（--delete 已拒绝，未写墓碑）");
                 return 2;
             }
 
@@ -590,6 +793,63 @@ internal static class PeerCommand
             }
 
             return 0;
+        }
+        catch (StorageException ex)
+        {
+            Console.Error.WriteLine($"索引失败：{ex.Message}");
+            return 4;
+        }
+    }
+
+    /// <summary>
+    /// 冲突裁决（<c>--resolve-conflict</c>）：只走 CLI（PR3-04），Web/IPC 不暴露写入口。
+    /// 冲突不存在或已裁决 → exit 3（"状态已变，请刷新"，不是"参数错"）。
+    /// </summary>
+    public static async Task<int> ResolveConflictAsync(PeerResolveRequest request, CancellationToken ct)
+    {
+        var choice = request.Choice.ToLowerInvariant() switch
+        {
+            "local" => ConflictChoice.KeepLocal,
+            "remote" => ConflictChoice.KeepRemote,
+            "both" => ConflictChoice.KeepBoth,
+            _ => (ConflictChoice?)null,
+        };
+
+        if (choice is null)
+        {
+            Console.Error.WriteLine($"--choice 只能是 local / remote / both，实得：{request.Choice}");
+            return 2;
+        }
+
+        var (db, _, code) = await TryOpenStoreAsync(request.DbPath, request.ConfigPath).ConfigureAwait(false);
+        if (code != 0)
+        {
+            return code;
+        }
+
+        try
+        {
+            using var store = IndexStore.Open(db);
+            store.Migrate();
+            using var identity = DeviceIdentity.LoadOrCreate(IdentityPath(request.ConfigPath));
+
+            var commands = new ConflictCommands(store, identity.Id.Short);
+            var resolved = await commands.ResolveAsync(request.ConflictId, choice.Value, ct).ConfigureAwait(false);
+
+            if (request.Json)
+            {
+                Console.WriteLine(
+                    $"{{\"id\":{request.ConflictId},\"choice\":\"{Esc(choice.Value.ToString())}\"," +
+                    $"\"resolved\":{(resolved ? "true" : "false")}}}");
+            }
+            else
+            {
+                Console.WriteLine(resolved
+                    ? $"冲突 {request.ConflictId} 已按 {choice.Value} 裁决"
+                    : $"冲突 {request.ConflictId} 不存在或已裁决（状态已变，请刷新）");
+            }
+
+            return resolved ? 0 : 3;
         }
         catch (StorageException ex)
         {
@@ -892,6 +1152,16 @@ internal static class PeerCommand
         }
     }
 
+    /// <summary>
+    /// 配置里找不到同步根时按 sendReceive：临时目录 / <c>--pull</c> 首次建立的根没有配置条目，
+    /// 不能因此把通道关死。配置里写了非法值则走不到这里（ConfigLoader 已经判错）。
+    /// </summary>
+    private static FolderMode ResolveMode(AppConfig config, string folderId) =>
+        config.Folders.FirstOrDefault(f => string.Equals(f.Id, folderId, StringComparison.OrdinalIgnoreCase)) is { } section
+        && FolderModes.TryParse(section.Mode, out var mode)
+            ? mode
+            : FolderMode.SendReceive;
+
     private static string DeriveFolderId(string fullPath)
     {
         var trimmed = fullPath.TrimEnd('\\', '/');
@@ -921,6 +1191,13 @@ internal static class PeerCommand
         }
 
         return depth;
+    }
+
+    /// <summary>取相对路径的最后一段；两侧必须是同一逻辑文件的同一个名字。</summary>
+    private static string LastSegment(string path)
+    {
+        var slash = path.LastIndexOf('/');
+        return slash < 0 ? path : path[(slash + 1)..];
     }
 }
 
@@ -954,6 +1231,14 @@ internal sealed record PeerDeleteRequest(
     string RelativePath,
     string? FolderId,
     string? Path,
+    string? DbPath,
+    string? ConfigPath,
+    bool Json);
+
+/// <summary>`--resolve-conflict` 的参数。选择用字符串接住，非法值在命令层统一报参数错。</summary>
+internal sealed record PeerResolveRequest(
+    long ConflictId,
+    string Choice,
     string? DbPath,
     string? ConfigPath,
     bool Json);

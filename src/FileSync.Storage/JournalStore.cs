@@ -142,7 +142,17 @@ public sealed class JournalStore
     /// 领取最多 <paramref name="max"/> 条到期项。单事务内"选出 + 置 Inflight"，
     /// 因此并发调用不会拿到同一条；返回项的状态是 Inflight。
     /// </summary>
-    public async ValueTask<IReadOnlyList<JournalItem>> ClaimAsync(int max, CancellationToken ct)
+    public ValueTask<IReadOnlyList<JournalItem>> ClaimAsync(int max, CancellationToken ct) =>
+        ClaimAsync(max, action: null, ct);
+
+    /// <summary>
+    /// 按动作领取。没有执行器的动作类型不应被领走：领了不结算会留下需要重启才能恢复的
+    /// Inflight，看起来像"正在进行"，实际没人做。
+    /// </summary>
+    public async ValueTask<IReadOnlyList<JournalItem>> ClaimAsync(
+        int max,
+        JournalAction? action,
+        CancellationToken ct)
     {
         if (max <= 0)
         {
@@ -160,10 +170,16 @@ public sealed class JournalStore
             {
                 select.Transaction = transaction;
                 select.CommandText = ItemColumns
-                    + " FROM journal WHERE state = $pending AND not_before <= $now ORDER BY id LIMIT $max";
+                    + " FROM journal WHERE state = $pending AND not_before <= $now"
+                    + (action is null ? string.Empty : " AND action = $action")
+                    + " ORDER BY id LIMIT $max";
                 select.Parameters.AddWithValue("$pending", (int)JournalState.Pending);
                 select.Parameters.AddWithValue("$now", NowMs());
                 select.Parameters.AddWithValue("$max", max);
+                if (action is not null)
+                {
+                    select.Parameters.AddWithValue("$action", (int)action.Value);
+                }
 
                 using var reader = select.ExecuteReader();
                 while (reader.Read())

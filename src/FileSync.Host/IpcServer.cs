@@ -10,9 +10,9 @@ namespace FileSync.Host;
 ///   1. 接受连接（限定当前用户）；
 ///   2. 请求分发与响应；
 ///   3. 订阅后的状态推送。
-/// 同步域逻辑全部在 DemoData，本文件不出现任何业务判断。
+/// 同步域逻辑全部在 <see cref="DaemonData"/>，本文件不出现任何业务判断。
 /// </summary>
-public sealed class IpcServer(DemoData data, Action? requestShutdown = null)
+public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
 {
     private const int MaxInstances = 4;
 
@@ -51,7 +51,7 @@ public sealed class IpcServer(DemoData data, Action? requestShutdown = null)
     }
 
     /// <summary>单连接会话：读请求、写响应、按订阅推送。</summary>
-    private sealed class Session(NamedPipeServerStream pipe, DemoData data, Action? requestShutdown)
+    private sealed class Session(NamedPipeServerStream pipe, DaemonData data, Action? requestShutdown)
     {
         /// <summary>每连接有界队列上限（§13.6 背压）。</summary>
         private const int MaxOutbox = 256;
@@ -133,10 +133,10 @@ public sealed class IpcServer(DemoData data, Action? requestShutdown = null)
                 Envelope response;
                 try
                 {
-                    var result = Handle(request);
+                    var result = await HandleAsync(request, ct).ConfigureAwait(false);
                     response = Envelope.Reply(id, result);
                 }
-                catch (DemoException ex)
+                catch (IpcFaultException ex)
                 {
                     response = Envelope.Fail(id, new ErrorDto(ex.Code, "Transient", ex.Message));
                 }
@@ -151,18 +151,18 @@ public sealed class IpcServer(DemoData data, Action? requestShutdown = null)
         }
 
         /// <summary>请求分发。返回值统一为 JsonElement，响应外壳由调用方组装。</summary>
-        private JsonElement Handle(Envelope request)
+        private async ValueTask<JsonElement> HandleAsync(Envelope request, CancellationToken ct)
         {
             switch (request.Method)
             {
                 case IpcProtocol.Methods.Hello:
                 {
                     var hello = Read(request, IpcJsonContext.Default.HelloRequestDto)
-                                ?? throw new DemoException("FS-5001", "握手参数缺失");
+                                ?? throw new IpcFaultException("FS-5001", "握手参数缺失");
                     var version = IpcVersion.Negotiate(hello.V, [IpcProtocol.Version]);
                     if (version is null)
                     {
-                        throw new DemoException("FS-4003", "界面与服务版本不兼容");
+                        throw new IpcFaultException("FS-4003", "界面与服务版本不兼容");
                     }
 
                     return D(new HelloResultDto(version.Value, "fsyncd/0.1.0-demo", IpcProtocol.AllCaps),
@@ -170,47 +170,55 @@ public sealed class IpcServer(DemoData data, Action? requestShutdown = null)
                 }
 
                 case IpcProtocol.Methods.StatusGet:
-                    return D(data.Status(), IpcJsonContext.Default.StatusDto);
+                    return D(await data.StatusAsync(ct).ConfigureAwait(false), IpcJsonContext.Default.StatusDto);
 
                 case IpcProtocol.Methods.FoldersList:
-                    return D(data.Folders(), IpcJsonContext.Default.FolderDtoArray);
+                    return D(await data.FoldersAsync(ct).ConfigureAwait(false), IpcJsonContext.Default.FolderDtoArray);
 
                 case IpcProtocol.Methods.FoldersGet:
                 {
                     var body = FolderRef(request);
-                    return D(data.Folder(body.Id), IpcJsonContext.Default.FolderDetailDto);
+                    return D(await data.FolderAsync(body.Id, ct).ConfigureAwait(false),
+                        IpcJsonContext.Default.FolderDetailDto);
                 }
 
                 case IpcProtocol.Methods.FoldersFailures:
                 {
                     var body = FolderRef(request);
-                    return D(data.Failures(body.Id), IpcJsonContext.Default.PageDtoFailureDto);
+                    return D(await data.FailuresAsync(body.Id, ct).ConfigureAwait(false),
+                        IpcJsonContext.Default.PageDtoFailureDto);
                 }
 
                 case IpcProtocol.Methods.FoldersPause:
-                    return D(data.Pause(FolderRef(request).Id), IpcJsonContext.Default.CommandResultDto);
+                    return D(await data.PauseAsync(FolderRef(request).Id, ct).ConfigureAwait(false),
+                        IpcJsonContext.Default.CommandResultDto);
 
                 case IpcProtocol.Methods.FoldersResume:
-                    return D(data.Resume(FolderRef(request).Id), IpcJsonContext.Default.CommandResultDto);
+                    return D(await data.ResumeAsync(FolderRef(request).Id, ct).ConfigureAwait(false),
+                        IpcJsonContext.Default.CommandResultDto);
 
                 case IpcProtocol.Methods.FoldersRescan:
-                    return D(data.Rescan(FolderRef(request).Id), IpcJsonContext.Default.CommandResultDto);
+                    return D(await data.RescanAsync(FolderRef(request).Id, ct).ConfigureAwait(false),
+                        IpcJsonContext.Default.CommandResultDto);
 
                 case IpcProtocol.Methods.ConflictsList:
-                    return D(data.Conflicts(), IpcJsonContext.Default.ConflictDtoArray);
+                    return D(await data.ConflictsAsync(ct).ConfigureAwait(false),
+                        IpcJsonContext.Default.ConflictDtoArray);
 
                 case IpcProtocol.Methods.ConflictsExplain:
                 {
                     var body = Read(request, IpcJsonContext.Default.ConflictResolveDto)
-                               ?? throw new DemoException("FS-5001", "参数缺失");
-                    return D(data.Explain(body.Id), IpcJsonContext.Default.ConflictExplainDto);
+                               ?? throw new IpcFaultException("FS-5001", "参数缺失");
+                    return D(await data.ExplainAsync(body.Id, ct).ConfigureAwait(false),
+                        IpcJsonContext.Default.ConflictExplainDto);
                 }
 
                 case IpcProtocol.Methods.ConflictsResolve:
                 {
                     var body = Read(request, IpcJsonContext.Default.ConflictResolveDto)
-                               ?? throw new DemoException("FS-5001", "参数缺失");
-                    return D(data.ResolveConflict(body), IpcJsonContext.Default.CommandResultDto);
+                               ?? throw new IpcFaultException("FS-5001", "参数缺失");
+                    return D(await data.ResolveConflictAsync(body, ct).ConfigureAwait(false),
+                        IpcJsonContext.Default.CommandResultDto);
                 }
 
                 case IpcProtocol.Methods.PeersList:
@@ -219,15 +227,17 @@ public sealed class IpcServer(DemoData data, Action? requestShutdown = null)
                 case IpcProtocol.Methods.PeersAdd:
                 {
                     var body = Read(request, IpcJsonContext.Default.PeerAddDto)
-                               ?? throw new DemoException("FS-5001", "参数缺失");
-                    return D(data.AddPeer(body), IpcJsonContext.Default.CommandResultDto);
+                               ?? throw new IpcFaultException("FS-5001", "参数缺失");
+                    return D(await data.AddPeerAsync(body, ct).ConfigureAwait(false),
+                        IpcJsonContext.Default.CommandResultDto);
                 }
 
                 case IpcProtocol.Methods.PeersRemove:
                 {
                     var body = Read(request, IpcJsonContext.Default.PeerRemoveDto)
-                               ?? throw new DemoException("FS-5001", "参数缺失");
-                    return D(data.RemovePeer(body), IpcJsonContext.Default.CommandResultDto);
+                               ?? throw new IpcFaultException("FS-5001", "参数缺失");
+                    return D(await data.RemovePeerAsync(body, ct).ConfigureAwait(false),
+                        IpcJsonContext.Default.CommandResultDto);
                 }
 
                 case IpcProtocol.Methods.EventsQuery:
@@ -243,12 +253,14 @@ public sealed class IpcServer(DemoData data, Action? requestShutdown = null)
                 case IpcProtocol.Methods.SettingsUpdate:
                 {
                     var body = Read(request, IpcJsonContext.Default.SettingsPatchDto)
-                               ?? throw new DemoException("FS-5001", "参数缺失");
-                    return D(data.UpdateSettings(body), IpcJsonContext.Default.SettingsUpdateResultDto);
+                               ?? throw new IpcFaultException("FS-5001", "参数缺失");
+                    return D(await data.UpdateSettingsAsync(body, ct).ConfigureAwait(false),
+                        IpcJsonContext.Default.SettingsUpdateResultDto);
                 }
 
                 case IpcProtocol.Methods.DiagnosticsBundle:
-                    return D(data.ExportDiagnostics(), IpcJsonContext.Default.DiagnosticsResultDto);
+                    return D(await data.ExportDiagnosticsAsync(ct).ConfigureAwait(false),
+                        IpcJsonContext.Default.DiagnosticsResultDto);
 
                 case IpcProtocol.Methods.DaemonShutdown:
                     // 先回执再退出：客户端需要"已受理"的确定回答，而不是靠管道断开去猜。
@@ -265,7 +277,7 @@ public sealed class IpcServer(DemoData data, Action? requestShutdown = null)
                 }
 
                 default:
-                    throw new DemoException("FS-4004", $"未知方法 {request.Method}");
+                    throw new IpcFaultException("FS-4004", $"未知方法 {request.Method}");
             }
         }
 
@@ -279,7 +291,7 @@ public sealed class IpcServer(DemoData data, Action? requestShutdown = null)
             }
         }
 
-        /// <summary>每秒推进模拟状态并推送。只入队，不被慢客户端拖住。</summary>
+        /// <summary>每秒刷新一次真实状态并推送。只入队，不被慢客户端拖住。</summary>
         private async Task PushLoopAsync(CancellationToken ct)
         {
             try
@@ -292,27 +304,41 @@ public sealed class IpcServer(DemoData data, Action? requestShutdown = null)
                         continue;
                     }
 
-                    var tick = data.Tick();
-                    foreach (var item in tick.NewEvents)
+                    try
                     {
-                        EnqueuePush(IpcProtocol.Events.EventNew, item.Seq,
-                            D(item, IpcJsonContext.Default.EventDto));
+                        var tick = await data.TickAsync(ct).ConfigureAwait(false);
+                        foreach (var item in tick.NewEvents)
+                        {
+                            EnqueuePush(IpcProtocol.Events.EventNew, item.Seq,
+                                D(item, IpcJsonContext.Default.EventDto));
+                        }
+
+                        // 状态与文件夹共用同一轮查询，避免每秒重复读两遍索引。
+                        var snapshot = await data.SnapshotAsync(ct).ConfigureAwait(false);
+                        EnqueuePush(IpcProtocol.Events.Status, data.NextSeq(),
+                            D(snapshot.Status, IpcJsonContext.Default.StatusDto));
+
+                        foreach (var folder in snapshot.Folders)
+                        {
+                            // 进度可以丢：下一拍就有更新的值（§13.6 背压）。
+                            EnqueuePush(IpcProtocol.Events.FolderProgress, data.NextSeq(),
+                                D(folder, IpcJsonContext.Default.FolderDto));
+                        }
+
+                        if (tick.ConflictsChanged)
+                        {
+                            EnqueuePush(IpcProtocol.Events.ConflictsChanged, data.NextSeq(),
+                                D(tick.Conflicts, IpcJsonContext.Default.ConflictDtoArray));
+                        }
                     }
-
-                    EnqueuePush(IpcProtocol.Events.Status, data.NextSeq(),
-                        D(data.Status(), IpcJsonContext.Default.StatusDto));
-
-                    foreach (var folder in data.Folders())
+                    catch (OperationCanceledException)
                     {
-                        // 进度可以丢：下一拍就有更新的值（§13.6 背压）。
-                        EnqueuePush(IpcProtocol.Events.FolderProgress, data.NextSeq(),
-                            D(folder, IpcJsonContext.Default.FolderDto));
+                        throw;
                     }
-
-                    if (tick.ConflictsChanged)
+                    catch (Exception ex)
                     {
-                        EnqueuePush(IpcProtocol.Events.ConflictsChanged, data.NextSeq(),
-                            D(tick.Conflicts, IpcJsonContext.Default.ConflictDtoArray));
+                        // 一次读库失败不该结束整条推送；下一拍会重试。
+                        Console.Error.WriteLine($"状态推送失败：{ex.Message}");
                     }
                 }
             }
@@ -415,7 +441,7 @@ public sealed class IpcServer(DemoData data, Action? requestShutdown = null)
 
         private static FolderRefDto FolderRef(Envelope request) =>
             Read(request, IpcJsonContext.Default.FolderRefDto)
-            ?? throw new DemoException("FS-5001", "文件夹参数缺失");
+            ?? throw new IpcFaultException("FS-5001", "文件夹参数缺失");
 
         private static T? Read<T>(Envelope request, JsonTypeInfo<T> info)
             where T : class =>

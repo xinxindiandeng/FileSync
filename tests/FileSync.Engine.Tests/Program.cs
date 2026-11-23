@@ -252,7 +252,11 @@ try
     _ = await journal.EnqueueAsync(
         new JournalItem(0, "work", 2, JournalAction.Pull, JournalState.Pending, 0, 0, null), default);
 
-    var conflictId = await conflicts.RecordAsync("work", "报表.xlsx", "报表.sync-conflict-1.xlsx", 1_700_000_000_000, default);
+    var conflictId = await conflicts.RecordAsync(
+        "work", "报表.xlsx", "报表.sync-conflict-1.xlsx", 1_700_000_000_000,
+        new ConflictSideRow("device-a", 120, 1_700_000_000_000, Enumerable.Repeat((byte)0xA1, 32).ToArray()),
+        new ConflictSideRow("device-b", 140, 1_700_000_001_000, Enumerable.Repeat((byte)0xB2, 32).ToArray()),
+        default);
 
     var status = new StatusReader(store, folders, conflicts, failureStore);
     var folderStatus = await status.GetFolderStatusAsync("work", default);
@@ -304,6 +308,380 @@ finally
     catch (IOException)
     {
         // 测试残留目录不影响结论；Windows 上文件句柄释放有延迟。
+    }
+}
+
+// ===== 调度器（ENGN-M03 执行部分）=====
+// 判据落在两张表的状态上：去重是否只留一条、结算后脏标记是否补扫、
+// 失败退避是否真的挡住重领。Push/Pull 是"不该被领"的对照组。
+
+Console.WriteLine();
+Console.WriteLine("== M03 调度：去重 / 脏标记 / 只领 Scan ==");
+
+var schedBase = Path.Combine(Path.GetTempPath(), "fsync-sched-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(schedBase);
+
+try
+{
+    using var sstore = IndexStore.Open(Path.Combine(schedBase, "index.db"));
+    sstore.Migrate();
+    var sjournal = new JournalStore(sstore);
+
+    _ = await sjournal.EnqueueAsync(
+        new JournalItem(0, "sched", null, JournalAction.Push, JournalState.Pending, 0, 0, null), default);
+    _ = await sjournal.EnqueueAsync(
+        new JournalItem(0, "sched", null, JournalAction.Pull, JournalState.Pending, 0, 0, null), default);
+
+    var scheduler = new JournalScheduler(sjournal);
+
+    Check("调度：首次安排 → 新入队", await scheduler.ScheduleScanAsync("sched", default));
+    Check("调度：未结算期间重复安排 → 不叠加",
+        !await scheduler.ScheduleScanAsync("sched", default));
+
+    var firstScan = await scheduler.ClaimScansAsync(10, default);
+    Check("调度：只领 Scan，不碰 Push/Pull",
+        firstScan.Count == 1 && firstScan[0].Action == JournalAction.Scan);
+    Check("调度：扫描进行中到达的变更只记脏",
+        !await scheduler.ScheduleScanAsync("sched", default));
+
+    await scheduler.SettleAsync(firstScan[0], JournalState.Done, null, null, default);
+    var secondScan = await scheduler.ClaimScansAsync(10, default);
+    Check("调度：结算后脏标记补扫一次",
+        secondScan.Count == 1 && secondScan[0].Id != firstScan[0].Id);
+
+    await scheduler.SettleAsync(secondScan[0], JournalState.Done, null, null, default);
+    Check("调度：没有新变更就不再补扫",
+        (await scheduler.ClaimScansAsync(10, default)).Count == 0);
+
+    Check("调度：再次出现变更 → 重新入队", await scheduler.ScheduleScanAsync("sched", default));
+    var failingScan = await scheduler.ClaimScansAsync(10, default);
+    var delay = JournalScheduler.NextDelay(failingScan[0].Attempts, TimeProvider.System);
+    Check("调度：退避复用 RetryPolicy（有限、封顶为无限）",
+        failingScan.Count == 1
+        && delay > TimeSpan.Zero && delay <= TimeSpan.FromSeconds(4)
+        && JournalScheduler.NextDelay(6, TimeProvider.System) == Timeout.InfiniteTimeSpan);
+
+    await scheduler.SettleAsync(failingScan[0], JournalState.Failed, "模拟磁盘错误", delay, default);
+    Check("调度：失败退避期间不重领",
+        (await scheduler.ClaimScansAsync(10, default)).Count == 0);
+
+    // 退避中又有新变更：调度器已释放文件夹，允许再入队一条（扫描幂等，多扫一次无害）。
+    Check("调度：退避期内新变更可以重新安排", await scheduler.ScheduleScanAsync("sched", default));
+    var retriedScan = await scheduler.ClaimScansAsync(10, default);
+    Check("调度：未到期的那条不会阻塞新入队",
+        retriedScan.Count == 1 && retriedScan[0].Id != failingScan[0].Id);
+
+    await scheduler.SettleAsync(retriedScan[0], JournalState.Pending, null, TimeSpan.FromSeconds(1), default);
+    Check("调度：Pending 退避期间保持占用",
+        !await scheduler.ScheduleScanAsync("sched", default));
+
+    // 手动领取一条 Push 制造 Inflight（模拟上次崩溃遗留），验证启动恢复。
+    _ = await sjournal.ClaimAsync(1, default);
+    Check("调度：启动恢复把遗留 Inflight 退回", await scheduler.RecoverAsync(default) == 1);
+}
+finally
+{
+    try
+    {
+        Directory.Delete(schedBase, recursive: true);
+    }
+    catch (IOException)
+    {
+        // 测试残留目录不影响结论。
+    }
+}
+
+// ===== 冲突双保留 + 冲突裁决（ENGN-M05 / ENGN-M07 写侧）=====
+// 这一段同样用真实目录 + 真实 SQLite：判据是"文件到底还在不在、索引里是什么版本"，
+// 用假文件系统测不出"先快照再改名"的顺序，也测不出"冲突副本是否进了索引"。
+
+Console.WriteLine("== 冲突双保留（ENGN-M05） ==");
+
+var conflictBase = Path.Combine(Path.GetTempPath(), "fsync-conflict-" + Guid.NewGuid().ToString("N"));
+var conflictRoot = Path.Combine(conflictBase, "tree");
+Directory.CreateDirectory(conflictRoot);
+
+try
+{
+    var conflictDb = Path.Combine(conflictBase, "index.db");
+    using var cstore = IndexStore.Open(conflictDb);
+    cstore.Migrate();
+
+    var cfolder = await new FolderStore(cstore)
+        .UpsertAsync("c-folder", "冲突测试", conflictRoot, type: 0, blockPolicy: 0, default);
+    var cconflicts = new ConflictStore(cstore);
+    var coordinator = new ConflictCoordinator(
+        new ConflictOptions(cfolder.Id, cfolder.RootEntryId, conflictRoot, DeviceShort: 0x10),
+        cstore);
+
+    // 本地 {1:2}，远端 {1:1,2:1} → Concurrent；远端 mtime 更新 → 本地败方。
+    var localV = new FileVersion(VersionVector.Empty.Increment(1).Increment(1), 1_000);
+    var remoteV = new FileVersion(VersionVector.Empty.Increment(1).Increment(2), 2_000);
+
+    async ValueTask SeedLocalAsync(string relative, FileVersion version, string content)
+    {
+        var full = Path.Join(conflictRoot, relative);
+        Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+        await File.WriteAllTextAsync(full, content);
+        await cstore.ApplyRemoteAsync(
+            cfolder.Id,
+            cfolder.RootEntryId,
+            [new RemoteEntryWrite(relative, EntryType.File, content.Length, version.MtimeUtcTicks,
+                FileVersion.Encode(version), false, [])],
+            default);
+    }
+
+    // ── 1. 本地败方：先快照 → 改名 → 索引写冲突副本 + 记冲突行 ──
+    await SeedLocalAsync("doc.txt", localV, "local-doc");
+    var expected = ConflictResolver.Resolve(
+        new ConflictSide(localV, 0x10, true, "doc.txt"),
+        new ConflictSide(remoteV, 0x20, false, "doc.txt"));
+
+    var outcome = await coordinator.HandleAsync(
+        "doc.txt",
+        new ConflictSide(localV, 0x10, true, "doc.txt"),
+        new ConflictSide(remoteV, 0x20, false, "doc.txt"),
+        default);
+
+    Check("冲突：本地败方被改名（RemoteKeepsName）",
+        outcome.Status == ConflictStatus.RemoteKeepsName
+        && outcome.ConflictPath == expected.ConflictFileName);
+    Check("冲突：原路径腾空、冲突名下有内容",
+        !File.Exists(Path.Join(conflictRoot, "doc.txt"))
+        && File.ReadAllText(Path.Join(conflictRoot, expected.ConflictFileName)) == "local-doc");
+    Check("冲突：改名前进版本库（内容可恢复）",
+        outcome.BackupPath is not null
+        && File.Exists(outcome.BackupPath)
+        && File.ReadAllText(outcome.BackupPath) == "local-doc");
+
+    var conflictWrite = coordinator.BuildConflictWrite(outcome);
+    await cstore.ApplyRemoteAsync(cfolder.Id, cfolder.RootEntryId, [conflictWrite], default);
+    var conflictRowId = await coordinator.RecordAsync(outcome, default);
+    var recorded = await cconflicts.GetAsync(conflictRowId, default);
+
+    Check("冲突：副本进入索引（按冲突名可查到）",
+        (await IndexSnapshot.BuildAsync(cstore, cfolder, provider: null, default, includeTombstones: true))
+            is var afterWrite
+        && afterWrite.TryGetFile(expected.ConflictFileName, out var conflictFile)
+        && !conflictFile.Row.Deleted
+        && conflictFile.Row.Size == "local-doc".Length);
+    Check("冲突：conflict 表记录了原路径与败方路径",
+        recorded is { Resolved: false }
+        && recorded.Path == "doc.txt"
+        && recorded.LoserPath == expected.ConflictFileName);
+
+    // ── 1b. 证据：两侧设备/大小/时间/全文 SHA-256 ──
+    const string EvidenceLocal = "local-evidence";
+    const string EvidenceRemote = "remote-evidence";
+    await SeedLocalAsync("evidence.txt", localV, EvidenceLocal);
+    var evidenceOutcome = await coordinator.HandleAsync(
+        "evidence.txt",
+        new ConflictSide(localV, 0x10, true, "evidence.txt", Size: EvidenceLocal.Length, DeviceLabel: "device-local"),
+        new ConflictSide(remoteV, 0x20, false, "evidence.txt", Size: EvidenceRemote.Length, DeviceLabel: "device-remote"),
+        default);
+    await File.WriteAllTextAsync(Path.Join(conflictRoot, "evidence.txt"), EvidenceRemote);
+    var evidenceId = await coordinator.RecordAsync(evidenceOutcome, default);
+    var evidence = await cconflicts.GetAsync(evidenceId, default);
+
+    static string Sha256Hex(string text) =>
+        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
+
+    Check("冲突证据：两侧设备可读 ID",
+        evidence is not null
+        && evidence.Local.Device == "device-local"
+        && evidence.Remote.Device == "device-remote");
+    Check("冲突证据：两侧大小与 mtime",
+        evidence is not null
+        && evidence.Local.Size == EvidenceLocal.Length
+        && evidence.Remote.Size == EvidenceRemote.Length
+        && evidence.Local.MtimeUtc == localV.MtimeUtcTicks
+        && evidence.Remote.MtimeUtc == remoteV.MtimeUtcTicks);
+    Check("冲突证据：两侧全文哈希与内容一致",
+        evidence is not null
+        && evidence.Local.Hash is not null
+        && evidence.Remote.Hash is not null
+        && Convert.ToHexString(evidence.Local.Hash).ToLowerInvariant() == Sha256Hex(EvidenceLocal)
+        && Convert.ToHexString(evidence.Remote.Hash).ToLowerInvariant() == Sha256Hex(EvidenceRemote));
+
+    var again = await coordinator.HandleAsync(
+        "doc.txt",
+        new ConflictSide(localV, 0x10, true, "doc.txt"),
+        new ConflictSide(remoteV, 0x20, false, "doc.txt"),
+        default);
+    Check("冲突：原路径已空但副本在 → AlreadyMoved（崩溃恢复）",
+        again.Status == ConflictStatus.AlreadyMoved
+        && again.ConflictPath == expected.ConflictFileName);
+
+    // ── 2. 本地胜方：不改名、不动磁盘 ──
+    await SeedLocalAsync("win.txt", new FileVersion(localV.Vector, 9_000), "local-win");
+    var winOutcome = await coordinator.HandleAsync(
+        "win.txt",
+        new ConflictSide(new FileVersion(localV.Vector, 9_000), 0x10, true, "win.txt"),
+        new ConflictSide(remoteV, 0x20, false, "win.txt"),
+        default);
+    Check("冲突：本地胜方只报状态，不碰磁盘",
+        winOutcome.Status == ConflictStatus.LocalKeepsName
+        && File.ReadAllText(Path.Join(conflictRoot, "win.txt")) == "local-win");
+
+    // ── 3. 冲突名已被占用：不覆盖、不删除，挂起 ──
+    await SeedLocalAsync("clash.txt", localV, "clash-local");
+    var clashName = ConflictResolver.Resolve(
+        new ConflictSide(localV, 0x10, true, "clash.txt"),
+        new ConflictSide(remoteV, 0x20, false, "clash.txt")).ConflictFileName;
+    await File.WriteAllTextAsync(Path.Join(conflictRoot, clashName), "someone-else");
+    var clash = await coordinator.HandleAsync(
+        "clash.txt",
+        new ConflictSide(localV, 0x10, true, "clash.txt"),
+        new ConflictSide(remoteV, 0x20, false, "clash.txt"),
+        default);
+    Check("冲突：冲突名被占用 → Deferred 且两份都没丢",
+        clash.Status == ConflictStatus.Deferred
+        && File.ReadAllText(Path.Join(conflictRoot, "clash.txt")) == "clash-local"
+        && File.ReadAllText(Path.Join(conflictRoot, clashName)) == "someone-else");
+
+    // ── 4. 回滚：胜方没传成功时，败方必须回到原名 ──
+    await SeedLocalAsync("rollback.txt", localV, "rollback-local");
+    var rollbackOutcome = await coordinator.HandleAsync(
+        "rollback.txt",
+        new ConflictSide(localV, 0x10, true, "rollback.txt"),
+        new ConflictSide(remoteV, 0x20, false, "rollback.txt"),
+        default);
+    Check("前置：回滚前原路径已空",
+        rollbackOutcome.Status == ConflictStatus.RemoteKeepsName
+        && !File.Exists(Path.Join(conflictRoot, "rollback.txt")));
+    Check("冲突：回滚把败方移回原名",
+        await coordinator.RollbackAsync(rollbackOutcome, default)
+        && File.ReadAllText(Path.Join(conflictRoot, "rollback.txt")) == "rollback-local"
+        && !File.Exists(Path.Join(conflictRoot, rollbackOutcome.ConflictPath!)));
+
+    // ── 5. 路径越界不产生改名 ──
+    var escape = await coordinator.HandleAsync(
+        "../escape.txt",
+        new ConflictSide(localV, 0x10, true, "escape.txt"),
+        new ConflictSide(remoteV, 0x20, false, "escape.txt"),
+        default);
+    Check("冲突：越界路径被拒", escape.Status == ConflictStatus.Failed);
+
+    Check("收敛断言：文件名集合相同为 true",
+        ConflictCoordinator.VerifyConverged(["a", "b.sync-conflict"], ["b.sync-conflict", "a"]));
+    Check("收敛断言：名字不同为 false",
+        !ConflictCoordinator.VerifyConverged(["a", "b.sync-conflict-x"], ["a", "b.sync-conflict-y"]));
+    Check("收敛断言：数量不同为 false", !ConflictCoordinator.VerifyConverged(["a"], ["a", "b"]));
+
+    // ── 6. 选择结果把冲突单独交出来，且不混进传送计划 ──
+    var zBlock = new BlockRef(0, 5, H(90));
+    var remoteZ = new RemoteFile(
+        new FileEntry("z.txt", remoteV, false, false, [zBlock.Hash]), 2_000, [zBlock]);
+    var remoteA = new RemoteFile(
+        new FileEntry("a.txt", remoteV, false, false, [zBlock.Hash]), 2_000, [zBlock]);
+    var view = new LocalIndexView(
+        new Dictionary<string, LocalEntry>(StringComparer.Ordinal)
+        {
+            ["z.txt"] = new LocalEntry(localV, false, false, []),
+        },
+        new HashSet<BlockHash>());
+    var selection = TransferPlanner.Select([remoteZ, remoteA], view);
+    Check("选择：冲突只进 Conflicts，不进待传项",
+        selection.Tally.Conflict == 1
+        && selection.Conflicts.Count == 1
+        && selection.Conflicts[0].File.Path == "z.txt"
+        && selection.Items.Count == 1
+        && selection.Items[0].Path == "a.txt");
+
+    // ── 7. 三种裁决 ──
+    async ValueTask<(long Id, FileVersion Local, FileVersion Remote, string Loser)> SeedResolveAsync(
+        string stem)
+    {
+        var original = stem + ".txt";
+        var loser = ConflictNaming.Build(original, localV.MtimeUtcTicks, 0x10);
+        var originalFull = Path.Join(conflictRoot, original);
+        var loserFull = Path.Join(conflictRoot, loser);
+
+        await File.WriteAllTextAsync(originalFull, "remote-" + stem);
+        await File.WriteAllTextAsync(loserFull, "local-" + stem);
+        await cstore.ApplyRemoteAsync(
+            cfolder.Id,
+            cfolder.RootEntryId,
+            [
+                new RemoteEntryWrite(original, EntryType.File, ("remote-" + stem).Length,
+                    remoteV.MtimeUtcTicks, FileVersion.Encode(remoteV), false, []),
+                new RemoteEntryWrite(loser, EntryType.File, ("local-" + stem).Length,
+                    localV.MtimeUtcTicks, FileVersion.Encode(localV), false, []),
+            ],
+            default);
+
+        var id = await cconflicts.RecordAsync(
+            cfolder.Id, original, loser, 1_700_000_000_000,
+            new ConflictSideRow("device-local", ("local-" + stem).Length, localV.MtimeUtcTicks, null),
+            new ConflictSideRow("device-remote", ("remote-" + stem).Length, remoteV.MtimeUtcTicks, null),
+            default);
+        return (id, localV, remoteV, loser);
+    }
+
+    var commands = new ConflictCommands(cstore, 0x10);
+
+    var keepLocal = await SeedResolveAsync("keep-local");
+    Check("裁决：KeepLocal 返回 true",
+        await commands.ResolveAsync(keepLocal.Id, ConflictChoice.KeepLocal, default));
+    Check("裁决：KeepLocal 原路径换成败方内容",
+        File.ReadAllText(Path.Join(conflictRoot, "keep-local.txt")) == "local-keep-local"
+        && !File.Exists(Path.Join(conflictRoot, keepLocal.Loser)));
+    var keepLocalRow = await cstore.GetByParentName(cfolder.RootEntryId, "keep-local.txt".AsSpan(), default);
+    Check("裁决：KeepLocal 版本支配双方（合并后本地 +1）",
+        keepLocalRow is not null
+        && FileVersion.TryDecode(keepLocalRow.Version, out var merged)
+        && merged.Vector.Compare(keepLocal.Local.Vector) == VersionRelation.Greater
+        && merged.Vector.Compare(keepLocal.Remote.Vector) == VersionRelation.Greater);
+    var keepLocalTomb = await cstore.GetByParentName(cfolder.RootEntryId, keepLocal.Loser.AsSpan(), default);
+    Check("裁决：KeepLocal 冲突副本写成墓碑",
+        keepLocalTomb is { Deleted: true }
+        && (await cconflicts.GetAsync(keepLocal.Id, default)) is { Resolved: true });
+    Check("裁决：KeepLocal 覆盖前已备份远端内容",
+        Directory.GetFiles(Path.Join(conflictRoot, ".fsync-versions", cfolder.Id, "keep-local.txt"))
+            .Any(p => File.ReadAllText(p) == "remote-keep-local"));
+
+    var keepRemote = await SeedResolveAsync("keep-remote");
+    Check("裁决：KeepRemote 返回 true",
+        await commands.ResolveAsync(keepRemote.Id, ConflictChoice.KeepRemote, default));
+    Check("裁决：KeepRemote 保留原路径、删掉败方副本",
+        File.ReadAllText(Path.Join(conflictRoot, "keep-remote.txt")) == "remote-keep-remote"
+        && !File.Exists(Path.Join(conflictRoot, keepRemote.Loser)));
+    var keepRemoteTomb = await cstore.GetByParentName(cfolder.RootEntryId, keepRemote.Loser.AsSpan(), default);
+    Check("裁决：KeepRemote 败方行是墓碑",
+        keepRemoteTomb is { Deleted: true }
+        && (await cconflicts.GetAsync(keepRemote.Id, default)) is { Resolved: true });
+    Check("裁决：KeepRemote 删除前已备份本地内容",
+        Directory.GetFiles(Path.Join(conflictRoot, ".fsync-versions", cfolder.Id, keepRemote.Loser))
+            .Any(p => File.ReadAllText(p) == "local-keep-remote"));
+
+    var keepBoth = await SeedResolveAsync("keep-both");
+    Check("裁决：KeepBoth 返回 true 且两份都在",
+        await commands.ResolveAsync(keepBoth.Id, ConflictChoice.KeepBoth, default)
+        && File.Exists(Path.Join(conflictRoot, "keep-both.txt"))
+        && File.Exists(Path.Join(conflictRoot, keepBoth.Loser))
+        && (await cconflicts.GetAsync(keepBoth.Id, default)) is { Resolved: true });
+
+    Check("裁决：已解决的冲突再裁决返回 false",
+        !await commands.ResolveAsync(keepBoth.Id, ConflictChoice.KeepBoth, default));
+    Check("裁决：不存在的冲突返回 false",
+        !await commands.ResolveAsync(999_999, ConflictChoice.KeepBoth, default));
+}
+catch (Exception ex)
+{
+    failures++;
+    checks++;
+    Console.WriteLine($"  FAIL  冲突用例异常：{ex.GetType().Name} {ex.Message}");
+}
+finally
+{
+    try
+    {
+        Directory.Delete(conflictBase, recursive: true);
+    }
+    catch (IOException)
+    {
+        // 句柄释放延迟。
     }
 }
 

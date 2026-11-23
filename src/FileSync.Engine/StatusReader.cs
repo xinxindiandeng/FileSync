@@ -15,13 +15,22 @@ public sealed record FolderStatus(
     long TotalBytes,
     DateTimeOffset LastActivity);
 
+/// <summary>冲突一侧的证据视图。哈希为小写 HEX；旧库没有证据时为 null。</summary>
+public sealed record ConflictSideView(
+    string Device,
+    DateTimeOffset ModifiedAt,
+    long Size,
+    string? Hash);
+
 /// <summary>冲突视图（ENGN-M07-F2）。字段刻意保持"能展示"而不是"能执行"。</summary>
 public sealed record ConflictView(
     long Id,
     string FolderId,
     string Path,
     string LoserPath,
-    DateTimeOffset DetectedAt);
+    DateTimeOffset DetectedAt,
+    ConflictSideView Local,
+    ConflictSideView Remote);
 
 /// <summary>全局状态（ENGN-M07-F4）。由各文件夹状态聚合，不另算一遍。</summary>
 public sealed record GlobalStatus(
@@ -134,11 +143,21 @@ public sealed class StatusReader(
                 row.FolderId,
                 row.Path,
                 row.LoserPath,
-                DateTimeOffset.FromUnixTimeMilliseconds(row.DetectedUtc).ToLocalTime()));
+                DateTimeOffset.FromUnixTimeMilliseconds(row.DetectedUtc).ToLocalTime(),
+                ToView(row.Local),
+                ToView(row.Remote)));
         }
 
         return list;
     }
+
+    private static ConflictSideView ToView(ConflictSideRow side) => new(
+        side.Device,
+        side.MtimeUtc > 0
+            ? DateTimeOffset.FromUnixTimeMilliseconds(side.MtimeUtc).ToLocalTime()
+            : DateTimeOffset.MinValue,
+        side.Size,
+        side.Hash is null ? null : Convert.ToHexString(side.Hash).ToLowerInvariant());
 
     /// <summary>
     /// 全局状态：逐个文件夹取一次状态再聚合。空文件夹列表是合法输入（新装机）。

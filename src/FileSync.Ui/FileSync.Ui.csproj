@@ -56,12 +56,14 @@
   <Target Name="CopyDemoDaemon" AfterTargets="Build" DependsOnTargets="BuildDemoDaemon"
           Condition="'$(Configuration)' == 'Debug'">
     <ItemGroup>
-      <DemoDaemonFiles Include="$(MSBuildThisFileDirectory)..\FileSync.Host\bin\$(Configuration)\net11.0\FileSync.Host.*" />
+      <!-- 只复制 FileSync.Host.* 会漏掉 daemon 的依赖（FileSync.Core 等），
+           自动拉起时直接 FileNotFoundException。整个输出目录连 runtimes 一起复制。 -->
+      <DemoDaemonFiles Include="$(MSBuildThisFileDirectory)..\FileSync.Host\bin\$(Configuration)\net11.0\**\*" />
     </ItemGroup>
     <Warning Text="未找到演示 daemon 产物，UI 将无法自动拉起服务：@(DemoDaemonFiles)"
              Condition="'@(DemoDaemonFiles)' == ''" />
     <Copy SourceFiles="@(DemoDaemonFiles)"
-          DestinationFolder="$(OutDir)"
+          DestinationFiles="@(DemoDaemonFiles->'$(OutDir)%(RecursiveDir)%(Filename)%(Extension)')"
           SkipUnchangedFiles="true"
           ContinueOnError="true" />
   </Target>
