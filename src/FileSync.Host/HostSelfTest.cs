@@ -37,7 +37,7 @@ internal static class HostSelfTest
                 detail = "inject-failure：" + detail;
             }
 
-            Console.WriteLine($"{(ok ? "PASS" : "FAIL")}  {name}  ({detail})");
+            ConsoleOut.Line($"{(ok ? "PASS" : "FAIL")}  {name}  ({detail})");
             if (!ok)
             {
                 failed++;
@@ -488,9 +488,9 @@ internal static class HostSelfTest
         if (index < MinimumChecks)
         {
             failed++;
-            Console.WriteLine($"FAIL  自检项不足  checks={index} < {MinimumChecks}");
+            ConsoleOut.Line($"FAIL  自检项不足  checks={index} < {MinimumChecks}");
         }
-        Console.WriteLine(failed == 0
+        ConsoleOut.Line(failed == 0
             ? $"自检通过：{index} 项  checks={index} failed=0"
             : $"自检失败：{failed} 项未通过  checks={index} failed={failed}");
         return failed == 0;

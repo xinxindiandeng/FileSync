@@ -54,13 +54,13 @@ fi
 
 # name|dll|PASS 下限（下限 = 当前值留约 5% 余量；删减检查项必须有意为之并同步改这里）
 TESTS="
-Core|tests/FileSync.Core.Tests/bin/Debug/net11.0/FileSync.Core.Tests.dll|186
+Core|tests/FileSync.Core.Tests/bin/Debug/net11.0/FileSync.Core.Tests.dll|192
 Engine|tests/FileSync.Engine.Tests/bin/Debug/net11.0/FileSync.Engine.Tests.dll|167
 Integration|tests/FileSync.Integration.Tests/bin/Debug/net11.0/FileSync.Integration.Tests.dll|20
 FaultInjection|tests/FileSync.FaultInjection/bin/Debug/net11.0/FileSync.FaultInjection.dll|14
 Protocol|tests/FileSync.Protocol.Tests/bin/Debug/net11.0/FileSync.Protocol.Tests.dll|46
 Scanner|tests/FileSync.Scanner.Tests/bin/Debug/net11.0/FileSync.Scanner.Tests.dll|59
-Storage|tests/FileSync.Storage.Tests/bin/Debug/net11.0/FileSync.Storage.Tests.dll|212
+Storage|tests/FileSync.Storage.Tests/bin/Debug/net11.0/FileSync.Storage.Tests.dll|218
 Transport|tests/FileSync.Transport.Tests/bin/Debug/net11.0/FileSync.Transport.Tests.dll|60
 Ui.Core|tests/FileSync.Ui.Core.SelfCheck/bin/Debug/net11.0/FileSync.Ui.Core.SelfCheck.dll|28
 "
@@ -117,7 +117,7 @@ else
   bad "gate.ps1 静态门禁" "$(grep -E 'FAIL' "$ROOT/out/gate-ps1.log" | head -3 | tr '\n' ' ')"
 fi
 
-GATES="check-index check-config check-mode check-transfer check-delete check-conflict check-bigfile check-coldstart check-repair check-io"
+GATES="check-index check-config check-mode check-observability check-transfer check-delete check-conflict check-bigfile check-coldstart check-repair check-io"
 if [ "$FAST" -eq 0 ]; then
   GATES="$GATES check-aot"
 fi
@@ -139,5 +139,5 @@ for gate in $GATES; do
   fi
 done
 
-MIN_CHECKS="${MIN_CHECKS:-22}"
+MIN_CHECKS="${MIN_CHECKS:-23}"
 summary

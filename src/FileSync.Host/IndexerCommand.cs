@@ -37,7 +37,7 @@ internal static class IndexerCommand
         var fullPath = Path.GetFullPath(request.Path);
         if (!Directory.Exists(fullPath))
         {
-            Console.Error.WriteLine($"目录不存在：{fullPath}");
+            ConsoleOut.Error($"目录不存在：{fullPath}");
             return 3;
         }
 
@@ -117,7 +117,7 @@ internal static class IndexerCommand
 
             if (request.Json)
             {
-                Console.WriteLine(
+                ConsoleOut.Line(
                     $"{{\"db\":\"{Esc(db)}\",\"folder\":\"{Esc(folder.Id)}\",\"root\":{folder.RootEntryId}," +
                     $"\"files\":{summary.Files},\"directories\":{summary.Directories},\"skipped\":{summary.SkippedDirectories}," +
                     $"\"added\":{stats.Added},\"updated\":{stats.Updated},\"moved\":{stats.Moved}," +
@@ -129,22 +129,22 @@ internal static class IndexerCommand
                 return 0;
             }
 
-            Console.WriteLine($"索引库：{db}");
-            Console.WriteLine($"文件夹：{folder.Id} → {folder.LocalPath}（根条目 {folder.RootEntryId}）");
-            Console.WriteLine($"扫描：文件 {summary.Files}，目录 {summary.Directories}，跳过 {summary.SkippedDirectories}，耗时 {elapsed.TotalMilliseconds:F0} ms");
-            Console.WriteLine($"落库：新增 {stats.Added}，更新 {stats.Updated}，移动 {stats.Moved}，未变 {stats.Unchanged}，跳过 {stats.Skipped}");
-            Console.WriteLine($"本文件夹：文件 {scoped.Files}，字节 {scoped.TotalBytes}");
-            Console.WriteLine($"索引（全库）：文件 {global.Files}，墓碑 {global.DeletedFiles}，字节 {global.TotalBytes}");
+            ConsoleOut.Line($"索引库：{db}");
+            ConsoleOut.Line($"文件夹：{folder.Id} → {folder.LocalPath}（根条目 {folder.RootEntryId}）");
+            ConsoleOut.Line($"扫描：文件 {summary.Files}，目录 {summary.Directories}，跳过 {summary.SkippedDirectories}，耗时 {elapsed.TotalMilliseconds:F0} ms");
+            ConsoleOut.Line($"落库：新增 {stats.Added}，更新 {stats.Updated}，移动 {stats.Moved}，未变 {stats.Unchanged}，跳过 {stats.Skipped}");
+            ConsoleOut.Line($"本文件夹：文件 {scoped.Files}，字节 {scoped.TotalBytes}");
+            ConsoleOut.Line($"索引（全库）：文件 {global.Files}，墓碑 {global.DeletedFiles}，字节 {global.TotalBytes}");
             if (registered)
             {
-                Console.WriteLine($"已写入配置：{request.ConfigPath ?? ConfigLoader.DefaultPath}");
+                ConsoleOut.Line($"已写入配置：{request.ConfigPath ?? ConfigLoader.DefaultPath}");
             }
 
             return 0;
         }
         catch (StorageException ex)
         {
-            Console.Error.WriteLine($"索引失败：{ex.Message}");
+            ConsoleOut.Error($"索引失败：{ex.Message}");
             return 4;
         }
     }
@@ -161,8 +161,8 @@ internal static class IndexerCommand
         var config = loaded.Config;
         if (config.Folders.Length == 0)
         {
-            Console.Error.WriteLine($"配置里没有同步根：{configPath ?? ConfigLoader.DefaultPath}");
-            Console.Error.WriteLine("先跑一次：fsyncd --scan <目录>");
+            ConsoleOut.Error($"配置里没有同步根：{configPath ?? ConfigLoader.DefaultPath}");
+            ConsoleOut.Error("先跑一次：fsyncd --scan <目录>");
             return 2;
         }
 
@@ -181,12 +181,12 @@ internal static class IndexerCommand
         {
             var items = string.Join(',', results.Select(r =>
                 $"{{\"id\":\"{Esc(r.Id)}\",\"exit\":{r.Exit}}}"));
-            Console.WriteLine($"{{\"scanned\":{results.Count},\"failed\":{results.Count(r => r.Exit != 0)},\"folders\":[{items}]}}");
+            ConsoleOut.Line($"{{\"scanned\":{results.Count},\"failed\":{results.Count(r => r.Exit != 0)},\"folders\":[{items}]}}");
         }
         else
         {
-            Console.WriteLine();
-            Console.WriteLine($"共 {results.Count} 个同步根（跳过暂停的 {config.Folders.Length - active.Length} 个），失败 {results.Count(r => r.Exit != 0)} 个。");
+            ConsoleOut.Line();
+            ConsoleOut.Line($"共 {results.Count} 个同步根（跳过暂停的 {config.Folders.Length - active.Length} 个），失败 {results.Count(r => r.Exit != 0)} 个。");
         }
 
         return results.Any(r => r.Exit == 4) ? 4 : 0;
@@ -241,24 +241,24 @@ internal static class IndexerCommand
 
             if (json)
             {
-                Console.WriteLine(
+                ConsoleOut.Line(
                     $"{{\"db\":\"{Esc(db)}\",\"count\":{config.Folders.Length},\"files\":{totalFiles},\"bytes\":{totalBytes}," +
                     $"\"folders\":[{string.Join(',', rows)}]}}");
                 return 0;
             }
 
-            Console.WriteLine($"索引库：{db}");
-            Console.WriteLine($"同步根：{config.Folders.Length} 个（合计 文件 {totalFiles}，字节 {totalBytes}）");
+            ConsoleOut.Line($"索引库：{db}");
+            ConsoleOut.Line($"同步根：{config.Folders.Length} 个（合计 文件 {totalFiles}，字节 {totalBytes}）");
             foreach (var row in rows)
             {
-                Console.WriteLine(row);
+                ConsoleOut.Line(row);
             }
 
             return 0;
         }
         catch (StorageException ex)
         {
-            Console.Error.WriteLine($"读取索引失败：{ex.Message}");
+            ConsoleOut.Error($"读取索引失败：{ex.Message}");
             return 4;
         }
     }
@@ -302,16 +302,16 @@ internal static class IndexerCommand
                     $"\"remoteDevice\":\"{Esc(row.Remote.Device)}\",\"remoteSize\":{row.Remote.Size}," +
                     $"\"remoteMtimeUtc\":{row.Remote.MtimeUtc},\"remoteHash\":{HashJson(row.Remote.Hash)}}}");
 
-                Console.WriteLine(
+                ConsoleOut.Line(
                     $"{{\"db\":\"{Esc(db)}\",\"count\":{rows.Count},\"conflicts\":[{string.Join(',', items)}]}}");
                 return 0;
             }
 
-            Console.WriteLine($"索引库：{db}");
-            Console.WriteLine($"未解决冲突：{rows.Count} 条");
+            ConsoleOut.Line($"索引库：{db}");
+            ConsoleOut.Line($"未解决冲突：{rows.Count} 条");
             foreach (var row in rows)
             {
-                Console.WriteLine(
+                ConsoleOut.Line(
                     $"#{row.Id} {row.Path} → {row.LoserPath}  本地 {row.Local.Device} {row.Local.Size} B " +
                     $"{HashText(row.Local.Hash)}  远端 {row.Remote.Device} {row.Remote.Size} B {HashText(row.Remote.Hash)}");
             }
@@ -320,7 +320,7 @@ internal static class IndexerCommand
         }
         catch (StorageException ex)
         {
-            Console.Error.WriteLine($"读取冲突失败：{ex.Message}");
+            ConsoleOut.Error($"读取冲突失败：{ex.Message}");
             return 4;
         }
     }
@@ -366,7 +366,7 @@ internal static class IndexerCommand
         }
         catch (ConfigException ex)
         {
-            Console.Error.WriteLine($"配置无效（{ex.Code}）：{ex.Message}");
+            ConsoleOut.Error($"配置无效（{ex.Code}）：{ex.Message}");
             return (null, 5);
         }
     }

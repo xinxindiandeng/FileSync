@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using FileSync.Core;
+using FileSync.Core.Diagnostics;
 using Microsoft.Data.Sqlite;
 
 namespace FileSync.Storage;
@@ -22,11 +23,17 @@ public sealed class FailureStore
         "first_seen_utc, last_seen_utc, next_retry_utc, state, detail";
 
     private readonly IndexStore _store;
+    private readonly ILogger _log;
 
-    public FailureStore(IndexStore store)
+    /// <param name="log">
+    /// 可选。这里最该有日志：<see cref="RecordCoreAsync"/> 的失败分支会 <c>return 0</c> 把
+    /// "记录失败失败"吞掉 —— 结果是"文件坏了"这件事从所有视图里消失，而没人知道。
+    /// </param>
+    public FailureStore(IndexStore store, ILogger? log = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         _store = store;
+        _log = log ?? NullLogger.Instance;
     }
 
     /// <summary>
@@ -134,6 +141,15 @@ public sealed class FailureStore
                 }
 
                 transaction.Commit();
+
+                if (_log.IsEnabled(LogLevel.Warn))
+                {
+                    _log.Log(
+                        LogEvents.FailureUnreadable,
+                        LogLevel.Warn,
+                        $"{failure.RelPath}：{FormatCode(failure.Code)}（{state}）");
+                }
+
                 return id;
             }
             finally
@@ -143,13 +159,27 @@ public sealed class FailureStore
         }
         catch (StorageException ex)
         {
-            Debug.WriteLine($"[failure] 记录失败放弃：{ex.Message}");
+            LogAbandoned(ex);
             return 0;
         }
         catch (SqliteException ex)
         {
-            Debug.WriteLine($"[failure] 记录失败放弃：{ex.Message}");
+            LogAbandoned(ex);
             return 0;
+        }
+    }
+
+    /// <summary>
+    /// "记录失败"这件事本身失败了。<c>Debug.WriteLine</c> 只在挂着调试器时可见，
+    /// 而这条路径的后果是"坏文件从失败列表里消失"——必须是 Error 级。
+    /// </summary>
+    private void LogAbandoned(Exception ex)
+    {
+        Debug.WriteLine($"[failure] 记录失败放弃：{ex.Message}");
+
+        if (_log.IsEnabled(LogLevel.Error))
+        {
+            _log.Log(LogEvents.FailureUnreadable, LogLevel.Error, $"记录失败放弃：{ex.Message}", ex);
         }
     }
 

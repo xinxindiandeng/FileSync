@@ -1,4 +1,5 @@
 using FileSync.Core;
+using FileSync.Core.Diagnostics;
 
 // 自检入口：所有断言都在这里，失败即非零退出码。
 var failures = 0;
@@ -675,6 +676,176 @@ for (var i = 0; i < 60; i++)
 
 Check("对称性：Decide(a,b) ≡ Mirror(Decide(b,a))（60 组 × 4 策略）", symmetryOk);
 
+Console.WriteLine("== 诊断与自愈（B8）==");
+
+// B8 的核心断言不是"代码里有 RestartingLoop"，而是"连崩三次之后它还在跑"。
+// sleep 与 backoff 都注入成零耗时，才可能在自检里做这件事。
+var recordLog = new RecordingLogger();
+var backoffSeen = new List<TimeSpan>();
+var attempts = 0;
+var loop = new RestartingLoop(
+    recordLog,
+    null,
+    failures => TimeSpan.FromSeconds(failures),
+    (delay, _) =>
+    {
+        backoffSeen.Add(delay);
+        return Task.CompletedTask;
+    });
+
+await loop.RunAsync(
+    "selftest",
+    _ =>
+    {
+        attempts++;
+        if (attempts <= 3)
+        {
+            throw new StorageException("注入的瞬时失败");
+        }
+
+        return Task.CompletedTask;
+    },
+    CancellationToken.None);
+
+Check("自愈：连崩 3 次后仍执行第 4 次", attempts == 4);
+
+// 注入的是线性 1s/2s/3s，默认策略是 1s/2s/4s —— 两者能区分开，
+// 才证明"退避序列真的来自注入的参数"，而不是被实现里写死的常量覆盖。
+Check(
+    "自愈：退避序列来自注入的 backoff（1s/2s/3s）",
+    backoffSeen.Count == 3
+        && backoffSeen[0].TotalSeconds == 1
+        && backoffSeen[1].TotalSeconds == 2
+        && backoffSeen[2].TotalSeconds == 3);
+Check("自愈：连续失败 3 次、重启 3 次", loop.ConsecutiveFailures == 3 && loop.TotalRestarts == 3);
+
+var idsOk = recordLog.Entries.Count == 3;
+foreach (var entry in recordLog.Entries)
+{
+    idsOk &= entry.Id == LogEvents.LoopRestarting;
+}
+
+Check("自愈：每次失败都记一条带 EventId 的日志", idsOk);
+Check(
+    "自愈：前两次 Warn、第三次升 Error",
+    recordLog.Entries.Count == 3
+        && recordLog.Entries[0].Level == LogLevel.Warn
+        && recordLog.Entries[2].Level == LogLevel.Error);
+
+var capped = new List<TimeSpan>();
+var cappedLoop = new RestartingLoop(
+    null,
+    null,
+    null,
+    (delay, _) =>
+    {
+        capped.Add(delay);
+        return Task.CompletedTask;
+    });
+var cappedAttempts = 0;
+await cappedLoop.RunAsync(
+    "cap",
+    _ =>
+    {
+        if (++cappedAttempts <= 7)
+        {
+            throw new StorageException("持续失败");
+        }
+
+        return Task.CompletedTask;
+    },
+    CancellationToken.None);
+
+Check(
+    "自愈：退避 16s → 30s 封顶（不再翻倍）",
+    capped.Count == 7
+        && capped[4].TotalSeconds == 16
+        && capped[5].TotalSeconds == 30
+        && capped[6].TotalSeconds == 30);
+
+var cancelLog = new RecordingLogger();
+using var cancelSource = new CancellationTokenSource();
+var cancelLoop = new RestartingLoop(
+    cancelLog,
+    null,
+    _ => TimeSpan.Zero,
+    (_, _) => Task.CompletedTask);
+
+await cancelLoop.RunAsync(
+    "cancel",
+    token =>
+    {
+        cancelSource.Cancel();
+        token.ThrowIfCancellationRequested();
+        return Task.CompletedTask;
+    },
+    cancelSource.Token);
+
+Check(
+    "自愈：取消不算故障（不记日志、不计重启）",
+    cancelLoop.TotalRestarts == 0 && cancelLog.Entries.Count == 0);
+
+var once = 0;
+await new RestartingLoop().RunAsync(
+    "once",
+    _ =>
+    {
+        once++;
+        return Task.CompletedTask;
+    },
+    CancellationToken.None);
+Check("自愈：body 正常返回即结束，不重启（否则是忙循环）", once == 1);
+
+var metricsStore = new RecordingMetrics();
+var metricLoop = new RestartingLoop(
+    null,
+    metricsStore,
+    _ => TimeSpan.Zero,
+    (_, _) => Task.CompletedTask);
+var metricAttempts = 0;
+await metricLoop.RunAsync(
+    "metrics",
+    _ =>
+    {
+        if (++metricAttempts <= 2)
+        {
+            throw new StorageException("度量用失败");
+        }
+
+        return Task.CompletedTask;
+    },
+    CancellationToken.None);
+
+Check(
+    "自愈：失败次数与连续失败进 IMetrics",
+    metricsStore.Get("daemon.loop.failures") == 2
+        && metricsStore.Get("daemon.loop.consecutiveFailures") == 2);
+
 Console.WriteLine();
 Console.WriteLine(failures == 0 ? $"全部通过：{checks} 项检查" : $"失败 {failures} / {checks} 项");
 return failures == 0 ? 0 : 1;
+
+/// <summary>把日志条目留在内存里，供断言检查 EventId 与级别。</summary>
+internal sealed class RecordingLogger : ILogger
+{
+    public List<(EventId Id, LogLevel Level)> Entries { get; } = [];
+
+    public bool IsEnabled(LogLevel level) => true;
+
+    public void Log(EventId id, LogLevel level, string message) => Entries.Add((id, level));
+
+    public void Log(EventId id, LogLevel level, string message, Exception error) => Entries.Add((id, level));
+}
+
+internal sealed class RecordingMetrics : IMetrics
+{
+    private readonly Dictionary<string, long> _values = [];
+
+    public void Increment(string name, long delta = 1) => _values[name] = Get(name) + delta;
+
+    public void Observe(string name, long value) => _values[name] = value;
+
+    public IReadOnlyDictionary<string, long> Snapshot() => _values;
+
+    public long Get(string name) => _values.TryGetValue(name, out var value) ? value : 0;
+}

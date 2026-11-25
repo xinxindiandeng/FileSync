@@ -1,4 +1,5 @@
 using FileSync.Core;
+using FileSync.Core.Diagnostics;
 using FileSync.Engine;
 using FileSync.Ipc;
 using FileSync.Scanner;
@@ -41,6 +42,9 @@ public sealed class DaemonData : IAsyncDisposable
     private readonly string _dbPath;
     private readonly ulong _deviceShort;
     private readonly DateTimeOffset _startedAt = DateTimeOffset.Now;
+
+    /// <summary>连续失败、恢复条数这类"用户看不到但排障要看"的量。</summary>
+    private readonly IMetrics _metrics = HostDiagnostics.Metrics;
     private AppConfig _config;
     private long _seq;
     private string? _conflictSignature;
@@ -590,71 +594,13 @@ public sealed class DaemonData : IAsyncDisposable
 
     private async Task RunBackgroundAsync(CancellationToken ct)
     {
+        var loop = new RestartingLoop(HostDiagnostics.Log, _metrics);
+
         try
         {
-            using var store = IndexStore.Open(_dbPath);
-            store.Migrate();
-
-            var scheduler = new JournalScheduler(new JournalStore(store));
-            lock (_stateGate)
-            {
-                _scheduler = scheduler;
-            }
-
-            var recovered = await scheduler.RecoverAsync(ct).ConfigureAwait(false);
-            if (recovered > 0)
-            {
-                AddEvent("warn", "daemon", $"恢复 {recovered} 条上次中断的任务");
-            }
-
-            // 启动即核对一次：离线期间的变更不会触发 FSW，但必须进索引。
-            foreach (var folder in _config.Folders)
-            {
-                if (ct.IsCancellationRequested)
-                {
-                    return;
-                }
-
-                if (folder.Paused)
-                {
-                    continue;
-                }
-
-                StartWatch(folder, ct);
-                if (await scheduler.ScheduleScanAsync(folder.Id, ct).ConfigureAwait(false))
-                {
-                    _workSignal.Release();
-                }
-            }
-
-            while (!ct.IsCancellationRequested)
-            {
-                var items = await scheduler.ClaimScansAsync(4, ct).ConfigureAwait(false);
-                if (items.Count == 0)
-                {
-                    _ = await _workSignal.WaitAsync(TimeSpan.FromSeconds(1), ct).ConfigureAwait(false);
-                    continue;
-                }
-
-                foreach (var item in items)
-                {
-                    if (ct.IsCancellationRequested)
-                    {
-                        return;
-                    }
-
-                    await ExecuteScanAsync(scheduler, item, ct).ConfigureAwait(false);
-                }
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // 正常退出。
-        }
-        catch (Exception ex)
-        {
-            Console.Error.WriteLine($"后台同步已停止：{ex}");
-            AddEvent("error", "daemon", $"后台同步已停止：{ex.Message}", "FS-1001");
+            // 一次异常不再等于永久停摆：外层按 1s→30s 退避重跑，内层每次从干净状态重建
+            // （新的索引连接、新的 scheduler、重新挂 watcher）。
+            await loop.RunAsync("daemon", RunBackgroundOnceAsync, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -663,6 +609,87 @@ public sealed class DaemonData : IAsyncDisposable
                 _scheduler = null;
             }
         }
+
+        if (!ct.IsCancellationRequested)
+        {
+            AddEvent("warn", "daemon", $"后台同步已退出（累计重启 {loop.TotalRestarts} 次）", "FS-1001");
+        }
+    }
+
+    /// <summary>
+    /// 后台协调的"一轮"。正常返回只有一种情况：取消。抛异常则交给
+    /// <see cref="RestartingLoop"/> 退避重跑 —— 所以这里**不要**吞异常。
+    /// </summary>
+    private async Task RunBackgroundOnceAsync(CancellationToken ct)
+    {
+        // 重启后旧 watcher 捕获的是上一轮的 scheduler（连接已随 using 释放）。
+        // 不摘掉就会把变更投给一条坏连接；注册本身是幂等的，重来一遍即可。
+        StopAllWatches();
+
+        using var store = IndexStore.Open(_dbPath);
+        store.Migrate();
+
+        var scheduler = new JournalScheduler(new JournalStore(store, HostDiagnostics.Log));
+        lock (_stateGate)
+        {
+            _scheduler = scheduler;
+        }
+
+        var recovered = await scheduler.RecoverAsync(ct).ConfigureAwait(false);
+        _metrics.Observe("daemon.journal.recovered", recovered);
+
+        if (recovered > 0)
+        {
+            AddEvent("warn", "daemon", $"恢复 {recovered} 条上次中断的任务");
+            if (HostDiagnostics.Log.IsEnabled(LogLevel.Info))
+            {
+                HostDiagnostics.Log.Log(
+                    LogEvents.IndexRecovered,
+                    LogLevel.Info,
+                    $"启动恢复：{recovered} 条 Inflight 任务退回 Pending");
+            }
+        }
+
+        // 启动即核对一次：离线期间的变更不会触发 FSW，但必须进索引。
+        foreach (var folder in _config.Folders)
+        {
+            if (ct.IsCancellationRequested)
+            {
+                return;
+            }
+
+            if (folder.Paused)
+            {
+                continue;
+            }
+
+            StartWatch(folder, ct);
+            if (await scheduler.ScheduleScanAsync(folder.Id, ct).ConfigureAwait(false))
+            {
+                _workSignal.Release();
+            }
+        }
+
+        while (!ct.IsCancellationRequested)
+        {
+            var items = await scheduler.ClaimScansAsync(4, ct).ConfigureAwait(false);
+            if (items.Count == 0)
+            {
+                _ = await _workSignal.WaitAsync(TimeSpan.FromSeconds(1), ct).ConfigureAwait(false);
+                continue;
+            }
+
+            foreach (var item in items)
+            {
+                if (ct.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                await ExecuteScanAsync(scheduler, item, ct).ConfigureAwait(false);
+            }
+        }
+
     }
 
     private async ValueTask ExecuteScanAsync(
@@ -673,6 +700,14 @@ public sealed class DaemonData : IAsyncDisposable
         var folder = _config.Folders.FirstOrDefault(f => f.Id == item.FolderId);
         if (folder is null || folder.Paused)
         {
+            if (folder is null && HostDiagnostics.Log.IsEnabled(LogLevel.Info))
+            {
+                HostDiagnostics.Log.Log(
+                    LogEvents.FolderMissing,
+                    LogLevel.Info,
+                    $"journal 项 {item.Id} 属于已移除的文件夹 {item.FolderId}，直接结算");
+            }
+
             await scheduler.SettleAsync(
                 item,
                 JournalState.Done,
@@ -831,6 +866,23 @@ public sealed class DaemonData : IAsyncDisposable
                 AddEvent("error", folderId, $"安排扫描失败：{ex.Message}", "FS-1001");
             }
         });
+    }
+
+    /// <summary>摘掉全部本地监视。后台循环重启前必须调用，否则旧 watcher 会把变更
+    /// 投给上一轮的 scheduler。</summary>
+    private void StopAllWatches()
+    {
+        List<FolderWatch> stale;
+        lock (_stateGate)
+        {
+            stale = [.. _watches.Values];
+            _watches.Clear();
+        }
+
+        foreach (var watch in stale)
+        {
+            watch.Dispose();
+        }
     }
 
     private void StopWatch(string folderId)

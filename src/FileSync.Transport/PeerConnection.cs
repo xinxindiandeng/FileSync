@@ -5,6 +5,7 @@ using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Threading.Channels;
 using FileSync.Core;
+using FileSync.Core.Diagnostics;
 using FileSync.Protocol;
 using FileSync.Protocol.Wire;
 using Google.Protobuf;
@@ -37,6 +38,7 @@ public sealed class PeerConnection : IAsyncDisposable
     private readonly FrameWriter _frameWriter = new();
     private readonly Channel<OutboundFrame> _outbound;
     private readonly CancellationTokenSource _lifetime = new();
+    private readonly ILogger _log;
     private Task _pump = Task.CompletedTask;
     private volatile PeerState _state = PeerState.Idle;
     private int _disposed;
@@ -71,11 +73,12 @@ public sealed class PeerConnection : IAsyncDisposable
     /// </summary>
     private const int PipeBufferBytes = 128 << 10;
 
-    internal PeerConnection(SslStream ssl, TcpClient tcp, DeviceId peerId)
+    internal PeerConnection(SslStream ssl, TcpClient tcp, DeviceId peerId, ILogger? log = null)
     {
         _ssl = ssl;
         _tcp = tcp;
         PeerId = peerId;
+        _log = log ?? NullLogger.Instance;
         _reader = PipeReader.Create(
             ssl,
             new StreamPipeReaderOptions(
@@ -244,6 +247,16 @@ public sealed class PeerConnection : IAsyncDisposable
 
                 if (result != FrameReadResult.Ok)
                 {
+                    // 断连原因是调用方唯一能看到的枚举值；"校验失败"与"对端关闭"在运维上是两件事，
+                    // 但在上层都只是 result != Ok。这条日志是它们唯一的区别。
+                    if (result == FrameReadResult.BadChecksum && _log.IsEnabled(LogLevel.Warn))
+                    {
+                        _log.Log(
+                            LogEvents.FrameBadChecksum,
+                            LogLevel.Warn,
+                            $"帧 CRC 校验失败（对端 {PeerId.ToBase32()[..16]}…），断开连接");
+                    }
+
                     return result;
                 }
 

@@ -5,11 +5,11 @@ using System.Diagnostics;
 
 // 演示 daemon 入口（HOST-M01：入口分派）。
 // 真实产品的 daemon 还会做 SCM 集成与日志落盘；这里保持最小。
-Console.OutputEncoding = System.Text.Encoding.UTF8;
+ConsoleOut.EnsureUtf8();
 
 if (args.Contains("--version") || args.Contains("-v"))
 {
-    Console.WriteLine("fsyncd 0.1.0-demo (ipc v" + IpcProtocol.Version + ")");
+    ConsoleOut.Line("fsyncd 0.1.0-demo (ipc v" + IpcProtocol.Version + ")");
     return 0;
 }
 
@@ -174,7 +174,7 @@ if (pullHost is not null)
     var into = ArgValue(args, "--into");
     if (peerId is null || into is null)
     {
-        Console.Error.WriteLine("--pull 需要 --peer-id <Base32> 与 --into <目录>");
+        ConsoleOut.Error("--pull 需要 --peer-id <Base32> 与 --into <目录>");
         return 2;
     }
 
@@ -219,14 +219,14 @@ if (resolveText is not null)
 {
     if (!long.TryParse(resolveText, out var conflictId) || conflictId <= 0)
     {
-        Console.Error.WriteLine($"冲突 id 必须是正整数：{resolveText}");
+        ConsoleOut.Error($"冲突 id 必须是正整数：{resolveText}");
         return 2;
     }
 
     var choice = ArgValue(args, "--choice");
     if (choice is null)
     {
-        Console.Error.WriteLine("--resolve-conflict 需要 --choice local|remote|both");
+        ConsoleOut.Error("--resolve-conflict 需要 --choice local|remote|both");
         return 2;
     }
 
@@ -239,20 +239,20 @@ if (resolveText is not null)
 // 之前"有参数就打印用法"把 --config/--db 挡在 daemon 外，UI 想用非默认配置就无路可走。
 if (args.Length > 0 && !IsDaemonInvocation(args))
 {
-    Console.WriteLine("用法：FileSync.Host [--version | --selftest [--inject-failure=N]]");
-    Console.WriteLine("      FileSync.Host [--config <配置路径>] [--db <索引库路径>]   # 启动 daemon");
-    Console.WriteLine("      FileSync.Host --scan <目录> [--db <索引库路径>] [--folder <文件夹id>] [--config <配置路径>] [--json]");
-    Console.WriteLine("      FileSync.Host --scan-all [--db] [--config] [--json]");
-    Console.WriteLine("      FileSync.Host --folders [--db] [--config] [--json]");
-    Console.WriteLine("      FileSync.Host --conflicts [--folder <id>] [--db] [--config] [--json]");
-    Console.WriteLine("      FileSync.Host --snapshot [--folder <id>|--path <目录>] [--db] [--config] [--json]");
-    Console.WriteLine("      FileSync.Host --failures [--folder <id>] [--db] [--config] [--json]");
-    Console.WriteLine("      FileSync.Host --repair [--folder <id>] [--rel <相对路径>] [--db] [--config] [--json]");
-    Console.WriteLine("      FileSync.Host --serve [--folder <id>|--path <目录>] [--port <端口>] [--bind <地址>] [--id-file <路径>] [--once]");
-    Console.WriteLine("      FileSync.Host --pull <主机> --peer-id <Base32> --into <目录> [--port] [--folder <id>] [--limit-kbps N] [--allow-deletes] [--json]");
-    Console.WriteLine("      FileSync.Host --delete <相对路径> [--folder <id>|--path <目录>] [--db] [--config] [--json]");
-    Console.WriteLine("      FileSync.Host --resolve-conflict <id> --choice local|remote|both [--db] [--config] [--json]");
-    Console.WriteLine($"      默认配置：{ConfigLoader.DefaultPath}");
+    ConsoleOut.Line("用法：FileSync.Host [--version | --selftest [--inject-failure=N]]");
+    ConsoleOut.Line("      FileSync.Host [--config <配置路径>] [--db <索引库路径>]   # 启动 daemon");
+    ConsoleOut.Line("      FileSync.Host --scan <目录> [--db <索引库路径>] [--folder <文件夹id>] [--config <配置路径>] [--json]");
+    ConsoleOut.Line("      FileSync.Host --scan-all [--db] [--config] [--json]");
+    ConsoleOut.Line("      FileSync.Host --folders [--db] [--config] [--json]");
+    ConsoleOut.Line("      FileSync.Host --conflicts [--folder <id>] [--db] [--config] [--json]");
+    ConsoleOut.Line("      FileSync.Host --snapshot [--folder <id>|--path <目录>] [--db] [--config] [--json]");
+    ConsoleOut.Line("      FileSync.Host --failures [--folder <id>] [--db] [--config] [--json]");
+    ConsoleOut.Line("      FileSync.Host --repair [--folder <id>] [--rel <相对路径>] [--db] [--config] [--json]");
+    ConsoleOut.Line("      FileSync.Host --serve [--folder <id>|--path <目录>] [--port <端口>] [--bind <地址>] [--id-file <路径>] [--once]");
+    ConsoleOut.Line("      FileSync.Host --pull <主机> --peer-id <Base32> --into <目录> [--port] [--folder <id>] [--limit-kbps N] [--allow-deletes] [--json]");
+    ConsoleOut.Line("      FileSync.Host --delete <相对路径> [--folder <id>|--path <目录>] [--db] [--config] [--json]");
+    ConsoleOut.Line("      FileSync.Host --resolve-conflict <id> --choice local|remote|both [--db] [--config] [--json]");
+    ConsoleOut.Line($"      默认配置：{ConfigLoader.DefaultPath}");
     return 2;
 }
 
@@ -303,18 +303,14 @@ static string? ArgValue(string[] argv, string name)
 }
 
 using var cts = new CancellationTokenSource();
-Console.CancelKeyPress += (_, e) =>
-{
-    e.Cancel = true;
-    cts.Cancel();
-};
+ConsoleOut.OnCancel(cts.Cancel);
 
 // 单实例互斥：UI 每次启动都会尝试拉起 daemon，
 // 已有实例时新进程应立刻退出，而不是再开一组管道实例。
 using var mutex = new Mutex(true, @"Local\FSync.Host.Demo", out var createdNew);
 if (!createdNew)
 {
-    Console.WriteLine("FSync 演示服务已在运行。");
+    ConsoleOut.Line("FSync 演示服务已在运行。");
     return 0;
 }
 
@@ -325,12 +321,12 @@ try
 }
 catch (ConfigException ex)
 {
-    Console.Error.WriteLine($"配置无效（{ex.Code}）：{ex.Message}");
+    ConsoleOut.Error($"配置无效（{ex.Code}）：{ex.Message}");
     return 5;
 }
 catch (StorageException ex)
 {
-    Console.Error.WriteLine($"打开索引失败：{ex.Message}");
+    ConsoleOut.Error($"打开索引失败：{ex.Message}");
     return 4;
 }
 
@@ -342,10 +338,10 @@ data.StartBackground(cts.Token);
 // 停止服务走 IPC：先回执，再稍等一拍让响应写完，然后取消接受循环。
 var server = new IpcServer(data, () => _ = Task.Delay(200).ContinueWith(_ => cts.Cancel()));
 
-Console.WriteLine($"FSync 演示服务已启动，管道：{IpcProtocol.PipePath}");
-Console.WriteLine($"配置：{data.ConfigPath}");
-Console.WriteLine($"索引：{data.DbPath}");
-Console.WriteLine("按 Ctrl+C 退出。");
+ConsoleOut.Line($"FSync 演示服务已启动，管道：{IpcProtocol.PipePath}");
+ConsoleOut.Line($"配置：{data.ConfigPath}");
+ConsoleOut.Line($"索引：{data.DbPath}");
+ConsoleOut.Line("按 Ctrl+C 退出。");
 
 try
 {
@@ -356,5 +352,5 @@ catch (OperationCanceledException)
     // 正常退出（Ctrl+C 或 daemon.shutdown）。
 }
 
-Console.WriteLine("FSync 演示服务已停止。");
+ConsoleOut.Line("FSync 演示服务已停止。");
 return 0;

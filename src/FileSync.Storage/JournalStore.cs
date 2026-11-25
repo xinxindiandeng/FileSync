@@ -1,4 +1,5 @@
 using FileSync.Core;
+using FileSync.Core.Diagnostics;
 using Microsoft.Data.Sqlite;
 
 namespace FileSync.Storage;
@@ -60,11 +61,17 @@ public sealed class JournalStore
         "SELECT id, folder_id, entry_id, action, state, attempts, not_before, payload";
 
     private readonly IndexStore _store;
+    private readonly ILogger _log;
 
-    public JournalStore(IndexStore store)
+    /// <param name="log">
+    /// 可选：库不决定"往哪写"，但死信这种"再也不会自动重试"的事件必须有人知道。
+    /// 不给就用 <see cref="NullLogger"/>，测试与一次性 CLI 不需要配日志。
+    /// </param>
+    public JournalStore(IndexStore store, ILogger? log = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         _store = store;
+        _log = log ?? NullLogger.Instance;
     }
 
     /// <summary>
@@ -292,10 +299,14 @@ public sealed class JournalStore
                 transaction.Commit();
             }
 
-            if (deadLettered)
+            if (deadLettered && _log.IsEnabled(LogLevel.Warn))
             {
-                // ponytail: 结构化日志/告警在 M2 接入 Host 的 LoggerMessage 时替换。
-                Console.Error.WriteLine($"[journal] 任务 {id} 失败 {MaxAttempts} 次，转为死信：{error}");
+                // 死信是"再也不会自动重试"的终态：这条日志是它唯一的外部痕迹。
+                // 放在 commit 之后 —— 事务回滚了就不该对外宣告"已转死信"。
+                _log.Log(
+                    LogEvents.JournalDeadletter,
+                    LogLevel.Warn,
+                    $"任务 {id} 失败 {MaxAttempts} 次，转为死信：{error}");
             }
         }
         catch (SqliteException ex)

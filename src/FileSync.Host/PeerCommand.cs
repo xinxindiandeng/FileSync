@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using FileSync.Core;
+using FileSync.Core.Diagnostics;
 using FileSync.Engine;
 using FileSync.Protocol;
 using FileSync.Protocol.Wire;
@@ -72,25 +73,25 @@ internal static class PeerCommand
             var folder = await ResolveFolderAsync(store, config, request.FolderId, request.Path).ConfigureAwait(false);
             if (folder is null)
             {
-                Console.Error.WriteLine("找不到要服务的同步根：给 --folder <id>，或先跑一次 --scan <目录>");
+                ConsoleOut.Error("找不到要服务的同步根：给 --folder <id>，或先跑一次 --scan <目录>");
                 return 2;
             }
 
             var mode = ResolveMode(config, folder.Id);
             if (!mode.AllowsSend())
             {
-                Console.Error.WriteLine(
+                ConsoleOut.Error(
                     $"同步根 {folder.Id} 是 receiveOnly：不向外提供数据（--serve 已拒绝；如果需要发布请改 mode）");
                 return 2;
             }
 
             if (!Directory.Exists(folder.LocalPath))
             {
-                Console.Error.WriteLine($"同步根不存在：{folder.LocalPath}");
+                ConsoleOut.Error($"同步根不存在：{folder.LocalPath}");
                 return 3;
             }
 
-            Console.WriteLine($"构建索引快照：{folder.Id} → {folder.LocalPath}（首次会按需计算块哈希）");
+            ConsoleOut.Line($"构建索引快照：{folder.Id} → {folder.LocalPath}（首次会按需计算块哈希）");
             var started = DateTimeOffset.Now;
             var progress = new SnapshotProgressPrinter();
 
@@ -140,7 +141,7 @@ internal static class PeerCommand
                 }
             }
 
-            Console.WriteLine(
+            ConsoleOut.Line(
                 $"快照：文件 {snapshot.Files.Count - tombstones}，目录 {snapshot.Directories.Count}，字节 {snapshot.TotalBytes}，" +
                 $"不可读 {blocked}，读取期间在变 {unstable}，墓碑 {tombstones}，耗时 {(DateTimeOffset.Now - started).TotalMilliseconds:F0} ms" +
                 $"（块表构建 {progress.Last.Built}，缓存 {progress.Last.Cached}，库内提交 {store.BlockTableCommits} 次）");
@@ -151,21 +152,21 @@ internal static class PeerCommand
 
             using var connector = new PeerConnector(identity, capabilities, listen, deviceName: config.Device.Name);
 
-            Console.WriteLine($"peer-id: {identity.DisplayId}");
-            Console.WriteLine($"endpoint: {connector.ListenEndPoint}");
+            ConsoleOut.Line($"peer-id: {identity.DisplayId}");
+            ConsoleOut.Line($"endpoint: {connector.ListenEndPoint}");
             if (!string.IsNullOrWhiteSpace(request.IdFile))
             {
                 await File.WriteAllTextAsync(Path.GetFullPath(request.IdFile), identity.DisplayId, ct).ConfigureAwait(false);
             }
 
-            Console.Out.Flush();
+            ConsoleOut.Flush();
 
             while (!ct.IsCancellationRequested)
             {
                 var accepted = await connector.AcceptAsync(isTrusted: null, ct).ConfigureAwait(false);
                 if (!accepted.IsConnected)
                 {
-                    Console.Error.WriteLine($"接受连接失败：{accepted.Outcome}");
+                    ConsoleOut.Error($"接受连接失败：{accepted.Outcome}");
 
                     // 单个坏客户端不能打掉常驻服务；500ms 退避防止对端疯狂重连把这里变成忙循环。
                     await Task.Delay(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false);
@@ -173,12 +174,12 @@ internal static class PeerCommand
                 }
 
                 await using var connection = accepted.Connection!;
-                Console.WriteLine($"已连接：{connection.PeerId.ToBase32()[..16]}…");
+                ConsoleOut.Line($"已连接：{connection.PeerId.ToBase32()[..16]}…");
 
                 var connCpu = CpuMs();
                 var connClock = Stopwatch.StartNew();
                 var sent = await SendIndexAsync(connection, snapshot, ct).ConfigureAwait(false);
-                Console.WriteLine($"索引已发送：{sent} 批 / {snapshot.Files.Count + snapshot.Directories.Count} 条");
+                ConsoleOut.Line($"索引已发送：{sent} 批 / {snapshot.Files.Count + snapshot.Directories.Count} 条");
 
                 var served = 0;
                 var failed = 0;
@@ -221,13 +222,24 @@ internal static class PeerCommand
                     },
                     ct).ConfigureAwait(false);
 
-                Console.WriteLine($"连接结束（{result}）：应答块 {served}，拒绝 {failed}");
+                ConsoleOut.Line($"连接结束（{result}）：应答块 {served}，拒绝 {failed}");
                 // 基准用它算"服务端每秒吐了多少字节、花掉多少 CPU"。
                 // 必须在这里打印（而不是只写 --json）：--serve 没有 --json 形态，
                 // 而基准脚本要跑的就是真实的那条命令。
-                Console.WriteLine(
+                ConsoleOut.Line(
                     $"连接统计：{served} 块，耗时 {connClock.ElapsedMilliseconds} ms，CPU {CpuMs() - connCpu} ms");
-                Console.Out.Flush();
+                ConsoleOut.Flush();
+
+                // stdout 那一行是基准脚本的输入（`tools/bench-transfer.sh` 解析"耗时 … CPU …"），
+                // 不能改成日志。这里补一条带 EventId 的，让"谁连的、连了多久、拒绝多少"能进日志流。
+                if (HostDiagnostics.Log.IsEnabled(LogLevel.Info))
+                {
+                    HostDiagnostics.Log.Log(
+                        LogEvents.ServeStats,
+                        LogLevel.Info,
+                        $"连接结束（{result}）：应答 {served} 块、拒绝 {failed}，"
+                        + $"耗时 {connClock.ElapsedMilliseconds} ms，CPU {CpuMs() - connCpu} ms");
+                }
 
                 if (request.Once)
                 {
@@ -239,7 +251,7 @@ internal static class PeerCommand
         }
         catch (StorageException ex)
         {
-            Console.Error.WriteLine($"索引失败：{ex.Message}");
+            ConsoleOut.Error($"索引失败：{ex.Message}");
             return 4;
         }
     }
@@ -250,7 +262,7 @@ internal static class PeerCommand
 
         if (!TryParsePeer(request.PeerId, out var peerId))
         {
-            Console.Error.WriteLine($"对端指纹无效（要 Base32 的 56 字符）：{request.PeerId}");
+            ConsoleOut.Error($"对端指纹无效（要 Base32 的 56 字符）：{request.PeerId}");
             return 2;
         }
 
@@ -266,7 +278,7 @@ internal static class PeerCommand
             var mode = ResolveMode(config, folderId);
             if (!mode.AllowsReceive())
             {
-                Console.Error.WriteLine(
+                ConsoleOut.Error(
                     $"同步根 {folderId} 是 sendOnly：不允许接收对端变更（pull 已拒绝，目标目录与索引均未写入）");
                 return 2;
             }
@@ -297,22 +309,27 @@ internal static class PeerCommand
             }
 
             var endpoint = new IPEndPoint(hostAddress, request.Port);
-            Console.WriteLine($"拨号 {endpoint} …");
+            ConsoleOut.Line($"拨号 {endpoint} …");
             var dial = await connector.DialAsync(endpoint, peerId, ct).ConfigureAwait(false);
             if (!dial.IsConnected)
             {
-                Console.Error.WriteLine($"连接失败：{dial.Outcome}");
+                ConsoleOut.Error($"连接失败：{dial.Outcome}");
                 return 6;
             }
 
             await using var connection = dial.Connection!;
-            Console.WriteLine($"已连接：{connection.PeerHello.DeviceName}（{connection.PeerId.ToBase32()[..16]}…）");
+            ConsoleOut.Line($"已连接：{connection.PeerHello.DeviceName}（{connection.PeerId.ToBase32()[..16]}…）");
 
             TokenBucket? bucket = request.LimitKbps > 0
                 ? new TokenBucket((long)request.LimitKbps * 1024 / 8)
                 : null;
 
-            using var pipeline = new BlockPipeline(connection, credits: 16, timeout: TimeSpan.FromSeconds(30), bucket: bucket);
+            using var pipeline = new BlockPipeline(
+                connection,
+                credits: 16,
+                timeout: TimeSpan.FromSeconds(30),
+                bucket: bucket,
+                log: HostDiagnostics.Log);
             var inbox = new IndexInbox();
 
             var loop = connection.RunReceiveLoopAsync(
@@ -351,7 +368,7 @@ internal static class PeerCommand
             }
             catch (TimeoutException)
             {
-                Console.Error.WriteLine($"等索引超时（{IndexTimeout.TotalSeconds:F0} s）：对端没有推送索引");
+                ConsoleOut.Error($"等索引超时（{IndexTimeout.TotalSeconds:F0} s）：对端没有推送索引");
                 return 7;
             }
 
@@ -379,7 +396,7 @@ internal static class PeerCommand
 
             var remoteTombstones = tombstoneWrites.Count;
 
-            Console.WriteLine(
+            ConsoleOut.Line(
                 $"对端索引：批 {batches.Length}，条目 {remoteEntries}，其中文件 {liveRemoteFiles}，" +
                 $"目录 {dirs.Count}，墓碑 {remoteTombstones}（目录 {dirTombstones.Count}）");
 
@@ -437,7 +454,7 @@ internal static class PeerCommand
                 {
                     // 调用方把非并发条目塞进来了：是需求计算的 bug，不是用户输入。
                     conflictsFailed++;
-                    Console.Error.WriteLine($"冲突裁决失败：{candidate.File.Path}（{ex.Message}）");
+                    ConsoleOut.Error($"冲突裁决失败：{candidate.File.Path}（{ex.Message}）");
                     continue;
                 }
 
@@ -459,7 +476,7 @@ internal static class PeerCommand
                                 conflictsFailed++;
                             }
 
-                            Console.Error.WriteLine($"冲突条目没有块表，暂不处理：{candidate.File.Path}");
+                            ConsoleOut.Error($"冲突条目没有块表，暂不处理：{candidate.File.Path}");
                             break;
                         }
 
@@ -469,12 +486,12 @@ internal static class PeerCommand
 
                     case ConflictStatus.Deferred:
                         conflictsDeferred++;
-                        Console.Error.WriteLine($"冲突挂起：{candidate.File.Path}（{outcome.Detail}）");
+                        ConsoleOut.Error($"冲突挂起：{candidate.File.Path}（{outcome.Detail}）");
                         break;
 
                     case ConflictStatus.Failed:
                         conflictsFailed++;
-                        Console.Error.WriteLine($"冲突失败：{candidate.File.Path}（{outcome.Detail}）");
+                        ConsoleOut.Error($"冲突失败：{candidate.File.Path}（{outcome.Detail}）");
                         break;
 
                     default:
@@ -487,13 +504,13 @@ internal static class PeerCommand
             itemsToFetch.AddRange(conflictFetches);
 
             var plan = TransferPlanner.Plan(folder.Id, itemsToFetch, [new PeerCapacity(connection.PeerId)]);
-            Console.WriteLine(
+            ConsoleOut.Line(
                 $"需求：整份 {selection.Tally.All}，缺块 {selection.Tally.Partial}，相同 {selection.Tally.None}，" +
                 $"冲突 {selection.Tally.Conflict}，需推送 {selection.Tally.Push}，不可读 {selection.Tally.Unreadable}");
-            Console.WriteLine(
+            ConsoleOut.Line(
                 $"冲突：检测 {selection.Conflicts.Count}，待保留副本 {pendingConflicts.Count}，" +
                 $"挂起 {conflictsDeferred}，失败 {conflictsFailed}");
-            Console.WriteLine($"计划：{plan.Files.Count} 个文件 / {plan.TotalBlocks} 块 / {plan.TotalBytes} 字节");
+            ConsoleOut.Line($"计划：{plan.Files.Count} 个文件 / {plan.TotalBlocks} 块 / {plan.TotalBytes} 字节");
 
             var sources = new Dictionary<DeviceId, IBlockSource>
             {
@@ -543,7 +560,7 @@ internal static class PeerCommand
                     else
                     {
                         conflictsFailed++;
-                        Console.Error.WriteLine(
+                        ConsoleOut.Error(
                             $"冲突回滚失败：{pending.Path}（副本保留在 {pending.ConflictPath}）");
                     }
 
@@ -558,7 +575,7 @@ internal static class PeerCommand
                 if (failure.Path is not null && selection.Conflicts.Any(c =>
                         string.Equals(c.File.Path, failure.Path, StringComparison.OrdinalIgnoreCase)))
                 {
-                    Console.Error.WriteLine($"冲突胜方传输失败：{failure.Path}（{failure.Status}）{failure.Detail}");
+                    ConsoleOut.Error($"冲突胜方传输失败：{failure.Path}（{failure.Status}）{failure.Detail}");
                 }
             }
 
@@ -615,7 +632,7 @@ internal static class PeerCommand
 
                 if (dryRun)
                 {
-                    Console.Error.WriteLine(
+                    ConsoleOut.Error(
                         $"删除被保护拦住（{deleteDecision}）：待删 {deletions.Count} / 索引 {liveEntries} 条。" +
                         "确认无误后加 --allow-deletes 再跑一次。");
                 }
@@ -686,7 +703,7 @@ internal static class PeerCommand
                 catch (StorageException ex)
                 {
                     conflictsFailed++;
-                    Console.Error.WriteLine($"冲突记录失败：{outcome.Path}（{ex.Message}）");
+                    ConsoleOut.Error($"冲突记录失败：{outcome.Path}（{ex.Message}）");
                 }
             }
 
@@ -696,12 +713,12 @@ internal static class PeerCommand
 
             foreach (var failure in report.Failures)
             {
-                Console.Error.WriteLine($"失败：{failure.Path}（{failure.Status}）{failure.Detail}");
+                ConsoleOut.Error($"失败：{failure.Path}（{failure.Status}）{failure.Detail}");
             }
 
             foreach (var failure in deleteReport.Failures)
             {
-                Console.Error.WriteLine($"取消失败：{failure.Path}（{failure.Status}）{failure.Detail}");
+                ConsoleOut.Error($"取消失败：{failure.Path}（{failure.Status}）{failure.Detail}");
             }
 
             if (request.Json)
@@ -717,7 +734,7 @@ internal static class PeerCommand
 
                 var blockedDeletes = deleteDecision == DeleteDecision.Allow ? 0 : deletions.Count;
 
-                Console.WriteLine(
+                ConsoleOut.Line(
                     $"{{\"peer\":\"{Esc(connection.PeerId.ToBase32())}\",\"folder\":\"{Esc(folder.Id)}\"," +
                     $"\"remote\":{liveRemoteFiles},\"remoteDirs\":{dirs.Count},\"tombstones\":{remoteTombstones}," +
                     $"\"need\":{selection.Tally.All + selection.Tally.Partial},\"none\":{selection.Tally.None}," +
@@ -736,19 +753,19 @@ internal static class PeerCommand
                 return report.Failures.Count == 0 && deleteReport.Failed == 0 && conflictsFailed == 0 ? 0 : 7;
             }
 
-            Console.WriteLine($"传输：文件 {report.CommittedCount}，块 {report.Blocks}，字节 {report.Bytes}，失败 {report.Failures.Count}");
-            Console.WriteLine($"耗时：{transferMs} ms（CPU {transferCpuMs} ms）");
-            Console.WriteLine($"落库：新增 {applied.Added}，更新 {applied.Updated}，未变 {applied.Unchanged}");
+            ConsoleOut.Line($"传输：文件 {report.CommittedCount}，块 {report.Blocks}，字节 {report.Bytes}，失败 {report.Failures.Count}");
+            ConsoleOut.Line($"耗时：{transferMs} ms（CPU {transferCpuMs} ms）");
+            ConsoleOut.Line($"落库：新增 {applied.Added}，更新 {applied.Updated}，未变 {applied.Unchanged}");
             if (selection.Conflicts.Count > 0)
             {
-                Console.WriteLine(
+                ConsoleOut.Line(
                     $"冲突：检测 {selection.Conflicts.Count}，保留副本 {conflictCopies.Count}，" +
                     $"记录 {conflictsRecorded}，挂起 {conflictsDeferred}，回滚 {conflictsRolledBack}，失败 {conflictsFailed}");
             }
 
             if (deletions.Count > 0)
             {
-                Console.WriteLine(
+                ConsoleOut.Line(
                     $"删除：已删 {deleteReport.Deleted}，预演 {deleteReport.WouldDelete}，挂起 {deleteReport.Deferred}，" +
                     $"失败 {deleteReport.Failed}，墓碑入库 {tombstonesWritten}");
             }
@@ -757,7 +774,7 @@ internal static class PeerCommand
         }
         catch (StorageException ex)
         {
-            Console.Error.WriteLine($"索引失败：{ex.Message}");
+            ConsoleOut.Error($"索引失败：{ex.Message}");
             return 4;
         }
     }
@@ -777,7 +794,7 @@ internal static class PeerCommand
         Span<char> scratch = stackalloc char[PathGuard.MaxTotalChars];
         if (!PathGuard.TryNormalize(request.RelativePath, scratch, out var written) || written == 0)
         {
-            Console.Error.WriteLine($"路径非法：{PathGuard.SanitizeForLog(request.RelativePath)}");
+            ConsoleOut.Error($"路径非法：{PathGuard.SanitizeForLog(request.RelativePath)}");
             return 2;
         }
 
@@ -797,7 +814,7 @@ internal static class PeerCommand
             var folder = await ResolveFolderAsync(store, config, request.FolderId, request.Path).ConfigureAwait(false);
             if (folder is null)
             {
-                Console.Error.WriteLine("找不到同步根：给 --folder <id> 或 --path <目录>");
+                ConsoleOut.Error("找不到同步根：给 --folder <id> 或 --path <目录>");
                 return 2;
             }
 
@@ -806,7 +823,7 @@ internal static class PeerCommand
             var mode = ResolveMode(config, folder.Id);
             if (!mode.AllowsSend())
             {
-                Console.Error.WriteLine(
+                ConsoleOut.Error(
                     $"同步根 {folder.Id} 是 receiveOnly：删除意图不外传（--delete 已拒绝，未写墓碑）");
                 return 2;
             }
@@ -816,7 +833,7 @@ internal static class PeerCommand
             var full = PathGuard.Join(folder.LocalPath, relative);
             if (File.Exists(full) || Directory.Exists(full))
             {
-                Console.Error.WriteLine($"磁盘上仍然存在：{PathGuard.SanitizeForLog(relative)}（本命令只确认已经发生的删除）");
+                ConsoleOut.Error($"磁盘上仍然存在：{PathGuard.SanitizeForLog(relative)}（本命令只确认已经发生的删除）");
                 return 8;
             }
 
@@ -835,7 +852,7 @@ internal static class PeerCommand
 
                 if (!await store.MarkDeletedAsync(entryId, bumped, ct).ConfigureAwait(false))
                 {
-                    Console.Error.WriteLine("这条已经是墓碑（幂等：没有新墓碑要写）");
+                    ConsoleOut.Error("这条已经是墓碑（幂等：没有新墓碑要写）");
                     return 0;
                 }
 
@@ -851,7 +868,7 @@ internal static class PeerCommand
             }
             else
             {
-                Console.Error.WriteLine($"索引里没有这条：{PathGuard.SanitizeForLog(relative)}");
+                ConsoleOut.Error($"索引里没有这条：{PathGuard.SanitizeForLog(relative)}");
                 return 3;
             }
 
@@ -859,20 +876,20 @@ internal static class PeerCommand
 
             if (request.Json)
             {
-                Console.WriteLine(
+                ConsoleOut.Line(
                     $"{{\"folder\":\"{Esc(folder.Id)}\",\"path\":\"{Esc(relative)}\",\"kind\":\"{kind}\"," +
                     $"\"written\":{writtenCount},\"tombstones\":{tombstones}}}");
             }
             else
             {
-                Console.WriteLine($"已写墓碑：{relative}（{kind}×{writtenCount}）；文件夹 {folder.Id} 现有墓碑 {tombstones} 条");
+                ConsoleOut.Line($"已写墓碑：{relative}（{kind}×{writtenCount}）；文件夹 {folder.Id} 现有墓碑 {tombstones} 条");
             }
 
             return 0;
         }
         catch (StorageException ex)
         {
-            Console.Error.WriteLine($"索引失败：{ex.Message}");
+            ConsoleOut.Error($"索引失败：{ex.Message}");
             return 4;
         }
     }
@@ -893,7 +910,7 @@ internal static class PeerCommand
 
         if (choice is null)
         {
-            Console.Error.WriteLine($"--choice 只能是 local / remote / both，实得：{request.Choice}");
+            ConsoleOut.Error($"--choice 只能是 local / remote / both，实得：{request.Choice}");
             return 2;
         }
 
@@ -914,13 +931,13 @@ internal static class PeerCommand
 
             if (request.Json)
             {
-                Console.WriteLine(
+                ConsoleOut.Line(
                     $"{{\"id\":{request.ConflictId},\"choice\":\"{Esc(choice.Value.ToString())}\"," +
                     $"\"resolved\":{(resolved ? "true" : "false")}}}");
             }
             else
             {
-                Console.WriteLine(resolved
+                ConsoleOut.Line(resolved
                     ? $"冲突 {request.ConflictId} 已按 {choice.Value} 裁决"
                     : $"冲突 {request.ConflictId} 不存在或已裁决（状态已变，请刷新）");
             }
@@ -929,7 +946,7 @@ internal static class PeerCommand
         }
         catch (StorageException ex)
         {
-            Console.Error.WriteLine($"索引失败：{ex.Message}");
+            ConsoleOut.Error($"索引失败：{ex.Message}");
             return 4;
         }
     }
@@ -967,6 +984,14 @@ internal static class PeerCommand
         if (file.Map.IsMissing || file.Map.IsLocked)
         {
             // 文件现在读不到（被独占/刚被删）：这不是"索引过期"，但也不能假装成功。
+            if (HostDiagnostics.Log.IsEnabled(LogLevel.Warn))
+            {
+                HostDiagnostics.Log.Log(
+                    LogEvents.BlockLocked,
+                    LogLevel.Warn,
+                    $"{request.Path}#{request.BlockIdx} 现在读不到（{(file.Map.IsMissing ? "已消失" : "被独占")}），回「暂不可提供」");
+            }
+
             return ErrorBlock(request.Id, version);
         }
 
@@ -1069,7 +1094,7 @@ internal static class PeerCommand
         {
             // 不静默：对端只会看到这些条目 Invalid（当成"暂时给不了数据"），
             // 根因（单条块表超过预算）只有这里能解释。
-            Console.Error.WriteLine(
+            ConsoleOut.Error(
                 $"索引：{degraded} 个条目单条超过 {MaxIndexBatchBytes} B，已降级为\"无块表 + Invalid\"");
         }
 
@@ -1293,7 +1318,7 @@ internal static class PeerCommand
         }
         catch (ConfigException ex)
         {
-            Console.Error.WriteLine($"配置无效（{ex.Code}）：{ex.Message}");
+            ConsoleOut.Error($"配置无效（{ex.Code}）：{ex.Message}");
             return (string.Empty, ConfigLoader.CreateDefault(), 5);
         }
     }

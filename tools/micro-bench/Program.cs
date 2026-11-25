@@ -196,6 +196,45 @@ finally
     Directory.Delete(probeDir, recursive: true);
 }
 
+
+// ── P2-9：ArrayPool<byte>.Shared 到底池化到多大 ─────────────────────────
+// 审计算是"1 MiB 桶上限，更大的每次 new"。若成立，块（1–4 MiB）的每一次 Rent
+// 都是一次 LOH 分配 —— 但那与被测得的 136 MB/GiB 对不上。
+// 判据不看文档，看**第二轮 Rent 的分配字节数**：复用 ≈ 0，不复用 ≈ 32 × size。
+Console.WriteLine();
+Console.WriteLine("== 池化上限（P2-9）==");
+foreach (var (size, count) in new[] { (512 << 10, 32), (1 << 20, 32), (2 << 20, 32), (4 << 20, 32), (4 << 20, 64) })
+{
+    var keep = new List<byte[]>();
+    for (var i = 0; i < count; i++)
+    {
+        keep.Add(ArrayPool<byte>.Shared.Rent(size));
+    }
+
+    foreach (var b in keep)
+    {
+        ArrayPool<byte>.Shared.Return(b);
+    }
+
+    keep.Clear();
+
+    var before = GC.GetTotalAllocatedBytes(precise: true);
+    for (var i = 0; i < count; i++)
+    {
+        keep.Add(ArrayPool<byte>.Shared.Rent(size));
+    }
+
+    foreach (var b in keep)
+    {
+        ArrayPool<byte>.Shared.Return(b);
+    }
+
+    var alloc = GC.GetTotalAllocatedBytes(precise: true) - before;
+    Console.WriteLine(
+        $"  {size >> 10,5} KiB x{count} 次重新 Rent：新分配 {alloc / 1024.0,9:F0} KiB   " +
+        (alloc < (long)size * 4 ? "复用" : "每次都 new"));
+}
+
 static uint[] BuildCrcTable()
 {
     var table = new uint[256];

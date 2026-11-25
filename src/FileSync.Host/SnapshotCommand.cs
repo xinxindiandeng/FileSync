@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using FileSync.Core;
+using FileSync.Core.Diagnostics;
 using FileSync.Engine;
 using FileSync.Storage;
 
@@ -43,13 +44,13 @@ internal static class SnapshotCommand
                 .ConfigureAwait(false);
             if (folder is null)
             {
-                Console.Error.WriteLine("找不到要建立快照的同步根：给 --folder <id> 或 --path <目录>");
+                ConsoleOut.Error("找不到要建立快照的同步根：给 --folder <id> 或 --path <目录>");
                 return 2;
             }
 
             if (!Directory.Exists(folder.LocalPath))
             {
-                Console.Error.WriteLine($"同步根不存在：{folder.LocalPath}");
+                ConsoleOut.Error($"同步根不存在：{folder.LocalPath}");
                 return 3;
             }
 
@@ -94,7 +95,7 @@ internal static class SnapshotCommand
 
             if (request.Json)
             {
-                Console.WriteLine(
+                ConsoleOut.Line(
                     $"{{\"db\":\"{IndexerCommand.Esc(db)}\",\"folder\":\"{IndexerCommand.Esc(folder.Id)}\"," +
                     $"\"files\":{snapshot.Files.Count - tombstones},\"directories\":{snapshot.Directories.Count}," +
                     $"\"tombstones\":{tombstones},\"unreadable\":{progress.Unreadable}," +
@@ -105,20 +106,20 @@ internal static class SnapshotCommand
                 return 0;
             }
 
-            Console.WriteLine($"索引库：{db}");
-            Console.WriteLine($"文件夹：{folder.Id} → {folder.LocalPath}");
-            Console.WriteLine(
+            ConsoleOut.Line($"索引库：{db}");
+            ConsoleOut.Line($"文件夹：{folder.Id} → {folder.LocalPath}");
+            ConsoleOut.Line(
                 $"快照：文件 {snapshot.Files.Count - tombstones}，目录 {snapshot.Directories.Count}，" +
                 $"字节 {snapshot.TotalBytes}，墓碑 {tombstones}，不可读 {progress.Unreadable}，" +
                 $"读取期间在变 {progress.Unstable}");
-            Console.WriteLine(
+            ConsoleOut.Line(
                 $"块表：{blocks} 行（构建 {progress.Built}，缓存 {progress.Cached}），提交 {commits} 次，" +
                 $"耗时 {started.ElapsedMilliseconds} ms");
             return 0;
         }
         catch (StorageException ex)
         {
-            Console.Error.WriteLine($"建立快照失败：{ex.Message}");
+            ConsoleOut.Error($"建立快照失败：{ex.Message}");
             return 4;
         }
     }
@@ -153,9 +154,21 @@ internal sealed class SnapshotProgressPrinter : IProgress<SnapshotProgress>
         }
 
         _lastStep = step;
-        Console.Error.WriteLine(
+        ConsoleOut.Error(
             $"  块表 {value.FilesDone}/{value.FilesTotal}" +
             $"（构建 {value.Built}，缓存 {value.Cached}，不可读 {value.Unreadable}，在变 {value.Unstable}）");
+
+        // 进度行按 5% 节流，中间那些"在变"的数字会被盖掉；收尾时记一条结论，
+        // 这样"这一轮有多少文件的块表没落下"在日志里能查到，而不用去猜最后一行。
+        if (value.Unstable > 0
+            && value.FilesDone == value.FilesTotal
+            && HostDiagnostics.Log.IsEnabled(LogLevel.Info))
+        {
+            HostDiagnostics.Log.Log(
+                LogEvents.SnapshotUnstable,
+                LogLevel.Info,
+                $"快照完成：{value.Unstable}/{value.FilesTotal} 个文件在构建期间被修改，块表未落库");
+        }
     }
 }
 

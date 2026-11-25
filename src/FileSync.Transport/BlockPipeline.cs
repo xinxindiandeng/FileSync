@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using FileSync.Core;
+using FileSync.Core.Diagnostics;
 using FileSync.Protocol;
 using FileSync.Protocol.Wire;
 using Google.Protobuf;
@@ -62,6 +63,7 @@ public sealed class BlockPipeline : IDisposable
     private readonly TimeSpan _timeout;
     private readonly ConcurrentDictionary<uint, Pending> _pending = new();
     private readonly CancellationTokenRegistration _closedRegistration;
+    private readonly ILogger _log;
 
     private long _unpaidBytes;
     private int _nextId;
@@ -71,7 +73,8 @@ public sealed class BlockPipeline : IDisposable
         PeerConnection connection,
         int credits = CreditWindow.DefaultCapacity,
         TimeSpan? timeout = null,
-        TokenBucket? bucket = null)
+        TokenBucket? bucket = null,
+        ILogger? log = null)
     {
         ArgumentNullException.ThrowIfNull(connection);
 
@@ -79,6 +82,7 @@ public sealed class BlockPipeline : IDisposable
         _credits = new CreditWindow(credits);
         _timeout = timeout ?? TimeSpan.FromSeconds(30);
         _bucket = bucket;
+        _log = log ?? NullLogger.Instance;
 
         if (_timeout <= TimeSpan.Zero)
         {
@@ -206,6 +210,14 @@ public sealed class BlockPipeline : IDisposable
         if (parsed != BlockFrameParseResult.Ok)
         {
             // 坏 payload 无法定位到具体请求（连 id 都可能没读到）：把全部在途判红，让上层重建连接。
+            if (_log.IsEnabled(LogLevel.Error))
+            {
+                _log.Log(
+                    LogEvents.BlockFrameInvalid,
+                    LogLevel.Error,
+                    $"块响应帧解析失败（{parsed}），在途 {_pending.Count} 个请求全部判红");
+            }
+
             FailAll(BlockFetchStatus.PeerError);
             return;
         }
@@ -227,6 +239,17 @@ public sealed class BlockPipeline : IDisposable
         {
             var version = DecodeVersion(header.CurrentVersion.Span);
             pending.CurrentVersion = version;
+
+            // 这不是故障：对端的块表已经变了。但它必须可观察 ——
+            // "传了一半发现要重新取索引"在日志里没有痕迹时，只能表现为"莫名其妙重传"。
+            if (_log.IsEnabled(LogLevel.Info))
+            {
+                _log.Log(
+                    LogEvents.BlockUnavailable,
+                    LogLevel.Info,
+                    $"块 #{header.RequestId} 不可用（{header.Status}），对端版本长度 {header.CurrentVersion.Length}");
+            }
+
             pending.Completion.TrySetResult(BlockFetchResult.Fail(
                 header.Status == BlockFrameStatus.Unavailable
                     ? BlockFetchStatus.Unavailable
@@ -243,16 +266,30 @@ public sealed class BlockPipeline : IDisposable
 
         var actual = BlockHasher.Compute(data.Span);
 
+        void RejectMismatch(string why)
+        {
+            if (_log.IsEnabled(LogLevel.Warn))
+            {
+                _log.Log(
+                    LogEvents.TransferBlockMismatch,
+                    LogLevel.Warn,
+                    $"块 #{header.RequestId} 校验不符：{why}");
+            }
+
+            pending.Completion.TrySetResult(
+                BlockFetchResult.Fail(BlockFetchStatus.PeerError, pending.CurrentVersion));
+        }
+
         if (pending.ExpectedHash is { } expected && expected != actual)
         {
-            pending.Completion.TrySetResult(BlockFetchResult.Fail(BlockFetchStatus.PeerError, pending.CurrentVersion));
+            RejectMismatch("与请求里声明的块表不一致");
             return;
         }
 
         // 全零 hash = 对端没声明（兼容不填这个字段的旧端）；声明了就必须对得上。
         if (header.Hash != default && header.Hash != actual)
         {
-            pending.Completion.TrySetResult(BlockFetchResult.Fail(BlockFetchStatus.PeerError, pending.CurrentVersion));
+            RejectMismatch("与对端声明的 hash 不一致");
             return;
         }
 

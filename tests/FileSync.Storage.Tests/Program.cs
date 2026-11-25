@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using FileSync.Core;
+using FileSync.Core.Diagnostics;
 using FileSync.Storage;
 using Microsoft.Data.Sqlite;
 
@@ -1496,9 +1497,102 @@ finally
     }
 }
 
+// ── 自愈：真实 StorageException 被吞下并重试，锁一撤就接上（P2-5）─────────
+// 注入方式不是 new 一个假异常，而是让 IndexStore.Open 去开一个被别人以
+// FileShare.None 独占的库文件 —— 抛出来的是真 StorageException。
+// 然后同一个 RestartingLoop 重试：前两轮（锁还在）失败，放锁后第三轮真开起来。
+//
+// 边界（如实记）：这是**机制层**证明。Host 侧是否真的把后台 body 交给了它，
+// 由 tools/check-observability.sh 的静态断言 + 负向对照（门禁说明第 24 条）守。
+// 端到端让守护进程的后台轮次真抛一次没做成：DaemonData.OpenAsync 在构造期就开库
+// （DaemonData.cs:97），把库锁死只会让进程起不来，而不是让某一轮失败。
+Console.WriteLine("== 自愈（真实存储异常）==");
+var healDir = Path.Join(Path.GetTempPath(), "fsync-storage-heal-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(healDir);
+var healDb = Path.Join(healDir, "index.db");
+try
+{
+    File.WriteAllBytes(healDb, []);
+    var hog = new FileStream(healDb, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+    using var healCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    var healMetrics = new CountingMetrics();
+    var healLoop = new RestartingLoop(metrics: healMetrics, backoff: _ => TimeSpan.Zero);
+    var rounds = 0;
+    var rejected = 0;
+    var opened = 0;
+
+    await healLoop.RunAsync(
+        "storage",
+        _ =>
+        {
+            rounds++;
+            try
+            {
+                using var store = IndexStore.Open(healDb);
+                store.Migrate();
+                opened++;
+            }
+            catch (StorageException)
+            {
+                rejected++;
+
+                // 第二次失败之后才放锁：要证明的是"锁撤了它自己能接上"，
+                // 不是"第一次就成功"（后者根本不需要自愈）。
+                if (rejected == 2)
+                {
+                    hog.Dispose();
+                }
+
+                throw;
+            }
+
+            return Task.CompletedTask;
+        },
+        healCts.Token);
+
+    Check("独占期间开库抛的是真 StorageException（不是被静默）", rejected == 2);
+    Check("撤锁后循环重试并成功开库", opened == 1);
+    Check("累计重启次数 = 失败次数（2）", healLoop.TotalRestarts == 2);
+    Check("连续失败次数对外可读", healLoop.ConsecutiveFailures == 2);
+    Check("失败计数进了 IMetrics", healMetrics.Get("daemon.loop.failures") == 2);
+    Check("一共跑了 3 轮（失败 2 + 成功 1）", rounds == 3);
+
+    hog.Dispose();   // 幂等：正常路径已在失败分支里释放
+}
+finally
+{
+    try
+    {
+        Directory.Delete(healDir, recursive: true);
+    }
+    catch (IOException)
+    {
+        // 句柄释放延迟。
+    }
+}
+
 Console.WriteLine();
 Console.WriteLine(failures == 0 ? $"全部通过：{checks} 项检查" : $"失败 {failures} / {checks} 项检查");
 return failures == 0 ? 0 : 1;
+
+// 只记 Increment 的度量：自愈用例要确认"失败真的被观察到了"，
+// 用 NullMetrics 等于把这条断言写成恒真。
+internal sealed class CountingMetrics : IMetrics
+{
+    private readonly Dictionary<string, long> _counters = [];
+
+    public void Increment(string name, long delta = 1)
+    {
+        _counters.TryGetValue(name, out var current);
+        _counters[name] = current + delta;
+    }
+
+    public void Observe(string name, long value) => _counters[name] = value;
+
+    public IReadOnlyDictionary<string, long> Snapshot() => _counters;
+
+    public long Get(string name) => _counters.TryGetValue(name, out var value) ? value : 0;
+}
 
 // 固定时钟：修剪窗口与默认时间戳都从 TimeProvider 取，测试才能复现。
 internal sealed class FixedClock(DateTimeOffset utcNow) : TimeProvider

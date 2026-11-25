@@ -34,7 +34,7 @@ internal static class RepairCommand
 
         if (request.RelPath is { } rel && PathGuard.Check(rel) != PathCheck.Ok)
         {
-            Console.Error.WriteLine($"--rel 必须是安全相对路径（不含 ..、不是绝对路径）：{rel}");
+            ConsoleOut.Error($"--rel 必须是安全相对路径（不含 ..、不是绝对路径）：{rel}");
             return 2;
         }
 
@@ -51,7 +51,7 @@ internal static class RepairCommand
 
             if (!Directory.Exists(folder.LocalPath))
             {
-                Console.Error.WriteLine($"同步根不存在：{folder.LocalPath}");
+                ConsoleOut.Error($"同步根不存在：{folder.LocalPath}");
                 return 3;
             }
 
@@ -128,16 +128,16 @@ internal static class RepairCommand
 
             if (request.Json)
             {
-                Console.WriteLine(
+                ConsoleOut.Line(
                     $"{{\"db\":\"{IndexerCommand.Esc(db)}\",\"folder\":\"{IndexerCommand.Esc(folder.Id)}\"," +
                     $"\"examined\":{targets.Length},\"repaired\":{repaired},\"cleared\":{cleared}," +
                     $"\"remaining\":{remaining},\"stale\":{stale},\"elapsedMs\":{started.ElapsedMilliseconds}}}");
             }
             else
             {
-                Console.WriteLine($"索引库：{db}");
-                Console.WriteLine($"文件夹：{folder.Id} → {folder.LocalPath}");
-                Console.WriteLine(
+                ConsoleOut.Line($"索引库：{db}");
+                ConsoleOut.Line($"文件夹：{folder.Id} → {folder.LocalPath}");
+                ConsoleOut.Line(
                     $"回归：检查 {targets.Length} 条失败记录 → 修复 {repaired}，清除 {cleared}，" +
                     $"仍失败 {remaining}，不可读条目 {stale}，耗时 {started.ElapsedMilliseconds} ms");
             }
@@ -146,7 +146,7 @@ internal static class RepairCommand
         }
         catch (StorageException ex)
         {
-            Console.Error.WriteLine($"回归失败：{ex.Message}");
+            ConsoleOut.Error($"回归失败：{ex.Message}");
             return 4;
         }
     }
@@ -166,7 +166,7 @@ internal static class RepairCommand
             var byId = await PeerCommand.ResolveFolderAsync(store, config, folderId, path: null).ConfigureAwait(false);
             if (byId is null)
             {
-                Console.Error.WriteLine($"找不到同步根：{folderId}");
+                ConsoleOut.Error($"找不到同步根：{folderId}");
             }
 
             return byId;
@@ -185,14 +185,14 @@ internal static class RepairCommand
 
         if (total == 0)
         {
-            Console.Error.WriteLine("配置里没有任何同步根：先 --scan <目录>，或显式给 --folder <id>");
+            ConsoleOut.Error("配置里没有任何同步根：先 --scan <目录>，或显式给 --folder <id>");
             return null;
         }
 
-        Console.Error.WriteLine($"配置里有 {total} 个同步根，请用 --folder <id> 指定其中之一：");
+        ConsoleOut.Error($"配置里有 {total} 个同步根，请用 --folder <id> 指定其中之一：");
         foreach (var section in config.Folders)
         {
-            Console.Error.WriteLine($"  {section.Id}  {section.Path}");
+            ConsoleOut.Error($"  {section.Id}  {section.Path}");
         }
 
         return null;
@@ -255,31 +255,31 @@ internal static class FailureListCommand
             if (request.Json)
             {
                 var items = string.Join(',', rows.Select(ToJson));
-                Console.WriteLine(
+                ConsoleOut.Line(
                     $"{{\"db\":\"{IndexerCommand.Esc(db)}\",\"stale\":{stale},\"count\":{rows.Count},\"rows\":[{items}]}}");
                 return 0;
             }
 
-            Console.WriteLine($"索引库：{db}");
+            ConsoleOut.Line($"索引库：{db}");
             if (rows.Count == 0)
             {
-                Console.WriteLine("没有失败记录。");
+                ConsoleOut.Line("没有失败记录。");
                 return 0;
             }
 
             foreach (var row in rows)
             {
-                Console.WriteLine(
+                ConsoleOut.Line(
                     $"{row.FolderId}\t{row.RelPath}\t{FailureStore.FormatCode(row.Code)}\t{row.Phase}\t" +
                     $"attempts={row.Attempts}\t{row.State}\t{row.Detail ?? "-"}");
             }
 
-            Console.WriteLine($"共 {rows.Count} 条失败记录，不可读（stale=1）条目 {stale}。");
+            ConsoleOut.Line($"共 {rows.Count} 条失败记录，不可读（stale=1）条目 {stale}。");
             return 0;
         }
         catch (StorageException ex)
         {
-            Console.Error.WriteLine($"读取失败记录出错：{ex.Message}");
+            ConsoleOut.Error($"读取失败记录出错：{ex.Message}");
             return 4;
         }
     }
@@ -312,7 +312,7 @@ internal static class FailureListCommand
             return [folder];
         }
 
-        Console.Error.WriteLine($"找不到同步根：{folderId}");
+        ConsoleOut.Error($"找不到同步根：{folderId}");
         return null;
     }
 }

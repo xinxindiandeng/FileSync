@@ -1,3 +1,4 @@
+src/FileSync.Core/Diagnostics/RestartingLoop.cs	3
 src/FileSync.Engine/ConflictCommands.cs	5
 src/FileSync.Engine/ConflictCoordinator.cs	5
 src/FileSync.Engine/DeleteExecutor.cs	4

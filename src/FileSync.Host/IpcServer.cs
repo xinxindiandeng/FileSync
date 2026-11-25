@@ -1,6 +1,7 @@
 using System.IO.Pipes;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
+using FileSync.Core.Diagnostics;
 using FileSync.Ipc;
 
 namespace FileSync.Host;
@@ -44,7 +45,14 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
             }
             catch (Exception ex)
             {
-                Console.Error.WriteLine($"接受连接失败：{ex.Message}");
+                if (HostDiagnostics.Log.IsEnabled(LogLevel.Error))
+                {
+                    HostDiagnostics.Log.Log(
+                        LogEvents.IpcAcceptFailed,
+                        LogLevel.Error,
+                        $"接受连接失败：{ex.Message}",
+                        ex);
+                }
                 await pipe.DisposeAsync().ConfigureAwait(false);
 
                 // 实例耗尽/管道名冲突等是持续状态：不退避会变成忙等刷日志。
@@ -86,11 +94,25 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
             }
             catch (IpcFrameTooLargeException ex)
             {
-                Console.Error.WriteLine($"断开超限连接：{ex.Message}");
+                if (HostDiagnostics.Log.IsEnabled(LogLevel.Warn))
+                {
+                    HostDiagnostics.Log.Log(
+                        LogEvents.IpcClientGone,
+                        LogLevel.Warn,
+                        $"断开超限连接：{ex.Message}",
+                        ex);
+                }
             }
             catch (Exception ex)
             {
-                Console.Error.WriteLine($"会话结束：{ex.Message}");
+                if (HostDiagnostics.Log.IsEnabled(LogLevel.Warn))
+                {
+                    HostDiagnostics.Log.Log(
+                        LogEvents.IpcSessionFailed,
+                        LogLevel.Warn,
+                        $"会话结束：{ex.Message}",
+                        ex);
+                }
             }
             finally
             {
@@ -105,7 +127,14 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
                 }
                 catch (Exception ex)
                 {
-                    Console.Error.WriteLine($"会话收尾异常：{ex.Message}");
+                    if (HostDiagnostics.Log.IsEnabled(LogLevel.Warn))
+                    {
+                        HostDiagnostics.Log.Log(
+                            LogEvents.IpcSessionFailed,
+                            LogLevel.Warn,
+                            $"会话收尾异常：{ex.Message}",
+                            ex);
+                    }
                 }
 
                 _writeGate.Dispose();
@@ -350,7 +379,14 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
                     catch (Exception ex)
                     {
                         // 一次读库失败不该结束整条推送；下一拍会重试。
-                        Console.Error.WriteLine($"状态推送失败：{ex.Message}");
+                        if (HostDiagnostics.Log.IsEnabled(LogLevel.Warn))
+                        {
+                            HostDiagnostics.Log.Log(
+                                LogEvents.IpcSessionFailed,
+                                LogLevel.Warn,
+                                $"状态推送失败：{ex.Message}",
+                                ex);
+                        }
                     }
                 }
             }
@@ -360,7 +396,14 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
             }
             catch (Exception ex)
             {
-                Console.Error.WriteLine($"推送终止：{ex.Message}");
+                if (HostDiagnostics.Log.IsEnabled(LogLevel.Warn))
+                {
+                    HostDiagnostics.Log.Log(
+                        LogEvents.IpcSessionFailed,
+                        LogLevel.Warn,
+                        $"推送终止：{ex.Message}",
+                        ex);
+                }
             }
         }
 
@@ -401,7 +444,14 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
             }
             catch (Exception ex)
             {
-                Console.Error.WriteLine($"写入终止：{ex.Message}");
+                if (HostDiagnostics.Log.IsEnabled(LogLevel.Warn))
+                {
+                    HostDiagnostics.Log.Log(
+                        LogEvents.IpcSessionFailed,
+                        LogLevel.Warn,
+                        $"写入终止：{ex.Message}",
+                        ex);
+                }
             }
         }
 
