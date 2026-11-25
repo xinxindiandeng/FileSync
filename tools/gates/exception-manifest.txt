@@ -6,7 +6,7 @@ src/FileSync.Engine/JournalScheduler.cs	1
 src/FileSync.Engine/TransferExecutor.cs	5
 src/FileSync.Host/ConfigLoader.cs	5
 src/FileSync.Host/DaemonData.cs	13
-src/FileSync.Host/HostSelfTest.cs	10
+src/FileSync.Host/HostSelfTest.cs	11
 src/FileSync.Host/IndexerCommand.cs	5
 src/FileSync.Host/IpcServer.cs	15
 src/FileSync.Host/PeerCommand.cs	12
@@ -50,3 +50,5 @@ src/FileSync.Ui.Core/ViewModels/PeersViewModel.cs	2
 src/FileSync.Ui.Core/ViewModels/SettingsViewModel.cs	3
 src/FileSync.Ui.Core/ViewModels/ShellViewModel.cs	1
 src/FileSync.Host/FailureCommands.cs	2
+src/FileSync.Host/DiagnosticsBundle.cs	7
+src/FileSync.Host/FileLogSink.cs	3

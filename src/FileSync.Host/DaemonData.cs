@@ -646,7 +646,8 @@ public sealed class DaemonData : IAsyncDisposable
                 HostDiagnostics.Log.Log(
                     LogEvents.IndexRecovered,
                     LogLevel.Info,
-                    $"启动恢复：{recovered} 条 Inflight 任务退回 Pending");
+                    $"启动恢复：{recovered} 条 Inflight 任务退回 Pending",
+                    [new LogField("recovered", recovered)]);
             }
         }
 
@@ -705,7 +706,11 @@ public sealed class DaemonData : IAsyncDisposable
                 HostDiagnostics.Log.Log(
                     LogEvents.FolderMissing,
                     LogLevel.Info,
-                    $"journal 项 {item.Id} 属于已移除的文件夹 {item.FolderId}，直接结算");
+                    $"journal 项 {item.Id} 属于已移除的文件夹 {item.FolderId}，直接结算",
+                    [
+                        new LogField("jobId", item.Id),
+                        new LogField("folderId", item.FolderId),
+                    ]);
             }
 
             await scheduler.SettleAsync(

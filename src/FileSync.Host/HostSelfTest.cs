@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Text;
+using System.Text.Json;
 using FileSync.Core;
+using FileSync.Core.Diagnostics;
 using FileSync.Ipc;
 using FileSync.Protocol;
 using FileSync.Protocol.Wire;
@@ -20,8 +22,23 @@ namespace FileSync.Host;
 /// </summary>
 internal static class HostSelfTest
 {
+    /// <summary>
+    /// 删临时目录，失败不回传。句柄释放有延迟（Windows 上杀毒/索引器会短暂持有），
+    /// 而"残留一个临时目录"不该让一条本来通过的断言变红。
+    /// </summary>
+    private static void TryDeleteTree(string dir)
+    {
+        try
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+        catch (IOException)
+        {
+        }
+    }
+
     /// <summary>期望覆盖的检查项数量；少于此数说明自检骨架被删过。</summary>
-    public const int MinimumChecks = 33;
+    public const int MinimumChecks = 37;
 
     public static async Task<bool> RunAsync(int injectFailure = 0)
     {
@@ -484,6 +501,164 @@ internal static class HostSelfTest
                 // 句柄释放延迟；临时目录残留不影响结论。
             }
         }
+
+        // ───────── 诊断：结构化日志与诊断包 ─────────
+        // 这两条是"日志非结构化"的收口：光有 ILogger 不够，得有具名字段；
+        // 而诊断包的价值全在"能贴出去"，所以断言重点不是字段全，而是**没泄露**。
+        await CheckAsync("结构化：文本行把字段写成 k=v", () =>
+        {
+            var sw = new StringWriter();
+            var logger = new ConsoleLogger(LogLevel.Debug, json: false, text: sw);
+            logger.Log(
+                LogEvents.BlockLocked,
+                LogLevel.Warn,
+                "块 #7 现在读不到",
+                [new LogField("blockIndex", 7), new LogField("reason", "locked")]);
+
+            var line = sw.ToString();
+            return Task.FromResult(
+                line.Contains("transfer.block.locked/2102", StringComparison.Ordinal)
+                && line.Contains("blockIndex=7", StringComparison.Ordinal)
+                && line.Contains("reason=locked", StringComparison.Ordinal));
+        });
+
+        await CheckAsync("结构化：JSON 行可被解析且字段在 f 里", () =>
+        {
+            var sw = new StringWriter();
+            var logger = new ConsoleLogger(LogLevel.Debug, json: true, text: sw);
+            logger.Log(
+                LogEvents.TransferBlockMismatch,
+                LogLevel.Warn,
+                "块 #7 校验不符",
+                [new LogField("blockIndex", 7), new LogField("size", 4096L), new LogField("ok", true)]);
+
+            using var doc = JsonDocument.Parse(sw.ToString());
+            var root = doc.RootElement;
+            var fields = root.GetProperty("f");
+            return Task.FromResult(
+                root.GetProperty("evt").GetString() == "transfer.block.hashmismatch"
+                && root.GetProperty("id").GetInt32() == LogEvents.TransferBlockMismatch.Value
+                && fields.GetProperty("blockIndex").GetInt32() == 7
+                && fields.GetProperty("size").GetInt64() == 4096
+                && fields.GetProperty("ok").GetBoolean());
+        });
+
+        await CheckAsync("日志文件：落盘的行与 stderr 是同一行", async () =>
+        {
+            var dir = Path.Join(Path.GetTempPath(), "fsync-log-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                var path = Path.Join(dir, "fsyncd.log");
+                var sink = FileLogSink.TryOpen(path);
+                var sw = new StringWriter();
+                var logger = new ConsoleLogger(LogLevel.Debug, json: false, text: sw, buffer: null, file: sink);
+
+                logger.Log(
+                    LogEvents.BlockLocked,
+                    LogLevel.Warn,
+                    "块 #7 现在读不到",
+                    [new LogField("blockIndex", 7)]);
+
+                var fromConsole = sw.ToString().TrimEnd();
+
+                // 先关再读：日志文件是以"写"方式持有的，用默认共享模式去读会撞 SharingViolation
+                // （这条本身也是个证据——它证明我们确实一直握着句柄，而不是每条都开一次）。
+                sink?.Dispose();
+
+                var lines = await File.ReadAllLinesAsync(path);
+                var fromFile = lines.Length > 0 ? lines[^1].TrimEnd() : string.Empty;
+
+                // 同一个记录渲染两次是这一层的核心承诺：诊断包里的日志尾
+                // 必须和用户当时在终端看到的一模一样，否则"贴出来"就对不上。
+                return sink is not null
+                    && fromFile.Length > 0
+                    && fromFile == fromConsole
+                    && fromFile.Contains("blockIndex=7", StringComparison.Ordinal);
+            }
+            finally
+            {
+                TryDeleteTree(dir);
+            }
+        });
+
+        await CheckAsync("诊断包：folder 统计正确、日志尾脱敏、无 .tmp 残留", async () =>
+        {
+            var dir = Path.Join(Path.GetTempPath(), "fsync-diag-" + Guid.NewGuid().ToString("N"));
+            var tree = Path.Join(dir, "tree");
+            var cfg = Path.Join(dir, "fsync.json");
+            var db = Path.Join(dir, "index.db");
+            var logFile = Path.Join(dir, "fsyncd.log");
+            Directory.CreateDirectory(tree);
+
+            var previousLog = Environment.GetEnvironmentVariable("FSYNC_LOG_FILE");
+            try
+            {
+                await File.WriteAllTextAsync(Path.Join(tree, "工资表-2026.txt"), "secret");
+                var seed = await ConfigLoader.LoadAsync(cfg, CancellationToken.None);
+                await ConfigLoader.SaveAsync(
+                    seed with { Folders = [new FolderSection { Id = "diag", Label = "诊断", Path = tree }] },
+                    cfg,
+                    CancellationToken.None);
+                _ = await IndexerCommand.ScanAsync(new ScanRequest(tree, db, "diag", false, cfg), CancellationToken.None);
+
+                // 一条"最坏情况"的日志：绝对路径 + 真实文件名 + **混合分隔符**。
+                // 混合不是编出来的：配置里的根来自 JSON（常写成 /），而拼接文件名时
+                // 用的是 Path.DirectorySeparatorChar（\）。实测过 —— 只做前缀替换会
+                // 一个字符都换不掉，包就把真实路径带出去了。
+                await File.WriteAllTextAsync(
+                    logFile,
+                    $"任务失败：{tree.Replace('\\', '/')}/工资表-2026.txt\n");
+
+                Environment.SetEnvironmentVariable("FSYNC_LOG_FILE", logFile);
+
+                var config = await ConfigLoader.LoadAsync(cfg, CancellationToken.None);
+                var model = await DiagnosticsBundle.BuildAsync(
+                    new DiagnosticsInput(cfg, db, config, null),
+                    CancellationToken.None);
+
+                var target = Path.Join(dir, "diag.json");
+                var written = await DiagnosticsBundle.WriteAsync(model, target, CancellationToken.None);
+                var raw = await File.ReadAllTextAsync(written);
+
+                using var doc = JsonDocument.Parse(raw);
+                return model.FolderCount == 1
+                    && model.Folders[0].Files == 1
+                    && model.LogLineCount == 1
+                    && !raw.Contains(tree, StringComparison.OrdinalIgnoreCase)
+                    && !raw.Contains("工资表", StringComparison.Ordinal)
+                    && raw.Contains(Redaction.Mask, StringComparison.Ordinal)
+                    && doc.RootElement.TryGetProperty("notWritten", out _)
+                    && !File.Exists(written + ".tmp");
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("FSYNC_LOG_FILE", previousLog);
+                TryDeleteTree(dir);
+            }
+        });
+
+        await CheckAsync("诊断包：索引缺失也照样出包并写明原因", async () =>
+        {
+            var dir = Path.Join(Path.GetTempPath(), "fsync-diag-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                var missingDb = Path.Join(dir, "nope.db");
+                var model = await DiagnosticsBundle.BuildAsync(
+                    new DiagnosticsInput(Path.Join(dir, "fsync.json"), missingDb, null, null),
+                    CancellationToken.None);
+
+                // 这就是"最需要诊断的时刻"：配置也没有、库也没有。包必须仍然成立。
+                return model.FolderCount == 0
+                    && model.IndexState == "no-index"
+                    && !File.Exists(missingDb);
+            }
+            finally
+            {
+                TryDeleteTree(dir);
+            }
+        });
 
         if (index < MinimumChecks)
         {

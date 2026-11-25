@@ -54,7 +54,7 @@ fi
 
 # name|dll|PASS 下限（下限 = 当前值留约 5% 余量；删减检查项必须有意为之并同步改这里）
 TESTS="
-Core|tests/FileSync.Core.Tests/bin/Debug/net11.0/FileSync.Core.Tests.dll|192
+Core|tests/FileSync.Core.Tests/bin/Debug/net11.0/FileSync.Core.Tests.dll|202
 Engine|tests/FileSync.Engine.Tests/bin/Debug/net11.0/FileSync.Engine.Tests.dll|167
 Integration|tests/FileSync.Integration.Tests/bin/Debug/net11.0/FileSync.Integration.Tests.dll|20
 FaultInjection|tests/FileSync.FaultInjection/bin/Debug/net11.0/FileSync.FaultInjection.dll|14
@@ -92,10 +92,10 @@ SELF_LOG="$ROOT/out/test-host-selftest.log"
 dotnet "src/FileSync.Host/bin/Debug/net11.0/FileSync.Host.dll" --selftest > "$SELF_LOG" 2>&1
 self_code=$?
 self_pass="$(grep -c '^PASS' "$SELF_LOG" || true)"
-if [ "$self_code" -eq 0 ] && [ "$self_pass" -ge 33 ]; then
+if [ "$self_code" -eq 0 ] && [ "$self_pass" -ge 36 ]; then
   ok "daemon --selftest：$self_pass 项通过"
 else
-  bad "daemon --selftest：exit=$self_code PASS=$self_pass（下限 33）" "$(grep '^FAIL' "$SELF_LOG" | head -2 | tr '\n' ' ')"
+  bad "daemon --selftest：exit=$self_code PASS=$self_pass（下限 37）" "$(grep '^FAIL' "$SELF_LOG" | head -2 | tr '\n' ' ')"
 fi
 
 # 静态门禁（依赖边/禁用 API/UI 令牌/异常冻结清单等 10 项）已收敛到 gate.ps1；

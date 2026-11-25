@@ -238,7 +238,14 @@ internal static class PeerCommand
                         LogEvents.ServeStats,
                         LogLevel.Info,
                         $"连接结束（{result}）：应答 {served} 块、拒绝 {failed}，"
-                        + $"耗时 {connClock.ElapsedMilliseconds} ms，CPU {CpuMs() - connCpu} ms");
+                        + $"耗时 {connClock.ElapsedMilliseconds} ms，CPU {CpuMs() - connCpu} ms",
+                        [
+                            new LogField("result", result.ToString()),
+                            new LogField("served", served),
+                            new LogField("failed", failed),
+                            new LogField("elapsedMs", connClock.ElapsedMilliseconds),
+                            new LogField("cpuMs", CpuMs() - connCpu),
+                        ]);
                 }
 
                 if (request.Once)
@@ -989,7 +996,12 @@ internal static class PeerCommand
                 HostDiagnostics.Log.Log(
                     LogEvents.BlockLocked,
                     LogLevel.Warn,
-                    $"{request.Path}#{request.BlockIdx} 现在读不到（{(file.Map.IsMissing ? "已消失" : "被独占")}），回「暂不可提供」");
+                    $"块 #{request.BlockIdx} 现在读不到（{(file.Map.IsMissing ? "已消失" : "被独占")}），回「暂不可提供」",
+                    [
+                        new LogField("relPathHash", FileSync.Core.Diagnostics.Redaction.HashPath(request.Path)),
+                        new LogField("blockIndex", request.BlockIdx),
+                        new LogField("reason", file.Map.IsMissing ? "missing" : "locked"),
+                    ]);
             }
 
             return ErrorBlock(request.Id, version);

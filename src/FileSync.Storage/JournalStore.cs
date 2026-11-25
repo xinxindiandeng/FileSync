@@ -306,7 +306,12 @@ public sealed class JournalStore
                 _log.Log(
                     LogEvents.JournalDeadletter,
                     LogLevel.Warn,
-                    $"任务 {id} 失败 {MaxAttempts} 次，转为死信：{error}");
+                    $"任务 {id} 失败 {MaxAttempts} 次，转为死信：{error}",
+                    [
+                        new LogField("jobId", id),
+                        new LogField("attempts", MaxAttempts),
+                        new LogField("error", error ?? string.Empty),
+                    ]);
             }
         }
         catch (SqliteException ex)

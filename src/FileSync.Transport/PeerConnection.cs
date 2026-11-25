@@ -254,7 +254,11 @@ public sealed class PeerConnection : IAsyncDisposable
                         _log.Log(
                             LogEvents.FrameBadChecksum,
                             LogLevel.Warn,
-                            $"帧 CRC 校验失败（对端 {PeerId.ToBase32()[..16]}…），断开连接");
+                            $"帧 CRC 校验失败（对端 {PeerId.ToBase32()[..16]}…），断开连接",
+                            [
+                                new LogField("peer", PeerId.ToBase32()[..16]),
+                                new LogField("readResult", result.ToString()),
+                            ]);
                     }
 
                     return result;

@@ -167,7 +167,11 @@ internal sealed class SnapshotProgressPrinter : IProgress<SnapshotProgress>
             HostDiagnostics.Log.Log(
                 LogEvents.SnapshotUnstable,
                 LogLevel.Info,
-                $"快照完成：{value.Unstable}/{value.FilesTotal} 个文件在构建期间被修改，块表未落库");
+                $"快照完成：{value.Unstable}/{value.FilesTotal} 个文件在构建期间被修改，块表未落库",
+                [
+                    new LogField("unstable", value.Unstable),
+                    new LogField("filesTotal", value.FilesTotal),
+                ]);
         }
     }
 }

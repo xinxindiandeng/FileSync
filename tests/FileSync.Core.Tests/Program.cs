@@ -821,6 +821,67 @@ Check(
     metricsStore.Get("daemon.loop.failures") == 2
         && metricsStore.Get("daemon.loop.consecutiveFailures") == 2);
 
+// 结构化不是"接口上有一个 span 重载"，而是"这条日志真的把数字放进了字段"。
+// 消息里也带着数字（给人看），但字段才是能聚合的那份。
+Check(
+    "自愈：重启日志带 loop/failures/backoffSeconds 字段",
+    recordLog.LastFieldKeys.Contains("loop")
+        && recordLog.LastFieldKeys.Contains("failures")
+        && recordLog.LastFieldKeys.Contains("backoffSeconds"));
+
+Console.WriteLine("== 脱敏（诊断包的前置条件）==");
+
+// 混合分隔符：这是实测踩过的洞 —— 日志里 G:/repo\out\tree\x.txt、配置里 G:/repo/out/tree，
+// 不做归一化就一个字符都换不掉，真实路径与文件名会一起进工单。
+var mixedRoots = new List<(string Prefix, string Token)>
+{
+    ("G:/repo/out/tree", "<folder:probe>"),
+};
+
+var mixed = Redaction.RedactPaths(
+    @"任务失败：G:/repo\out\tree\工资表-2026.txt", mixedRoots);
+
+Check(
+    "脱敏：混合分隔符的绝对路径被抹掉",
+    !mixed.Contains("G:/repo", StringComparison.Ordinal)
+        && !mixed.Contains("工资表", StringComparison.Ordinal));
+
+Check(
+    "脱敏：留下可对照的指纹",
+    mixed.Contains("<folder:probe>#", StringComparison.Ordinal));
+
+// 带空格的路径在文本日志里是被引号包起来的（含空格的值加引号），
+// 所以按"引号整段"处理，而不是按空格切。
+var quoted = Redaction.RedactPaths(
+    "打开失败 \"C:/Users/张三/My Documents/合同 2026.docx\" 重试", mixedRoots);
+Check(
+    "脱敏：引号内带空格的路径整段换指纹",
+    !quoted.Contains("张三", StringComparison.Ordinal)
+        && !quoted.Contains("合同", StringComparison.Ordinal)
+        && quoted.Contains("\"#", StringComparison.Ordinal));
+
+// 不在任何已知根之下的盘符路径（用户把同步根挪了、日志里留了旧路径）。
+var stray = Redaction.RedactPaths("旧路径 D:/other/secret.txt 已失效", mixedRoots);
+Check(
+    "脱敏：未知盘符的路径也换指纹",
+    !stray.Contains("secret", StringComparison.Ordinal) && stray.Contains('#', StringComparison.Ordinal));
+
+var unc = Redaction.RedactPaths(@"共享 \\nas\团队\预算.xlsx 不可达", mixedRoots);
+Check(
+    "脱敏：UNC 路径换指纹",
+    !unc.Contains("预算", StringComparison.Ordinal) && unc.Contains('#', StringComparison.Ordinal));
+
+// 反向：普通文本不许被改动。这条是防"脱敏过度"——把块号、事件号也当成路径改掉，
+// 日志就不可读了，而不可读的日志等于没有。
+const string Plain = "块 #7 不可用（Unavailable），对端版本长度 3，耗时 120 ms";
+Check("脱敏：普通文本原样保留", Redaction.RedactPaths(Plain, mixedRoots) == Plain);
+
+Check(
+    "脱敏：同一路径的指纹稳定且是 8 位大写十六进制",
+    Redaction.HashPath("a/b.txt") == Redaction.HashPath("a\\b.txt")
+        && Redaction.HashPath("a/b.txt").Length == 8
+        && Redaction.HashPath("a/b.txt").All(c => char.IsAsciiDigit(c) || (c >= 'A' && c <= 'F')));
+
 Console.WriteLine();
 Console.WriteLine(failures == 0 ? $"全部通过：{checks} 项检查" : $"失败 {failures} / {checks} 项");
 return failures == 0 ? 0 : 1;
@@ -830,11 +891,26 @@ internal sealed class RecordingLogger : ILogger
 {
     public List<(EventId Id, LogLevel Level)> Entries { get; } = [];
 
+    /// <summary>最后一次带字段调用的字段数与字段名，用来证明"结构化"不是只在接口上写着。</summary>
+    public string[] LastFieldKeys { get; private set; } = [];
+
     public bool IsEnabled(LogLevel level) => true;
 
     public void Log(EventId id, LogLevel level, string message) => Entries.Add((id, level));
 
     public void Log(EventId id, LogLevel level, string message, Exception error) => Entries.Add((id, level));
+
+    public void Log(EventId id, LogLevel level, string message, ReadOnlySpan<LogField> fields)
+    {
+        Entries.Add((id, level));
+        LastFieldKeys = fields.ToArray().Select(f => f.Key).ToArray();
+    }
+
+    public void Log(EventId id, LogLevel level, string message, ReadOnlySpan<LogField> fields, Exception error)
+    {
+        Entries.Add((id, level));
+        LastFieldKeys = fields.ToArray().Select(f => f.Key).ToArray();
+    }
 }
 
 internal sealed class RecordingMetrics : IMetrics

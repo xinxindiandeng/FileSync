@@ -215,7 +215,11 @@ public sealed class BlockPipeline : IDisposable
                 _log.Log(
                     LogEvents.BlockFrameInvalid,
                     LogLevel.Error,
-                    $"块响应帧解析失败（{parsed}），在途 {_pending.Count} 个请求全部判红");
+                    $"块响应帧解析失败（{parsed}），在途 {_pending.Count} 个请求全部判红",
+                    [
+                        new LogField("parseResult", parsed.ToString()),
+                        new LogField("pending", _pending.Count),
+                    ]);
             }
 
             FailAll(BlockFetchStatus.PeerError);
@@ -247,7 +251,12 @@ public sealed class BlockPipeline : IDisposable
                 _log.Log(
                     LogEvents.BlockUnavailable,
                     LogLevel.Info,
-                    $"块 #{header.RequestId} 不可用（{header.Status}），对端版本长度 {header.CurrentVersion.Length}");
+                    $"块 #{header.RequestId} 不可用（{header.Status}），对端版本长度 {header.CurrentVersion.Length}",
+                    [
+                        new LogField("blockIndex", header.RequestId),
+                        new LogField("status", header.Status.ToString()),
+                        new LogField("versionLen", header.CurrentVersion.Length),
+                    ]);
             }
 
             pending.Completion.TrySetResult(BlockFetchResult.Fail(
@@ -273,7 +282,12 @@ public sealed class BlockPipeline : IDisposable
                 _log.Log(
                     LogEvents.TransferBlockMismatch,
                     LogLevel.Warn,
-                    $"块 #{header.RequestId} 校验不符：{why}");
+                    $"块 #{header.RequestId} 校验不符：{why}",
+                    [
+                        new LogField("blockIndex", header.RequestId),
+                        new LogField("size", header.Size),
+                        new LogField("reason", why),
+                    ]);
             }
 
             pending.Completion.TrySetResult(

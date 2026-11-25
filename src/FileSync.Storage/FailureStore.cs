@@ -144,10 +144,20 @@ public sealed class FailureStore
 
                 if (_log.IsEnabled(LogLevel.Warn))
                 {
+                    // 不写真实路径：这条日志会进诊断包，而诊断包会被贴进公开工单。
+                    // 同一个文件靠指纹仍然对得上（见 Redaction 的两条规则）。
                     _log.Log(
                         LogEvents.FailureUnreadable,
                         LogLevel.Warn,
-                        $"{failure.RelPath}：{FormatCode(failure.Code)}（{state}）");
+                        $"记录不可读失败：{FormatCode(failure.Code)}（{state}）",
+                        [
+                            new LogField("failureId", id),
+                            new LogField("folderId", failure.FolderId),
+                            new LogField("relPathHash", Redaction.HashPath(failure.RelPath)),
+                            new LogField("code", FormatCode(failure.Code)),
+                            new LogField("state", state.ToString()),
+                            new LogField("attempts", failure.Attempts + 1),
+                        ]);
                 }
 
                 return id;
@@ -179,7 +189,35 @@ public sealed class FailureStore
 
         if (_log.IsEnabled(LogLevel.Error))
         {
-            _log.Log(LogEvents.FailureUnreadable, LogLevel.Error, $"记录失败放弃：{ex.Message}", ex);
+            _log.Log(
+                LogEvents.FailureUnreadable,
+                LogLevel.Error,
+                $"记录失败放弃：{ex.Message}",
+                [new LogField("exception", ex.GetType().Name)],
+                ex);
+        }
+    }
+
+    /// <summary>
+    /// 某个文件夹还有多少条失败记录（不加载行）。诊断包要的是"还有几个坏的"，
+    /// 不是"坏的是哪些"——后者要真实路径，而诊断包不允许带真实路径。
+    /// </summary>
+    public async ValueTask<int> CountAsync(string folderId, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(folderId);
+        ct.ThrowIfCancellationRequested();
+
+        await _store.WriteGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            using var command = _store.Connection.CreateCommand();
+            command.CommandText = "SELECT COUNT(*) FROM file_failure WHERE folder_id = $folder";
+            command.Parameters.AddWithValue("$folder", folderId);
+            return Convert.ToInt32(command.ExecuteScalar(), CultureInfo.InvariantCulture);
+        }
+        finally
+        {
+            _store.WriteGate.Release();
         }
     }
 

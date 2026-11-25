@@ -235,6 +235,15 @@ if (resolveText is not null)
         CancellationToken.None);
 }
 
+// 诊断包（离线命令）：把版本/schema/folder 统计/日志尾打成一份脱敏 JSON，可直接贴进工单。
+//   fsyncd --diagnostics [--out <文件>] [--db] [--config] [--json]
+if (args.Contains("--diagnostics"))
+{
+    return await DiagnosticsCommand.RunAsync(
+        new DiagnosticsRequest(configPath, ArgValue(args, "--db"), ArgValue(args, "--out"), json),
+        CancellationToken.None);
+}
+
 // daemon 模式：无参数，或只带 --config/--db。
 // 之前"有参数就打印用法"把 --config/--db 挡在 daemon 外，UI 想用非默认配置就无路可走。
 if (args.Length > 0 && !IsDaemonInvocation(args))
@@ -252,6 +261,7 @@ if (args.Length > 0 && !IsDaemonInvocation(args))
     ConsoleOut.Line("      FileSync.Host --pull <主机> --peer-id <Base32> --into <目录> [--port] [--folder <id>] [--limit-kbps N] [--allow-deletes] [--json]");
     ConsoleOut.Line("      FileSync.Host --delete <相对路径> [--folder <id>|--path <目录>] [--db] [--config] [--json]");
     ConsoleOut.Line("      FileSync.Host --resolve-conflict <id> --choice local|remote|both [--db] [--config] [--json]");
+    ConsoleOut.Line("      FileSync.Host --diagnostics [--out <文件>] [--db] [--config] [--json]");
     ConsoleOut.Line($"      默认配置：{ConfigLoader.DefaultPath}");
     return 2;
 }

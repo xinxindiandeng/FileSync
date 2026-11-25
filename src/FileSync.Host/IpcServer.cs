@@ -51,6 +51,7 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
                         LogEvents.IpcAcceptFailed,
                         LogLevel.Error,
                         $"接受连接失败：{ex.Message}",
+                        [new LogField("exception", ex.GetType().Name)],
                         ex);
                 }
                 await pipe.DisposeAsync().ConfigureAwait(false);
@@ -100,6 +101,7 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
                         LogEvents.IpcClientGone,
                         LogLevel.Warn,
                         $"断开超限连接：{ex.Message}",
+                        [new LogField("exception", ex.GetType().Name)],
                         ex);
                 }
             }
@@ -111,6 +113,7 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
                         LogEvents.IpcSessionFailed,
                         LogLevel.Warn,
                         $"会话结束：{ex.Message}",
+                        [new LogField("stage", "session"), new LogField("exception", ex.GetType().Name)],
                         ex);
                 }
             }
@@ -133,6 +136,7 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
                             LogEvents.IpcSessionFailed,
                             LogLevel.Warn,
                             $"会话收尾异常：{ex.Message}",
+                            [new LogField("stage", "cleanup"), new LogField("exception", ex.GetType().Name)],
                             ex);
                     }
                 }
@@ -385,6 +389,7 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
                                 LogEvents.IpcSessionFailed,
                                 LogLevel.Warn,
                                 $"状态推送失败：{ex.Message}",
+                                [new LogField("stage", "push"), new LogField("exception", ex.GetType().Name)],
                                 ex);
                         }
                     }
@@ -450,6 +455,7 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
                         LogEvents.IpcSessionFailed,
                         LogLevel.Warn,
                         $"写入终止：{ex.Message}",
+                        [new LogField("stage", "write"), new LogField("exception", ex.GetType().Name)],
                         ex);
                 }
             }

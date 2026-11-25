@@ -93,6 +93,12 @@ public sealed class RestartingLoop
                         LogEvents.LoopRestarting,
                         level,
                         $"后台循环 {name} 第 {failures} 次异常，{delay.TotalSeconds:F0}s 后重启：{ex.Message}",
+                        [
+                            new LogField("loop", name),
+                            new LogField("failures", failures),
+                            new LogField("backoffSeconds", (long)delay.TotalSeconds),
+                            new LogField("exception", ex.GetType().Name),
+                        ],
                         ex);
                 }
             }

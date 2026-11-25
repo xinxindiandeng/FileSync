@@ -126,5 +126,73 @@ else
   bad "DaemonData 未使用 IMetrics" "连续失败次数无法被观察到"
 fi
 
-MIN_CHECKS=9
+# ── 8. 结构化字段：接口有重载，且每个事件都真的带了字段 ───────────────────
+# "有 ILogger"不等于"日志结构化"。结构化 = 消息之外还有具名字段，
+# 否则排障时仍然是在一段中文里找数字。判据落在**调用点**上（见 §4.12）。
+if grep -q 'ReadOnlySpan<LogField>' "$ROOT/src/FileSync.Core/Diagnostics/Diagnostics.cs" 2>/dev/null; then
+  ok "ILogger 有 ReadOnlySpan<LogField> 重载"
+else
+  bad "ILogger 没有字段重载" "结构化日志无处落脚"
+fi
+
+n_structured="$(grep -rc 'new LogField(' "$ROOT/src" --include=*.cs \
+                --exclude-dir=obj --exclude-dir=bin 2>/dev/null | awk -F: '{s+=$2} END {print s+0}')"
+if [ "$n_structured" -ge 30 ]; then
+  ok "带字段的日志调用点 $n_structured 处（下限 30）"
+else
+  bad "带字段的日志调用点只有 $n_structured 处（下限 30）" "多数日志仍只有一段自然语言"
+fi
+
+# 每个事件号至少要有一处带字段的写法。允许同一事件在别处只有消息，
+# 但"这个事件从来不带字段"说明它根本没被结构化过。
+unstructured=""
+for name in $(grep -oE 'EventId [A-Za-z]+' "$EVENTS" | awk '{print $2}'); do
+  hits="$(grep -rh -A 8 "LogEvents\.$name" "$ROOT/src" --include=*.cs \
+          --exclude-dir=obj --exclude-dir=bin 2>/dev/null | grep -c 'new LogField(' || true)"
+  [ "$hits" -eq 0 ] && unstructured="$unstructured$name "
+done
+if [ -z "$unstructured" ]; then
+  ok "每个 EventId 都至少有一处带字段的写入"
+else
+  bad "这些事件号从没带过字段" "$(printf '%s' "$unstructured" | sed 's/ $//')"
+fi
+
+# ── 9. 日志要能离开进程：文件 sink（诊断包要打包日志尾）───────────────────
+# 只写 stderr 的日志在 `--diagnostics` 里拿不到 —— 那是另一个进程。
+if grep -q 'fsyncd.log' "$ROOT/src/FileSync.Host/FileLogSink.cs" 2>/dev/null; then
+  ok "日志文件 sink 存在（fsyncd.log）"
+else
+  bad "缺少 Host/FileLogSink.cs 或默认文件名" "诊断包拿不到日志尾"
+fi
+
+if grep -q 'LocalApplicationData' "$ROOT/src/FileSync.Host/FileLogSink.cs" 2>/dev/null; then
+  ok "日志默认落在 %LOCALAPPDATA%"
+else
+  bad "日志默认路径不在 %LOCALAPPDATA%" "同步根里写日志会被自己扫描"
+fi
+
+# ── 10. --diagnostics：有分派、有用法、白名单字段齐全 ──────────────────────
+if grep -q '"--diagnostics"' "$ROOT/src/FileSync.Host/Program.cs" 2>/dev/null \
+   && grep -q 'FileSync.Host --diagnostics' "$ROOT/src/FileSync.Host/Program.cs" 2>/dev/null; then
+  ok "--diagnostics 有分派与用法行"
+else
+  bad "--diagnostics 未接线" "用户拿不到诊断包"
+fi
+
+missing_fields=""
+for field in schemaVersion logTail failedFiles pending; do
+  grep -q "\"$field\"" "$ROOT/src/FileSync.Host/DiagnosticsBundle.cs" 2>/dev/null || missing_fields="$missing_fields$field "
+done
+
+# 脱敏不是"有没有写 <redacted> 这个字面量"，而是"配置值统一走 Redaction.Mask"。
+# 数常量而不是数字面量：同一个记号以后可能还会变（比如改成 <hidden>）。
+grep -q 'Redaction\.Mask' "$ROOT/src/FileSync.Host/DiagnosticsBundle.cs" 2>/dev/null || missing_fields="${missing_fields}redaction "
+
+if [ -z "$missing_fields" ]; then
+  ok "诊断包含白名单字段（schema/logTail/pending/failedFiles）且配置值已脱敏"
+else
+  bad "诊断包缺字段" "$(printf '%s' "$missing_fields" | sed 's/ $//')"
+fi
+
+MIN_CHECKS=15
 summary

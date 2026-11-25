@@ -25,6 +25,12 @@ internal static class ConsoleOut
     /// <summary>stderr 一行。诊断、警告、错误都走它 —— stdout 留给可解析的输出。</summary>
     public static void Error(string message) => Console.Error.WriteLine(message);
 
+    /// <summary>
+    /// stderr 的 <see cref="TextWriter"/>。给需要"逐行写"的组件用（日志器、栈打印），
+    /// 这样它们不必自己碰 <c>Console</c>，<c>check-observability</c> 的"唯一出口"断言也还能成立。
+    /// </summary>
+    public static TextWriter ErrorStream => Console.Error;
+
     public static void Flush()
     {
         Console.Out.Flush();
