@@ -92,7 +92,7 @@ SELF_LOG="$ROOT/out/test-host-selftest.log"
 dotnet "src/FileSync.Host/bin/Debug/net11.0/FileSync.Host.dll" --selftest > "$SELF_LOG" 2>&1
 self_code=$?
 self_pass="$(grep -c '^PASS' "$SELF_LOG" || true)"
-if [ "$self_code" -eq 0 ] && [ "$self_pass" -ge 36 ]; then
+if [ "$self_code" -eq 0 ] && [ "$self_pass" -ge 45 ]; then
   ok "daemon --selftest：$self_pass 项通过"
 else
   bad "daemon --selftest：exit=$self_code PASS=$self_pass（下限 37）" "$(grep '^FAIL' "$SELF_LOG" | head -2 | tr '\n' ' ')"
@@ -117,7 +117,7 @@ else
   bad "gate.ps1 静态门禁" "$(grep -E 'FAIL' "$ROOT/out/gate-ps1.log" | head -3 | tr '\n' ' ')"
 fi
 
-GATES="check-index check-config check-mode check-observability check-transfer check-delete check-conflict check-bigfile check-coldstart check-repair check-io"
+GATES="check-index check-config check-mode check-observability check-crash check-transfer check-delete check-conflict check-bigfile check-coldstart check-repair check-io"
 if [ "$FAST" -eq 0 ]; then
   GATES="$GATES check-aot"
 fi
@@ -139,5 +139,5 @@ for gate in $GATES; do
   fi
 done
 
-MIN_CHECKS="${MIN_CHECKS:-23}"
+MIN_CHECKS="${MIN_CHECKS:-24}"
 summary

@@ -117,6 +117,21 @@ internal sealed record FolderFacts(
     int Conflicts,
     int FailedFiles);
 
+/// <summary>
+/// 崩溃现场。**只有崩溃路径会填它**；手动 <c>--diagnostics</c> 时为 <c>null</c> ——
+/// 手动触发时没有异常，给异常字段编个假值比留空更坏。
+/// </summary>
+internal sealed record CrashFacts(
+    string Kind,
+    int? ExitCode,
+    bool Terminating,
+    bool? Observed,
+    string ExceptionType,
+    string? ErrorCode,
+    string Message,
+    string Stack,
+    IReadOnlyList<string> InnerTypes);
+
 internal sealed record BundleModel(
     DateTime GeneratedAt,
     IReadOnlyList<FolderFacts> Folders,
@@ -127,7 +142,8 @@ internal sealed record BundleModel(
     string IndexState,
     string DbToken,
     string ConfigStructureJson,
-    string? ConfigError)
+    string? ConfigError,
+    CrashFacts? Crash = null)
 {
     public int FolderCount => Folders.Count;
 
@@ -148,8 +164,27 @@ internal static class DiagnosticsBundle
         DefaultDirectory,
         $"diag-{utcNow.ToString("yyyyMMddTHHmmssZ", CultureInfo.InvariantCulture)}.json");
 
-    public static string Escape(string s) => s.Replace("\\", "\\\\", StringComparison.Ordinal)
-        .Replace("\"", "\\\"", StringComparison.Ordinal);
+    /// <summary>
+    /// 手写 JSON 转义。**必须处理控制字符**：异常消息里出现一个 <c>\n</c>
+    /// 就会让整份摘要变成非法 JSON —— 而那段摘要正是给工单用的（实测踩过：
+    /// 多行消息让 <c>--diagnostics --json</c> 的输出直接解析失败）。
+    /// </summary>
+    public static string Escape(string s)
+    {
+        var sb = new StringBuilder(s.Length + 8);
+        foreach (var ch in s)
+        {
+            switch (ch)
+            {
+                case '"': sb.Append("\\\""); break;
+                case '\\': sb.Append("\\\\"); break;
+                case < ' ': sb.Append("\\u").Append(((int)ch).ToString("x4", CultureInfo.InvariantCulture)); break;
+                default: sb.Append(ch); break;
+            }
+        }
+
+        return sb.ToString();
+    }
 
     public static async Task<BundleModel> BuildAsync(DiagnosticsInput input, CancellationToken ct)
     {
@@ -374,17 +409,48 @@ internal static class DiagnosticsBundle
     /// 读日志尾。<b>优先文件</b>：<c>--diagnostics</c> 是另一个进程，内存缓冲是空的。
     /// 文件不可用才退回本进程缓冲（那只在同一个进程内联调用时才有内容）。
     /// </summary>
-    private static (IReadOnlyList<string> Lines, string Source) ReadLogTail(int maxLines)
+    internal static (IReadOnlyList<string> Lines, string Source) ReadLogTail(
+        int maxLines,
+        int maxBytes = 512 * 1024)
     {
         var path = FileLogSink.ResolvePath();
+        var fileExisted = false;
 
         if (path is not null && File.Exists(path))
         {
+            fileExisted = true;
             try
             {
                 var queue = new Queue<string>(maxLines);
-                foreach (var line in File.ReadLines(path))
+
+                // FileShare.ReadWrite|Delete 是**必需**的，不是保守写法：daemon 自己正拿着
+                // 写句柄（FileLogSink 就是这么开的），而 File.ReadLines 默认 FileShare.Read
+                // 不允许"已有写者"，于是 SharingViolation —— 表现是"日志尾永远是空的"。
+                // 实测踩过：崩溃包里 source=memory、lines=0，而文件明明有内容。
+                using var stream = new FileStream(
+                    path,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete);
+
+                // 只读文件末尾：日志上限 5 MiB，为了最后 2000 行去读全量是白花时间，
+                // 而崩溃处理器只有 2 s。从中间开始必然切到半行，丢掉它。
+                var start = Math.Max(0, stream.Length - maxBytes);
+                if (start > 0)
                 {
+                    _ = stream.Seek(start, SeekOrigin.Begin);
+                }
+
+                using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: false);
+                var first = start > 0;
+                while (reader.ReadLine() is { } line)
+                {
+                    if (first)
+                    {
+                        first = false;
+                        continue;
+                    }
+
                     if (queue.Count == maxLines)
                     {
                         queue.Dequeue();
@@ -407,7 +473,16 @@ internal static class DiagnosticsBundle
             return (buffered, "memory");
         }
 
-        return ([], path is null ? "disabled" : "unavailable");
+        // 三种"空"要分开报：分不清就等于没报。
+        //   disabled     —— 文件日志被关掉了（FSYNC_LOG_FILE=off）
+        //   unreadable   —— 文件在，但读不出来（句柄冲突、权限）
+        //   unavailable  —— 文件不存在（还没写过任何一行）
+        if (path is null)
+        {
+            return ([], "disabled");
+        }
+
+        return ([], fileExisted ? "unreadable" : "unavailable");
     }
 
     public static async Task<string> WriteAsync(BundleModel bundle, string target, CancellationToken ct)
@@ -437,11 +512,84 @@ internal static class DiagnosticsBundle
         return target;
     }
 
-    private static void WriteJson(Utf8JsonWriter w, BundleModel b)
+    /// <summary>
+    /// crash 段。字段按"排障时先看谁"排：类型 → 退出码 → 消息 → 栈。
+    ///
+    /// <para>
+    /// <c>skipped</c> 是自我声明，不是装饰：崩溃路径**不读索引也不读配置**。
+    /// 崩在库上时去读库，就是把"能留下异常"变成"连异常都留不下"。
+    /// 所以这里明写"没采"，而不是填一个与真值无法区分的 0 —— 后者会让人以为
+    /// "库里真的一个文件都没有"。
+    /// </para>
+    /// </summary>
+    private static void WriteCrash(Utf8JsonWriter w, CrashFacts c)
+    {
+        w.WriteStartObject("crash");
+        w.WriteString("kind", c.Kind);
+        w.WriteString("exceptionType", c.ExceptionType);
+
+        if (c.ExitCode is { } code)
+        {
+            w.WriteNumber("exitCode", code);
+        }
+        else
+        {
+            // 钩子里的进程由运行时终止，退出码我们不知道 —— 写 null，不编一个 70。
+            w.WriteNull("exitCode");
+        }
+
+        w.WriteBoolean("terminating", c.Terminating);
+
+        if (c.Observed is { } observed)
+        {
+            w.WriteBoolean("observed", observed);
+        }
+        else
+        {
+            w.WriteNull("observed");
+        }
+
+        if (c.ErrorCode is null)
+        {
+            w.WriteNull("errorCode");
+        }
+        else
+        {
+            w.WriteString("errorCode", c.ErrorCode);
+        }
+
+        w.WriteString("message", c.Message);
+        w.WriteString("stack", c.Stack);
+
+        w.WriteStartArray("innerTypes");
+        foreach (var t in c.InnerTypes)
+        {
+            w.WriteStringValue(t);
+        }
+
+        w.WriteEndArray();
+
+        w.WriteStartArray("skipped");
+        w.WriteStringValue("folderStats");
+        w.WriteStringValue("configShape");
+        w.WriteEndArray();
+        w.WriteString("skippedWhy", "崩溃处理器不碰索引与配置：崩在它们上面时读它本身就是第二次故障");
+
+        w.WriteEndObject();
+    }
+
+    internal static void WriteJson(Utf8JsonWriter w, BundleModel b)
     {
         w.WriteStartObject();
         w.WriteNumber("bundle", 1);
         w.WriteString("generatedAt", b.GeneratedAt.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture));
+
+        // 崩溃包把 crash 放在最前面：拿到文件的人第一眼要看的是"为什么死的"，
+        // 而不是版本号。手动包没有这一段（Crash 为 null），不写空对象。
+        if (b.Crash is { } crash)
+        {
+            WriteCrash(w, crash);
+        }
 
         w.WriteStartObject("app");
         w.WriteString("version", "0.1.0-demo");
@@ -540,8 +688,12 @@ internal static class DiagnosticsBundle
         w.WriteEndObject();
     }
 
-    /// <summary>只保留最近 N 份。失败不报错：清理是礼貌，不是功能。</summary>
-    public static int Sweep(string directory, int keep)
+    /// <summary>
+    /// 只保留最近 N 份。失败不报错：清理是礼貌，不是功能。
+    /// <paramref name="pattern"/> 必须显式给：崩溃包与诊断包是两个独立的保留策略，
+    /// 让清理互相看见就等于"诊断包清理顺手删掉崩溃现场"。
+    /// </summary>
+    public static int Sweep(string directory, int keep, string pattern = "diag-*.json")
     {
         try
         {
@@ -550,7 +702,7 @@ internal static class DiagnosticsBundle
                 return 0;
             }
 
-            var files = Directory.EnumerateFiles(directory, "diag-*.json")
+            var files = Directory.EnumerateFiles(directory, pattern)
                 .Select(p => new FileInfo(p))
                 .OrderByDescending(f => f.LastWriteTimeUtc)
                 .Skip(Math.Max(keep, 1))

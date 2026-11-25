@@ -23,6 +23,21 @@ namespace FileSync.Host;
 internal static class HostSelfTest
 {
     /// <summary>
+    /// 造一段足够长的真实调用栈（栈截断断言需要它）。
+    /// 长消息必须由**被抛出的那个**异常携带：未抛出的异常 <c>StackTrace</c> 是 null，
+    /// 断言会退化成"空栈也通过"。
+    /// </summary>
+    private static void DeepThrow(int depth, string message)
+    {
+        if (depth <= 0)
+        {
+            throw new InvalidOperationException(message);
+        }
+
+        DeepThrow(depth - 1, message);
+    }
+
+    /// <summary>
     /// 删临时目录，失败不回传。句柄释放有延迟（Windows 上杀毒/索引器会短暂持有），
     /// 而"残留一个临时目录"不该让一条本来通过的断言变红。
     /// </summary>
@@ -38,7 +53,7 @@ internal static class HostSelfTest
     }
 
     /// <summary>期望覆盖的检查项数量；少于此数说明自检骨架被删过。</summary>
-    public const int MinimumChecks = 37;
+    public const int MinimumChecks = 45;
 
     public static async Task<bool> RunAsync(int injectFailure = 0)
     {
@@ -653,6 +668,248 @@ internal static class HostSelfTest
                 return model.FolderCount == 0
                     && model.IndexState == "no-index"
                     && !File.Exists(missingDb);
+            }
+            finally
+            {
+                TryDeleteTree(dir);
+            }
+        });
+
+        Check("崩溃兜底：Install 幂等（Main 之外再装两次不重复挂）", () =>
+        {
+            var before = CrashGuard.AttachCount;
+            CrashGuard.Install(CrashGuardOptions.FromEnvironment());
+            CrashGuard.Install(CrashGuardOptions.FromEnvironment());
+
+            // before >= 1 证明 Main 真的装了（这一条同时守住"哪天把 Install 删了"）；
+            // 计数不变证明后两次是空操作。不幂等的后果不是"多写一份包"这么轻 ——
+            // 两份包同名不同内容时，没人知道哪一份是现场。
+            return before >= 1 && CrashGuard.IsInstalled && CrashGuard.AttachCount == before;
+        });
+
+        await CheckAsync("崩溃包：异常落盘、脱敏、无 .tmp 残留", async () =>
+        {
+            var dir = Path.Join(Path.GetTempPath(), "fsync-crash-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                var secret = Path.Join(Path.GetTempPath(), "工资表-2026.txt");
+                var ex = new InvalidOperationException($"无法读取 {secret}", new IOException("句柄失效"));
+
+                var path = CrashGuard.WriteGuarded(
+                    new CrashGuardOptions(dir, Keep: 10, IncludeLogTail: false),
+                    ex,
+                    "main-exception",
+                    exitCode: 70,
+                    terminating: false,
+                    observed: null);
+
+                if (path is null)
+                {
+                    return false;
+                }
+
+                var raw = await File.ReadAllTextAsync(path);
+                using var doc = JsonDocument.Parse(raw);
+                var crash = doc.RootElement.GetProperty("crash");
+
+                return crash.GetProperty("kind").GetString() == "main-exception"
+                    && crash.GetProperty("exitCode").GetInt32() == 70
+                    && crash.GetProperty("exceptionType").GetString() == "System.InvalidOperationException"
+                    && crash.GetProperty("innerTypes").GetArrayLength() == 1
+                    && crash.GetProperty("observed").ValueKind == JsonValueKind.Null
+                    && !raw.Contains("工资表", StringComparison.Ordinal)
+                    && raw.Contains("<temp>#", StringComparison.Ordinal)
+                    && !File.Exists(path + ".tmp");
+            }
+            finally
+            {
+                TryDeleteTree(dir);
+            }
+        });
+
+        await CheckAsync("崩溃包：超长消息与栈被截断（不是整段塞进包里）", async () =>
+        {
+            var dir = Path.Join(Path.GetTempPath(), "fsync-crash-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                Exception ex;
+                try
+                {
+                    // 800 层递归：栈会有几万字节，不给上限就会把整段塞进包里。
+                    DeepThrow(800, new string('长', 50_000));
+                    return false;
+                }
+                catch (InvalidOperationException caught)
+                {
+                    ex = caught;
+                }
+
+                var path = CrashGuard.WriteGuarded(
+                    new CrashGuardOptions(dir, Keep: 10, IncludeLogTail: false),
+                    ex,
+                    "main-exception",
+                    exitCode: 70,
+                    terminating: false,
+                    observed: null);
+
+                if (path is null)
+                {
+                    return false;
+                }
+
+                using var doc = JsonDocument.Parse(await File.ReadAllTextAsync(path));
+                var crash = doc.RootElement.GetProperty("crash");
+                var message = crash.GetProperty("message").GetString() ?? string.Empty;
+                var stack = crash.GetProperty("stack").GetString() ?? string.Empty;
+                var stackBytes = Encoding.UTF8.GetByteCount(stack);
+
+                // 两条都必须卡在"接近上限"上：只判 ≤ 上限的话，
+                // 没截断但恰好很短（空栈）也会绿 —— 那正是空断言。
+                return Encoding.UTF8.GetByteCount(message) <= 4096
+                    && message.EndsWith("（已截断）", StringComparison.Ordinal)
+                    && stackBytes <= 8 * 1024
+                    && stackBytes > 6 * 1024;
+            }
+            finally
+            {
+                TryDeleteTree(dir);
+            }
+        });
+
+        await CheckAsync("崩溃包：完整包写不出时降级到 temp 的最小包", async () =>
+        {
+            var dir = Path.Join(Path.GetTempPath(), "fsync-crash-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            var previousFallback = CrashGuard.FallbackDirectory;
+            try
+            {
+                // 让崩溃目录指向一个**文件**：CreateDirectory 必抛 IOException。
+                var notADir = Path.Join(dir, "not-a-dir.txt");
+                await File.WriteAllTextAsync(notADir, "x");
+
+                var fallback = Path.Join(dir, "fallback");
+                CrashGuard.FallbackDirectory = fallback;
+
+                var path = CrashGuard.WriteGuarded(
+                    new CrashGuardOptions(notADir, Keep: 10, IncludeLogTail: false),
+                    new InvalidOperationException("目录不可写"),
+                    "main-exception",
+                    exitCode: 70,
+                    terminating: false,
+                    observed: null);
+
+                // 完整包不该成功；但必须留下最小包 —— 否则"目录不可写"这个最常见的
+                // 崩溃场景就是"什么也没有"。
+                if (path is not null)
+                {
+                    return false;
+                }
+
+                var minimal = Directory.EnumerateFiles(fallback, "fsync-crash-*.json").ToArray();
+                if (minimal.Length != 1)
+                {
+                    return false;
+                }
+
+                var raw = await File.ReadAllTextAsync(minimal[0]);
+                return raw.Contains("\"minimal\":true", StringComparison.Ordinal)
+                    && raw.Contains("\"reason\":\"IOException\"", StringComparison.Ordinal)
+                    && raw.Contains("InvalidOperationException", StringComparison.Ordinal);
+            }
+            finally
+            {
+                CrashGuard.FallbackDirectory = previousFallback;
+                TryDeleteTree(dir);
+            }
+        });
+
+        await CheckAsync("崩溃包：未观察的 Task 异常标 observed 且退出码为 null", async () =>
+        {
+            var dir = Path.Join(Path.GetTempPath(), "fsync-crash-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                CrashGuard.HandleUnobserved(
+                    new CrashGuardOptions(dir, Keep: 10, IncludeLogTail: false),
+                    new AggregateException("任务失败", new InvalidOperationException("内层")));
+
+                var file = Directory.EnumerateFiles(dir, "crash-*.json").FirstOrDefault();
+                if (file is null)
+                {
+                    return false;
+                }
+
+                using var doc = JsonDocument.Parse(await File.ReadAllTextAsync(file));
+                var crash = doc.RootElement.GetProperty("crash");
+
+                // 它**没有**终止进程，所以 exitCode 必须是 null；
+                // 顺手把 observed 写进包，是为了让人知道"这个问题已经被收下、不会升级成猝死"。
+                return crash.GetProperty("kind").GetString() == "unobserved-task"
+                    && crash.GetProperty("observed").GetBoolean()
+                    && crash.GetProperty("exitCode").ValueKind == JsonValueKind.Null
+                    && crash.GetProperty("innerTypes").GetArrayLength() == 1;
+            }
+            finally
+            {
+                TryDeleteTree(dir);
+            }
+        });
+
+        await CheckAsync("日志尾：写句柄仍打开时也来自文件（不是退回内存）", async () =>
+        {
+            var dir = Path.Join(Path.GetTempPath(), "fsync-logtail-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            var previous = Environment.GetEnvironmentVariable("FSYNC_LOG_FILE");
+            FileLogSink? sink = null;
+            try
+            {
+                var logPath = Path.Join(dir, "fsyncd.log");
+                Environment.SetEnvironmentVariable("FSYNC_LOG_FILE", logPath);
+                sink = FileLogSink.TryOpen(logPath);
+                if (sink is null)
+                {
+                    return false;
+                }
+
+                sink.Write("2026-11-26T00:00:00.000Z WARN probe/9999 写者仍持有这一行");
+
+                var (lines, source) = DiagnosticsBundle.ReadLogTail(10);
+
+                // source 必须是 file：--diagnostics 是**另一个进程**，退回内存缓冲等于
+                // "包里永远没有日志"，而调用方从内容上看不出区别（都是空）。
+                return source == "file"
+                    && lines.Count == 1
+                    && lines[0].Contains("写者仍持有", StringComparison.Ordinal);
+            }
+            finally
+            {
+                sink?.Dispose();
+                Environment.SetEnvironmentVariable("FSYNC_LOG_FILE", previous);
+                TryDeleteTree(dir);
+            }
+        });
+
+        Check("崩溃包：Sweep 只清 crash-*.json 且保留 10 份", () =>
+        {
+            var dir = Path.Join(Path.GetTempPath(), "fsync-sweep-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                for (var i = 0; i < 12; i++)
+                {
+                    File.WriteAllText(Path.Join(dir, $"crash-x{i:00}.json"), "{}");
+                }
+
+                // 诊断包不归崩溃清理管：两个保留策略互相看见，就等于"清诊断包时顺手删了崩溃现场"。
+                File.WriteAllText(Path.Join(dir, "diag-keep.json"), "{}");
+
+                var removed = DiagnosticsBundle.Sweep(dir, keep: 10, pattern: "crash-*.json");
+
+                return removed == 2
+                    && Directory.EnumerateFiles(dir, "crash-*.json").Count() == 10
+                    && File.Exists(Path.Join(dir, "diag-keep.json"));
             }
             finally
             {

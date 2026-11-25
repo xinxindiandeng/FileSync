@@ -36,6 +36,13 @@ public static class LogEvents
     public static readonly EventId FolderMissing = new(4106, "daemon.folder.missing");
 
     // ── 6xxx IPC ──────────────────────────────────────────────────────────
+    /// <summary>
+    /// 崩溃探针启动。**不是测试噪声**：看到这一条，说明"崩溃前的日志已经落盘"，
+    /// 于是崩溃包里读不到日志尾就只能是读取侧的问题，不用再猜。
+    /// 它在排查里还有个用处 —— 认得出"这次崩溃是人为触发的"。
+    /// </summary>
+    public static readonly EventId CrashProbeStart = new(9101, "cli.crash.probe");
+
     public static readonly EventId IpcClientGone = new(6101, "ipc.client.gone");
     public static readonly EventId IpcAcceptFailed = new(6103, "ipc.accept.failed");
     public static readonly EventId IpcSessionFailed = new(6104, "ipc.session.failed");

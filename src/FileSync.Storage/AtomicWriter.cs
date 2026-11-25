@@ -253,18 +253,37 @@ public static class AtomicWriter
         ArgumentException.ThrowIfNullOrWhiteSpace(dstPath);
         ct.ThrowIfCancellationRequested();
 
+        return ValueTask.FromResult(Commit(tempPath, dstPath));
+    }
+
+    /// <summary>
+    /// 同步提交。存在的理由只有一个：**崩溃处理器里不能 await**（进程随时终止，
+    /// 续体可能永远不会被调度），而 <c>.GetAwaiter().GetResult()</c> 被禁用 API 清单挡住
+    /// （在真异步上是死锁源）。
+    ///
+    /// <para>
+    /// 这不是"另写一份"：<see cref="CommitAsync"/> 的实现体本来就没有一处 <c>await</c>
+    /// （flush + rename 全是同步调用），所以拆开只是把那个假异步的壳去掉，
+    /// 两个入口共用同一段代码。改这里的顺序仍然只改一处。
+    /// </para>
+    /// </summary>
+    public static CommitOutcome Commit(string tempPath, string dstPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(tempPath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(dstPath);
+
         if (Directory.Exists(dstPath))
         {
-            return ValueTask.FromResult(CommitOutcome.TargetIsDirectory);
+            return CommitOutcome.TargetIsDirectory;
         }
 
         if (!File.Exists(tempPath))
         {
-            return ValueTask.FromResult(CommitOutcome.Failed);
+            return CommitOutcome.Failed;
         }
 
         // 不变量 1 的前置检查：半截临时文件绝不允许改名成目标文件。
-        // CommitAsync 拿不到 expectedSize，传 -1 表示"由上层负责校验长度"。
+        // 这里拿不到 expectedSize，传 -1 表示"由上层负责校验长度"。
         AssertInvariants(new CommitState(tempPath, dstPath, -1, new FileInfo(tempPath).Length, false, false));
 
         try
@@ -278,10 +297,10 @@ public static class AtomicWriter
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return ValueTask.FromResult(FromException(ex));
+            return FromException(ex);
         }
 
-        return ValueTask.FromResult(MoveIntoPlace(tempPath, dstPath));
+        return MoveIntoPlace(tempPath, dstPath);
     }
 
     /// <summary>
