@@ -136,7 +136,8 @@ public sealed class PeerConnection : IAsyncDisposable
         var type = MessageCatalog.GetFrameType(message);
         try
         {
-            await _outbound.Writer.WriteAsync(new OutboundFrame(type, message.ToByteArray()), ct)
+            await _outbound.Writer
+                .WriteAsync(OutboundFrame.Control(type, message.ToByteArray()), ct)
                 .ConfigureAwait(false);
             return true;
         }
@@ -148,11 +149,74 @@ public sealed class PeerConnection : IAsyncDisposable
     }
 
     /// <summary>
+    /// 发送一帧裸块响应（<see cref="BlockFrameCodec"/> 布局，带 <see cref="FrameFlags.RawBlock"/>）。
+    ///
+    /// **本方法接管 <paramref name="owner"/> 的最终处置，无论成功还是失败**：
+    /// 入队成功 → 由写泵在写完（或被丢弃）后释放；任何失败路径 → 在本次调用内释放。
+    /// 调用方**不需要**再 Dispose，也不该再碰 <paramref name="data"/>（它属于 owner）。
+    ///
+    /// 之所以把释放责任放在这里，而不是让调用方按返回值判断：
+    /// 少一次"成功才交出、失败要自己收"的分支，就少一个池化缓冲被永久遗漏的入口 ——
+    /// 而遗漏之后的表现是"内存缓慢上涨"，几乎不可能从功能用例里发现。
+    /// </summary>
+    public async ValueTask<bool> SendBlockAsync(
+        BlockFrameHeader header,
+        ReadOnlyMemory<byte> data,
+        IDisposable? owner,
+        CancellationToken ct)
+    {
+        if (data.Length != header.Size)
+        {
+            throw new ArgumentException($"data {data.Length} B 与 header.Size {header.Size} B 不一致", nameof(data));
+        }
+
+        if (!IsActive)
+        {
+            owner?.Dispose();
+            return false;
+        }
+
+        var headLength = header.HeadLength;
+        var headBuffer = ArrayPool<byte>.Shared.Rent(headLength);
+        var handed = false;
+
+        try
+        {
+            header.WriteHead(headBuffer);
+
+            var frame = OutboundFrame.Block(
+                headBuffer.AsMemory(0, headLength), data, headBuffer, owner);
+
+            await _outbound.Writer.WriteAsync(frame, ct).ConfigureAwait(false);
+            handed = true;
+            return true;
+        }
+        catch (ChannelClosedException)
+        {
+            // 与 SendAsync 一致：连接在检查之后、入队之前关掉了。不算异常，算"没发出去"。
+            return false;
+        }
+        finally
+        {
+            if (!handed)
+            {
+                // 入队失败（连接关闭/取消/WriteHead 抛）：这里是 owner 唯一的释放点。
+                ArrayPool<byte>.Shared.Return(headBuffer);
+                owner?.Dispose();
+            }
+        }
+    }
+
+    /// <summary>
     /// 单读循环。坏帧/对端关闭都会结束循环并关闭连接，返回结束原因供上层记 SECURITY。
     /// 回调拿到的是复用缓冲内的片段，必须在本次调用内消费完，不得保存到下一帧之后。
+    ///
+    /// <paramref name="onMessage"/> 收 <see cref="FrameFlags"/> 是必需的而不是顺手加的：
+    /// <see cref="FrameFlags.RawBlock"/> 决定 payload 该用哪套解析器，而**帧头是唯一可信的格式声明**。
+    /// 让上层去猜"这段字节像 protobuf 还是像裸块"，等于把一次确定性判断换成一次启发式猜测。
     /// </summary>
     public async ValueTask<FrameReadResult> RunReceiveLoopAsync(
-        Func<FrameType, ReadOnlyMemory<byte>, ValueTask> onMessage,
+        Func<FrameType, FrameFlags, ReadOnlyMemory<byte>, ValueTask> onMessage,
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(onMessage);
@@ -183,9 +247,11 @@ public sealed class PeerConnection : IAsyncDisposable
                     return result;
                 }
 
+                var header = _frameReader.LastHeader;
                 await onMessage(
-                    _frameReader.LastHeader.Type,
-                    buffer.Memory[.._frameReader.LastHeader.Length]).ConfigureAwait(false);
+                    header.Type,
+                    header.Flags,
+                    buffer.Memory[..header.Length]).ConfigureAwait(false);
             }
 
             return FrameReadResult.Eof;
@@ -295,6 +361,18 @@ public sealed class PeerConnection : IAsyncDisposable
             // socket 断开、写失败都终止写泵；连接状态由 MarkClosed 统一收口。
             MarkClosed();
         }
+        finally
+        {
+            // 队列里没被写出去的帧必须在这里释放。漏掉的表现是"池化缓冲回不去"，
+            // 只在长时间大流量下以内存缓慢上涨的形式出现 —— 功能用例永远抓不到。
+            //
+            // 排空必须由写泵做（而不是 MarkClosed）：Channel 配置了 SingleReader，
+            // 多一个读者就是违反契约，而违反契约在该通道上的表现是随机的。
+            while (_outbound.Reader.TryRead(out var abandoned))
+            {
+                abandoned.Release();
+            }
+        }
     }
 
     /// <summary>
@@ -311,14 +389,19 @@ public sealed class PeerConnection : IAsyncDisposable
 
         try
         {
-            await _frameWriter.WriteAsync(
-                _writer, frame.Type, frame.Payload, FrameFlags.None, timeout.Token).ConfigureAwait(false);
+            await _frameWriter.WriteSegmentedAsync(
+                _writer, frame.Type, frame.Head, frame.Body, frame.Flags, timeout.Token).ConfigureAwait(false);
             return true;
         }
         catch (OperationCanceledException)
         {
             Abort();
             return false;
+        }
+        finally
+        {
+            // 本方法是这一帧的唯一所有者：写出、写失败、写超时都在这里归还。
+            frame.Release();
         }
     }
 
@@ -333,13 +416,18 @@ public sealed class PeerConnection : IAsyncDisposable
             using var timeout = new CancellationTokenSource(WriteTimeout);
             try
             {
-                await _frameWriter.WriteAsync(
-                    _writer, frame.Type, frame.Payload, FrameFlags.None, timeout.Token)
+                await _frameWriter.WriteSegmentedAsync(
+                    _writer, frame.Type, frame.Head, frame.Body, frame.Flags, timeout.Token)
                     .ConfigureAwait(false);
             }
             catch (Exception)
             {
-                return;
+                // 写不出去就停（重试属于上层重连逻辑），这一帧由 finally 归还。
+                break;
+            }
+            finally
+            {
+                frame.Release();
             }
         }
     }
@@ -372,5 +460,69 @@ public sealed class PeerConnection : IAsyncDisposable
         }
     }
 
-    private readonly record struct OutboundFrame(FrameType Type, byte[] Payload);
+    /// <summary>
+    /// 队列里的一帧。<see cref="Release"/> 是**幂等**的（用交换保护），
+    /// 因为它的生命周期横跨"入队 / 写泵取出 / 连接关闭丢弃"三处，
+    /// 而这三处任何一处漏掉或重复，都表现为"池里多出一个所有者"或"缓冲永远回不来"。
+    /// </summary>
+    private sealed class OutboundFrame
+    {
+        private int _released;
+
+        private OutboundFrame(
+            FrameType type,
+            FrameFlags flags,
+            ReadOnlyMemory<byte> head,
+            ReadOnlyMemory<byte> body,
+            byte[]? headBuffer,
+            IDisposable? owner)
+        {
+            Type = type;
+            Flags = flags;
+            Head = head;
+            Body = body;
+            HeadBuffer = headBuffer;
+            Owner = owner;
+        }
+
+        public FrameType Type { get; }
+
+        public FrameFlags Flags { get; }
+
+        /// <summary>块帧的前缀 + 版本；控制帧为空。</summary>
+        public ReadOnlyMemory<byte> Head { get; }
+
+        /// <summary>块帧的裸数据；控制帧是整条 protobuf 载荷。</summary>
+        public ReadOnlyMemory<byte> Body { get; }
+
+        private byte[]? HeadBuffer { get; }
+
+        /// <summary>块数据的所有权（池化缓冲）；控制帧为 <c>null</c>（由 GC 管）。</summary>
+        private IDisposable? Owner { get; }
+
+        public static OutboundFrame Control(FrameType type, byte[] payload) =>
+            new(type, FrameFlags.None, default, payload, null, null);
+
+        public static OutboundFrame Block(
+            ReadOnlyMemory<byte> head,
+            ReadOnlyMemory<byte> body,
+            byte[] headBuffer,
+            IDisposable? owner) =>
+            new(FrameType.Response, FrameFlags.RawBlock, head, body, headBuffer, owner);
+
+        public void Release()
+        {
+            if (Interlocked.Exchange(ref _released, 1) != 0)
+            {
+                return;
+            }
+
+            if (HeadBuffer is { } buffer)
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+
+            Owner?.Dispose();
+        }
+    }
 }

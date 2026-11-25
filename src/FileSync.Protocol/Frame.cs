@@ -20,13 +20,26 @@ public enum FrameType : ushort
     Close = 9,
 }
 
-/// <summary>帧标志。只定义当前协议用到的两位，其余位视为损坏。</summary>
+/// <summary>帧标志。只定义当前协议用到的三位，其余位视为损坏。</summary>
 [Flags]
 public enum FrameFlags : ushort
 {
     None = 0,
     Compressed = 1 << 0,
     LastOfStream = 1 << 1,
+
+    /// <summary>
+    /// payload 不是 protobuf，而是 <see cref="BlockFrameCodec"/> 的裸块布局（44 B 前缀 + 裸块数据）。
+    /// 只对 <see cref="FrameType.Response"/> 合法。
+    ///
+    /// **为什么用 flag 而不是升 <see cref="FrameWriter.Version"/>**：升版本会让旧端在握手阶段就被拒，
+    /// 于是"客户端同时认得两种格式"这件事就没有意义了（它根本连不上新服务端）。
+    /// 用 flag 才做得到"只换发送侧、读侧两种都认"，出问题把发送侧改回一行即可回滚。
+    ///
+    /// 代价说清楚：**老客户端读到这一位会判 <see cref="FrameReadResult.Malformed"/> 并断连**。
+    /// 这是刻意的 —— 让裸字节被当 protobuf 解析出"某个看起来合理的块"远比断连糟糕。
+    /// </summary>
+    RawBlock = 1 << 2,
 }
 
 /// <summary>帧头（16B）。<see cref="Length"/> 是 payload 字节数，不含头。</summary>
@@ -63,10 +76,16 @@ internal static class Crc32C
 
     private static readonly uint[] Table = BuildTable();
 
-    public static uint Compute(ReadOnlySpan<byte> data)
-    {
-        var crc = 0xFFFFFFFFu;
+    /// <summary>
+    /// CRC 的初始状态。拆成 <see cref="Begin"/>/<see cref="Append"/>/<see cref="Finish"/> 是为了**分段写**：
+    /// 块帧的 payload 由"44 B 前缀 + 裸块数据"两段组成，而 CRC 必须覆盖两段之和。
+    /// 硬件指令（<c>crc32q</c>/<c>crc32cd</c>）本身就是增量式的，所以拆开不产生额外成本。
+    /// </summary>
+    public static uint Begin() => 0xFFFFFFFFu;
 
+    /// <summary>把一段字节接进已有的 CRC 状态。可以调用任意多次，结果与一次性算完等价。</summary>
+    public static uint Append(uint crc, ReadOnlySpan<byte> data)
+    {
         if (Sse42.X64.IsSupported)
         {
             while (data.Length >= sizeof(ulong))
@@ -91,8 +110,13 @@ internal static class Crc32C
             crc = Table[(crc ^ b) & 0xFF] ^ (crc >> 8);
         }
 
-        return ~crc;
+        return crc;
     }
+
+    /// <summary>收尾（取反）。</summary>
+    public static uint Finish(uint crc) => ~crc;
+
+    public static uint Compute(ReadOnlySpan<byte> data) => Finish(Append(Begin(), data));
 
     private static uint[] BuildTable()
     {

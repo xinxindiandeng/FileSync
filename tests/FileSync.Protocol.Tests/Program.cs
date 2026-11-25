@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.IO.Pipelines;
 using System.Text;
+using FileSync.Core;
 using FileSync.Protocol;
 using FileSync.Protocol.Wire;
 using Google.Protobuf;
@@ -267,6 +268,147 @@ catch (InvalidOperationException)
 }
 
 Check("满块能真的写进写泵（这正是 P1-1 断连的那一步）", !fitWriteFailed);
+
+Console.WriteLine("== 裸块帧 ==");
+
+static byte[] WithUInt16(byte[] src, int offset, ushort value)
+{
+    var copy = (byte[])src.Clone();
+    BinaryPrimitives.WriteUInt16LittleEndian(copy.AsSpan(offset), value);
+    return copy;
+}
+
+static byte[] WithUInt32(byte[] src, int offset, uint value)
+{
+    var copy = (byte[])src.Clone();
+    BinaryPrimitives.WriteUInt32LittleEndian(copy.AsSpan(offset), value);
+    return copy;
+}
+
+static byte[] WithByte(byte[] src, int offset, byte value)
+{
+    var copy = (byte[])src.Clone();
+    copy[offset] = value;
+    return copy;
+}
+
+var blockBytes = Encoding.ASCII.GetBytes("abcd");
+var blockHash = BlockHasher.Compute(blockBytes);
+var okHeader = new BlockFrameHeader
+{
+    RequestId = 7,
+    Size = blockBytes.Length,
+    Status = BlockFrameStatus.Ok,
+    Hash = blockHash,
+    LastOfFile = true,
+};
+
+var frameBytes = new byte[okHeader.HeadLength + blockBytes.Length];
+okHeader.WriteHead(frameBytes);
+blockBytes.CopyTo(frameBytes, BlockFrameHeader.SizeBytes);
+
+var parsedOk = BlockFrameCodec.TryParse(frameBytes, out var parsedHeader, out var parsedData);
+Check("裸块帧：往返成功", parsedOk == BlockFrameParseResult.Ok);
+Check("裸块帧：id/size/status 一致",
+    parsedHeader.RequestId == 7 && parsedHeader.Size == 4 && parsedHeader.Status == BlockFrameStatus.Ok);
+Check("裸块帧：hash 一致", parsedHeader.Hash == blockHash);
+Check("裸块帧：data 起点恒为 44", BlockFrameHeader.DataOffset == 44 && parsedData.Span.SequenceEqual(blockBytes));
+Check("裸块帧：last_of_file 位一致", parsedHeader.LastOfFile);
+
+var staleVersion = FileVersion.Encode(new FileVersion(VersionVector.Empty.Increment(3), 0));
+var failHeader = new BlockFrameHeader
+{
+    RequestId = 9,
+    Status = BlockFrameStatus.Unavailable,
+    CurrentVersion = staleVersion,
+};
+var failBytes = new byte[failHeader.HeadLength];
+failHeader.WriteHead(failBytes);
+var parsedFail = BlockFrameCodec.TryParse(failBytes, out var failedHeader, out var failedData);
+Check("裸块帧：Unavailable 带版本往返",
+    parsedFail == BlockFrameParseResult.Ok
+    && failedHeader.Status == BlockFrameStatus.Unavailable
+    && failedData.Length == 0
+    && failedHeader.CurrentVersion.Span.SequenceEqual(staleVersion));
+
+Throws<InvalidOperationException>(
+    "裸块帧：Ok 帧不得带版本（否则 head/body 分段与线上布局错位）",
+    () => new BlockFrameHeader
+    {
+        RequestId = 1,
+        Size = 4,
+        Status = BlockFrameStatus.Ok,
+        Hash = blockHash,
+        CurrentVersion = staleVersion,
+    }.WriteHead(new byte[64]));
+
+// 八条拒绝规则。少一条就等于把"某种坏帧"放进解析器，而坏帧的表现通常是"写出短文件/错块"，
+// 不会在功能用例里显形。
+Check("裸块帧：不足 44 B → TooShort",
+    BlockFrameCodec.TryParse(new byte[43], out _, out _) == BlockFrameParseResult.TooShort);
+Check("裸块帧：size 超上限 → SizeTooLarge",
+    BlockFrameCodec.TryParse(
+        WithUInt32(frameBytes, 4, (uint)BlockPayload.MaxBlockBytes + 1), out _, out _)
+        == BlockFrameParseResult.SizeTooLarge);
+Check("裸块帧：status 越界 → BadStatus",
+    BlockFrameCodec.TryParse(WithByte(frameBytes, 8, 3), out _, out _) == BlockFrameParseResult.BadStatus);
+Check("裸块帧：flags 有未定义位 → BadFlags",
+    BlockFrameCodec.TryParse(WithByte(frameBytes, 9, 0x80), out _, out _) == BlockFrameParseResult.BadFlags);
+Check("裸块帧：版本超长 → VersionTooLong",
+    BlockFrameCodec.TryParse(
+        WithUInt16(frameBytes, 10, BlockFrameHeader.MaxVersionBytes + 1), out _, out _)
+        == BlockFrameParseResult.VersionTooLong);
+Check("裸块帧：截断 → LengthMismatch",
+    BlockFrameCodec.TryParse(frameBytes[..^1], out _, out _) == BlockFrameParseResult.LengthMismatch);
+
+var withTrailingByte = new byte[frameBytes.Length + 1];
+frameBytes.CopyTo(withTrailingByte, 0);
+Check("裸块帧：尾部多出字节 → LengthMismatch（不静默忽略）",
+    BlockFrameCodec.TryParse(withTrailingByte, out _, out _) == BlockFrameParseResult.LengthMismatch);
+Check("裸块帧：Ok 却 0 字节 → EmptyOkBlock",
+    BlockFrameCodec.TryParse(new byte[BlockFrameHeader.SizeBytes], out _, out _)
+        == BlockFrameParseResult.EmptyOkBlock);
+
+var failureWithData = WithUInt32(new byte[BlockFrameHeader.SizeBytes + 4], 4, 4);
+failureWithData[8] = (byte)BlockFrameStatus.Unavailable;
+Check("裸块帧：非 Ok 却带数据 → DataOnFailure",
+    BlockFrameCodec.TryParse(failureWithData, out _, out _) == BlockFrameParseResult.DataOnFailure);
+
+// 分段写：块帧的 payload 是"前缀 + 版本"与"裸块数据"两段，CRC 必须跨两段累计。
+// 这条用例证明"分段"不改变线上字节 —— 否则接收侧会看到与整块写不同的帧。
+var splitPipe = new Pipe(new PipeOptions(
+    pauseWriterThreshold: 32 << 20, resumeWriterThreshold: 16 << 20, useSynchronizationContext: false));
+await new FrameWriter().WriteSegmentedAsync(
+    splitPipe.Writer,
+    FrameType.Response,
+    frameBytes.AsMemory(0, BlockFrameHeader.SizeBytes),
+    blockBytes,
+    FrameFlags.RawBlock,
+    default);
+var splitRead = await splitPipe.Reader.ReadAsync();
+var splitBytes = splitRead.Buffer.ToArray();
+
+var joinedPipe = new Pipe(new PipeOptions(
+    pauseWriterThreshold: 32 << 20, resumeWriterThreshold: 16 << 20, useSynchronizationContext: false));
+await new FrameWriter().WriteAsync(
+    joinedPipe.Writer, FrameType.Response, frameBytes, FrameFlags.RawBlock, default);
+var joinedRead = await joinedPipe.Reader.ReadAsync();
+var joinedBytes = joinedRead.Buffer.ToArray();
+
+Check("分段写与整块写产生完全相同的字节", splitBytes.AsSpan().SequenceEqual(joinedBytes));
+
+var rereadPipe = new Pipe(new PipeOptions(
+    pauseWriterThreshold: 32 << 20, resumeWriterThreshold: 16 << 20, useSynchronizationContext: false));
+rereadPipe.Writer.Write(splitBytes);
+await rereadPipe.Writer.FlushAsync();
+using var frameBuffer = MemoryPool<byte>.Shared.Rent(FrameWriter.MaxFrameBytes);
+var reread = new FrameReader();
+var rereadResult = await reread.ReadAsync(rereadPipe.Reader, frameBuffer, default);
+Check("分段写：CRC 跨两段计算，读回校验通过",
+    rereadResult == FrameReadResult.Ok && reread.LastHeader.Flags == FrameFlags.RawBlock);
+
+Check("RawBlock 只允许出现在 Response 帧上（读侧拒绝）",
+    !FrameReader.TryReadHeader(WithByte(splitBytes, 4, (byte)FrameType.Index), out _));
 
 Console.WriteLine("== 消息目录 ==");
 var knownTypes = new[]

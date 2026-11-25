@@ -184,13 +184,13 @@ internal static class PeerCommand
                 var failed = 0;
 
                 var result = await connection.RunReceiveLoopAsync(
-                    async (type, payload) =>
+                    async (type, flags, payload) =>
                     {
                         switch (type)
                         {
                             case FrameType.Request:
-                                var response = await HandleBlockAsync(snapshot, payload, ct).ConfigureAwait(false);
-                                if (response.Status == 0)
+                                var reply = await HandleBlockAsync(snapshot, payload, ct).ConfigureAwait(false);
+                                if (reply.Header.Status == BlockFrameStatus.Ok)
                                 {
                                     served++;
                                 }
@@ -199,7 +199,14 @@ internal static class PeerCommand
                                     failed++;
                                 }
 
-                                await connection.SendAsync(response, ct).ConfigureAwait(false);
+                                // 所有权在这里交出：SendBlockAsync 无论成败都会处置 payload，
+                                // 所以这个分支**不能**再写 finally { payload.Dispose(); } ——
+                                // 那会让写泵读一块已经还给池的数组。
+                                await connection.SendBlockAsync(
+                                    reply.Header,
+                                    reply.Payload?.Data ?? ReadOnlyMemory<byte>.Empty,
+                                    reply.Payload,
+                                    ct).ConfigureAwait(false);
                                 break;
 
                             case FrameType.Ping:
@@ -309,12 +316,14 @@ internal static class PeerCommand
             var inbox = new IndexInbox();
 
             var loop = connection.RunReceiveLoopAsync(
-                (type, payload) =>
+                (type, flags, payload) =>
                 {
                     switch (type)
                     {
                         case FrameType.Response:
-                            pipeline.OnFrame(type, payload);
+                            // flags 必须透传：块响应的格式由帧头标志决定，
+                            // 客户端因此能同时读裸块（新服务端）与 protobuf（旧服务端）。
+                            pipeline.OnFrame(type, flags, payload);
                             break;
 
                         case FrameType.Index:
@@ -925,8 +934,15 @@ internal static class PeerCommand
         }
     }
 
+    /// <summary>
+    /// 一次块请求的应答。**<see cref="Payload"/> 的所有权随返回值交出**：
+    /// 调用方把它交给 <c>PeerConnection.SendBlockAsync</c>，自己不再 Dispose。
+    /// 给不出数据时 <see cref="Payload"/> 为 <c>null</c>，此时帧里只有 44 B 前缀 + 版本。
+    /// </summary>
+    private readonly record struct BlockReply(BlockFrameHeader Header, BlockPayload? Payload);
+
     /// <summary>应答一个块请求。任何"给不出"都转成 <c>Status=Unavailable</c> + 当前版本，绝不抛。</summary>
-    private static async ValueTask<BlockData> HandleBlockAsync(
+    private static async ValueTask<BlockReply> HandleBlockAsync(
         IndexSnapshot snapshot,
         ReadOnlyMemory<byte> payload,
         CancellationToken ct)
@@ -938,32 +954,32 @@ internal static class PeerCommand
         }
         catch (InvalidProtocolBufferException)
         {
-            return new BlockData { Id = 0, Status = 2 };
+            return ErrorBlock(0, default);
         }
 
         if (!snapshot.TryGetFile(request.Path, out var file))
         {
-            return Unavailable(request.Id, null);
+            return UnavailableBlock(request.Id, default);
         }
 
-        var version = ByteString.CopyFrom(file.Row.Version);
+        var version = (ReadOnlyMemory<byte>)file.Row.Version;
 
         if (file.Map.IsMissing || file.Map.IsLocked)
         {
             // 文件现在读不到（被独占/刚被删）：这不是"索引过期"，但也不能假装成功。
-            return new BlockData { Id = request.Id, Status = 2, CurrentVersion = version };
+            return ErrorBlock(request.Id, version);
         }
 
         if (request.BlockIdx < 0 || request.BlockIdx >= file.Map.Blocks.Count)
         {
-            return Unavailable(request.Id, version);
+            return UnavailableBlock(request.Id, version);
         }
 
         var block = file.Map.Blocks[request.BlockIdx];
         if (request.Hash.Length == BlockHash.SizeBytes && BlockHash.From(request.Hash.Span) != block.Hash)
         {
             // 请求方按它手里的块表要块，而我们的块表已经不是那张 → 让它重取索引。
-            return Unavailable(request.Id, version);
+            return UnavailableBlock(request.Id, version);
         }
 
         BlockReadResult read;
@@ -977,7 +993,7 @@ internal static class PeerCommand
         {
             // 文件刚被删/被独占/磁盘出错：回"这块现在给不了"让对端重取索引，
             // 不能让异常冒到读循环把整条连接断掉、拖垮整轮传输。
-            return new BlockData { Id = request.Id, Status = 2, CurrentVersion = version };
+            return ErrorBlock(request.Id, version);
         }
 
         switch (read.Status)
@@ -986,31 +1002,51 @@ internal static class PeerCommand
                 var blockPayload = read.Payload!;
                 try
                 {
-                    return new BlockData
-                    {
-                        Id = request.Id,
-                        Hash = ByteString.CopyFrom(ToArray(block.Hash)),
-                        Size = (uint)blockPayload.Length,
-                        Data = ByteString.CopyFrom(blockPayload.Data.Span),
-                        LastOfFile = request.BlockIdx == file.Map.Blocks.Count - 1,
-                    };
+                    // 这里没有任何复制机：header 是值类型，数据仍归 blockPayload 的池化数组。
+                    // 复制发生在写泵的 "读盘缓冲 → 管道段" 那一次，而不是这里。
+                    return new BlockReply(
+                        new BlockFrameHeader
+                        {
+                            RequestId = request.Id,
+                            Hash = block.Hash,
+                            Size = blockPayload.Length,
+                            Status = BlockFrameStatus.Ok,
+                            LastOfFile = request.BlockIdx == file.Map.Blocks.Count - 1,
+                        },
+                        blockPayload);
                 }
-                finally
+                catch
                 {
+                    // 构造 header 抛异常时所有权还没交出去，必须由这里归还 ——
+                    // 但**不能用 finally**：成功路径的所有权已经转移到返回值上了。
                     blockPayload.Dispose();
+                    throw;
                 }
 
             case BlockReadStatus.Mismatch:
             case BlockReadStatus.OutOfRange:
-                return Unavailable(request.Id, version);
+                return UnavailableBlock(request.Id, version);
 
             default:
-                return new BlockData { Id = request.Id, Status = 2, CurrentVersion = version };
+                return ErrorBlock(request.Id, version);
         }
     }
 
-    private static BlockData Unavailable(uint id, ByteString? version) =>
-        new() { Id = id, Status = 1, CurrentVersion = version ?? ByteString.Empty };
+    private static BlockReply UnavailableBlock(uint id, ReadOnlyMemory<byte> version) =>
+        new(new BlockFrameHeader
+        {
+            RequestId = id,
+            Status = BlockFrameStatus.Unavailable,
+            CurrentVersion = version,
+        }, null);
+
+    private static BlockReply ErrorBlock(uint id, ReadOnlyMemory<byte> version) =>
+        new(new BlockFrameHeader
+        {
+            RequestId = id,
+            Status = BlockFrameStatus.Error,
+            CurrentVersion = version,
+        }, null);
 
     private static async ValueTask<int> SendIndexAsync(PeerConnection connection, IndexSnapshot snapshot, CancellationToken ct)
     {

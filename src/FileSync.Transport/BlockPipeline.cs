@@ -142,10 +142,11 @@ public sealed class BlockPipeline : IDisposable
                     return BlockFetchResult.Fail(BlockFetchStatus.PeerError);
                 }
 
-                BlockData data;
                 try
                 {
-                    data = await pending.Completion.Task.WaitAsync(_timeout, ct).ConfigureAwait(false);
+                    // 结果在**读循环内**就已经校验、复制完毕（见 OnFrame）：
+                    // 这里拿到的是一块自有缓冲，不是"指向帧缓冲的引用"。
+                    return await pending.Completion.Task.WaitAsync(_timeout, ct).ConfigureAwait(false);
                 }
                 catch (TimeoutException)
                 {
@@ -160,8 +161,6 @@ public sealed class BlockPipeline : IDisposable
                 {
                     return BlockFetchResult.Fail(BlockFetchStatus.PeerError);
                 }
-
-                return Interpret(pending, data);
             }
             finally
             {
@@ -178,14 +177,94 @@ public sealed class BlockPipeline : IDisposable
     /// <summary>
     /// 把响应帧交给流水线。**只能由读循环单线程调用**（<c>PeerConnection.RunReceiveLoopAsync</c> 的回调）。
     /// 非 <c>Response</c> 帧直接忽略，调用方仍然要自己处理控制消息。
+    ///
+    /// 两种格式并存：带 <see cref="FrameFlags.RawBlock"/> 的走裸块布局（当前服务端的发送格式），
+    /// 不带的走 protobuf（旧服务端）。**判断依据只有帧头标志**，不做"先按 A 试、失败再按 B 试"——
+    /// 试探解析对 protobuf 这种自描述格式几乎必然"碰巧成功"，把一次确定判断换成一次赌博。
     /// </summary>
-    public void OnFrame(FrameType type, ReadOnlyMemory<byte> payload)
+    public void OnFrame(FrameType type, FrameFlags flags, ReadOnlyMemory<byte> payload)
     {
         if (type != FrameType.Response)
         {
             return;
         }
 
+        if ((flags & FrameFlags.RawBlock) != 0)
+        {
+            AcceptRaw(payload);
+        }
+        else
+        {
+            AcceptProto(payload);
+        }
+    }
+
+    /// <summary>裸块布局。数据段指向帧缓冲，**必须在本次调用内复制出去**。</summary>
+    private void AcceptRaw(ReadOnlyMemory<byte> payload)
+    {
+        var parsed = BlockFrameCodec.TryParse(payload, out var header, out var data);
+        if (parsed != BlockFrameParseResult.Ok)
+        {
+            // 坏 payload 无法定位到具体请求（连 id 都可能没读到）：把全部在途判红，让上层重建连接。
+            FailAll(BlockFetchStatus.PeerError);
+            return;
+        }
+
+        // 限速按"已收字节"结算：先记账，下一次请求前补等。
+        if (header.Size > 0)
+        {
+            Interlocked.Add(ref _unpaidBytes, header.Size);
+        }
+
+        // 超时之后迟到的响应：数据没有归属，直接丢。**先查再复制**，
+        // 否则每一条迟到响应都会白白分配一次块缓冲。
+        if (!_pending.TryGetValue(header.RequestId, out var pending))
+        {
+            return;
+        }
+
+        if (header.Status != BlockFrameStatus.Ok)
+        {
+            var version = DecodeVersion(header.CurrentVersion.Span);
+            pending.CurrentVersion = version;
+            pending.Completion.TrySetResult(BlockFetchResult.Fail(
+                header.Status == BlockFrameStatus.Unavailable
+                    ? BlockFetchStatus.Unavailable
+                    : BlockFetchStatus.PeerError,
+                version));
+            return;
+        }
+
+        if (data.Length > BlockPayload.MaxBlockBytes)
+        {
+            pending.Completion.TrySetResult(BlockFetchResult.Fail(BlockFetchStatus.PeerError));
+            return;
+        }
+
+        var actual = BlockHasher.Compute(data.Span);
+
+        if (pending.ExpectedHash is { } expected && expected != actual)
+        {
+            pending.Completion.TrySetResult(BlockFetchResult.Fail(BlockFetchStatus.PeerError, pending.CurrentVersion));
+            return;
+        }
+
+        // 全零 hash = 对端没声明（兼容不填这个字段的旧端）；声明了就必须对得上。
+        if (header.Hash != default && header.Hash != actual)
+        {
+            pending.Completion.TrySetResult(BlockFetchResult.Fail(BlockFetchStatus.PeerError, pending.CurrentVersion));
+            return;
+        }
+
+        // 这一行是本次改动最不能省的一行：data 指向读循环的复用缓冲，
+        // 回调返回后那块内存就归下一帧了。不复制的结果不是"数据错一点"，而是"写进文件的是别的内容"。
+        pending.Completion.TrySetResult(new BlockFetchResult(
+            BlockFetchStatus.Ok, BlockPayload.Copy(data.Span, actual), pending.CurrentVersion));
+    }
+
+    /// <summary>protobuf 布局（旧服务端）。保留这条分支才能在"只换发送侧"的过程中随时回滚发送端。</summary>
+    private void AcceptProto(ReadOnlyMemory<byte> payload)
+    {
         BlockData data;
         try
         {
@@ -193,12 +272,10 @@ public sealed class BlockPipeline : IDisposable
         }
         catch (InvalidProtocolBufferException)
         {
-            // 坏 payload 无法定位到具体请求：把全部在途请求判红，让上层重建连接。
             FailAll(BlockFetchStatus.PeerError);
             return;
         }
 
-        // 限速按"已收字节"结算：先记账，下一次请求前补等。
         if (data.Size > 0)
         {
             Interlocked.Add(ref _unpaidBytes, data.Size);
@@ -210,12 +287,7 @@ public sealed class BlockPipeline : IDisposable
             return;
         }
 
-        if (data.Status != StatusOk)
-        {
-            pending.CurrentVersion = DecodeVersion(data.CurrentVersion);
-        }
-
-        pending.Completion.TrySetResult(data);
+        pending.Completion.TrySetResult(InterpretProto(pending, data));
     }
 
     /// <summary>把所有在途请求判红。连接关闭时由读循环的 finally 调用。</summary>
@@ -251,10 +323,11 @@ public sealed class BlockPipeline : IDisposable
     /// 对端声明的 <c>hash</c> 只用于交叉核对，不能当"已校验"的凭证（否则一个坏掉的发送端
     /// 可以让任意字节写进用户文件）。
     /// </summary>
-    private static BlockFetchResult Interpret(in Pending pending, BlockData data)
+    private static BlockFetchResult InterpretProto(Pending pending, BlockData data)
     {
         if (data.Status != StatusOk)
         {
+            pending.CurrentVersion = DecodeVersion(data.CurrentVersion.Span);
             return BlockFetchResult.Fail(
                 data.Status == StatusUnavailable ? BlockFetchStatus.Unavailable : BlockFetchStatus.PeerError,
                 pending.CurrentVersion);
@@ -307,15 +380,21 @@ public sealed class BlockPipeline : IDisposable
         return next == 0 ? (uint)Interlocked.Increment(ref _nextId) : next;
     }
 
-    private static FileVersion? DecodeVersion(ByteString bytes) =>
-        bytes.Length > 0 && FileVersion.TryDecode(bytes.Span, out var version) ? version : null;
+    private static FileVersion? DecodeVersion(ReadOnlySpan<byte> bytes) =>
+        bytes.Length > 0 && FileVersion.TryDecode(bytes, out var version) ? version : null;
 
-    /// <summary>在途请求。非线程安全问题由"单读循环写、请求方读 TCS"的结构保证。</summary>
+    /// <summary>
+    /// 在途请求。非线程安全问题由"单读循环写、请求方读 TCS"的结构保证。
+    ///
+    /// <see cref="Completion"/> 承载的是**最终结果**（已校验、已复制），不是原始帧载荷：
+    /// 帧载荷指向读循环的复用缓冲，回调返回即失效，若把它挂在这里，
+    /// <c>RequestAsync</c> 等到的就是"下一块的内容"。
+    /// </summary>
     private sealed class Pending(BlockHash? expectedHash)
     {
         public BlockHash? ExpectedHash { get; } = expectedHash;
 
-        public TaskCompletionSource<BlockData> Completion { get; } =
+        public TaskCompletionSource<BlockFetchResult> Completion { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         /// <summary><c>Unavailable</c> 时对端附带的版本；读写都在读循环内完成。</summary>

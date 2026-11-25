@@ -38,23 +38,40 @@ public sealed class FrameWriter
     /// 写一帧并 flush。<paramref name="payload"/> 超过 <see cref="MaxFrameBytes"/>
     /// 或 flags 含未知位属于编程错误，抛 <see cref="InvalidOperationException"/>。
     /// </summary>
-    public async ValueTask WriteAsync(
+    public ValueTask WriteAsync(
         PipeWriter dst,
         FrameType type,
         ReadOnlyMemory<byte> payload,
+        FrameFlags flags,
+        CancellationToken ct) =>
+        WriteSegmentedAsync(dst, type, default, payload, flags, ct);
+
+    /// <summary>
+    /// 写一帧，payload 由 <paramref name="head"/> + <paramref name="body"/> 两段拼成，**不合并成一块缓冲**。
+    ///
+    /// 存在的理由：块帧的 payload 是"44 B 前缀 + 裸块数据"，而数据那一半的所有权可能属于
+    /// 磁盘读缓冲。若为了写一帧先把它拼进一块新缓冲，等于把 P2-15 要省的那次复制又加回来。
+    /// CRC 用 <see cref="Crc32C.Append"/> 跨两段累计，与一次性算完的结果逐位相同。
+    /// </summary>
+    public async ValueTask WriteSegmentedAsync(
+        PipeWriter dst,
+        FrameType type,
+        ReadOnlyMemory<byte> head,
+        ReadOnlyMemory<byte> body,
         FrameFlags flags,
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(dst);
 
-        if (payload.Length > MaxFrameBytes)
+        if (!IsLegalFlags(type, flags))
         {
-            throw new InvalidOperationException($"payload {payload.Length} B 超过帧上限 {MaxFrameBytes} B");
+            throw new InvalidOperationException($"帧 {type} 不接受标志 {flags}");
         }
 
-        if ((flags & ~(FrameFlags.Compressed | FrameFlags.LastOfStream)) != 0)
+        var length = checked(head.Length + body.Length);
+        if (length > MaxFrameBytes)
         {
-            throw new InvalidOperationException($"未知帧标志：{flags}");
+            throw new InvalidOperationException($"payload {length} B 超过帧上限 {MaxFrameBytes} B");
         }
 
         var header = dst.GetSpan(HeaderSize);
@@ -62,12 +79,41 @@ public sealed class FrameWriter
         BinaryPrimitives.WriteUInt16LittleEndian(header[2..], Version);
         BinaryPrimitives.WriteUInt16LittleEndian(header[4..], (ushort)type);
         BinaryPrimitives.WriteUInt16LittleEndian(header[6..], (ushort)flags);
-        BinaryPrimitives.WriteInt32LittleEndian(header[8..], payload.Length);
-        BinaryPrimitives.WriteUInt32LittleEndian(header[12..], Crc32C.Compute(payload.Span));
+        BinaryPrimitives.WriteInt32LittleEndian(header[8..], length);
+
+        // 两段一起算：CRC 覆盖的是 payload 整体，不是"每一段各算一次"。
+        var crc = Crc32C.Append(Crc32C.Begin(), head.Span);
+        crc = Crc32C.Append(crc, body.Span);
+        BinaryPrimitives.WriteUInt32LittleEndian(header[12..], Crc32C.Finish(crc));
         dst.Advance(HeaderSize);
 
-        dst.Write(payload.Span);
+        if (!head.IsEmpty)
+        {
+            dst.Write(head.Span);
+        }
+
+        if (!body.IsEmpty)
+        {
+            dst.Write(body.Span);
+        }
+
         await dst.FlushAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 标志与帧类型的组合是否合法。**组合校验不是多余**：<see cref="FrameFlags.RawBlock"/>
+    /// 只对 <see cref="FrameType.Response"/> 有意义，若允许它出现在 Index 帧上，
+    /// 接收侧就会拿裸块解析器去解一个 protobuf 索引 —— 那种错很难从日志上看出来。
+    /// </summary>
+    internal static bool IsLegalFlags(FrameType type, FrameFlags flags)
+    {
+        const FrameFlags known = FrameFlags.Compressed | FrameFlags.LastOfStream | FrameFlags.RawBlock;
+        if ((flags & ~known) != 0)
+        {
+            return false;
+        }
+
+        return type == FrameType.Response || (flags & FrameFlags.RawBlock) == 0;
     }
 }
 
@@ -207,8 +253,7 @@ public sealed class FrameReader
             return FrameReadResult.TooLarge;
         }
 
-        if (!Enum.IsDefined(type)
-            || (flags & ~(FrameFlags.Compressed | FrameFlags.LastOfStream)) != 0)
+        if (!Enum.IsDefined(type) || !FrameWriter.IsLegalFlags(type, flags))
         {
             return FrameReadResult.Malformed;
         }

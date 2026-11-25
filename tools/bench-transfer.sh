@@ -252,13 +252,20 @@ if [ -n "$COMPARE" ]; then
       # 正数 = 变快（新值更小），负数 = 变慢
       printf '%+d%%' $(( (old - new) * 100 / old ))
     }
+    # 吞吐是"越大越好"，符号必须反过来。用同一个 delta 会把 84→94 MiB/s 显示成 -11%，
+    # 而这张表是给人看"改得对不对"的，符号错一次就足够让下一批做出相反判断。
+    delta_up() {
+      local old="$1" new="$2"
+      if [ -z "$old" ] || [ "$old" -le 0 ]; then printf 'n/a'; return; fi
+      printf '%+d%%' $(( (new - old) * 100 / old ))
+    }
     printf '\n  对比 %s（正数=变快）\n' "$COMPARE"
     printf '    %-12s %8s %8s %8s\n' metric "$COMPARE" "$LABEL" delta
     printf '    %-12s %8s %8s %8s\n' "transfer-ms" "$p_tms" "$m_tms" "$(delta "$p_tms" "$m_tms")"
     printf '    %-12s %8s %8s %8s\n' "client-cpu" "$p_ccpu" "$m_ccpu" "$(delta "$p_ccpu" "$m_ccpu")"
     printf '    %-12s %8s %8s %8s\n' "server-ms" "$p_sms" "$m_sms" "$(delta "$p_sms" "$m_sms")"
     printf '    %-12s %8s %8s %8s\n' "server-cpu" "$p_scpu" "$m_scpu" "$(delta "$p_scpu" "$m_scpu")"
-    printf '    %-12s %8s %8s %8s\n' "MiB/s" "$p_thr" "$m_through" "$(delta "$p_thr" "$m_through")"
+    printf '    %-12s %8s %8s %8s\n' "MiB/s" "$p_thr" "$m_through" "$(delta_up "$p_thr" "$m_through")"
     p_alloc="$(printf '%s' "$prev" | awk -F'\t' '{ print $12 }')"
     printf '    %-12s %8s %8s %8s\n' "alloc-MB" "$p_alloc" "$m_alloc" "$(delta "$p_alloc" "$m_alloc")"
   fi

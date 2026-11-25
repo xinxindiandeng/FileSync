@@ -8,7 +8,7 @@ src/FileSync.Host/DaemonData.cs	13
 src/FileSync.Host/HostSelfTest.cs	10
 src/FileSync.Host/IndexerCommand.cs	5
 src/FileSync.Host/IpcServer.cs	15
-src/FileSync.Host/PeerCommand.cs	11
+src/FileSync.Host/PeerCommand.cs	12
 src/FileSync.Host/Program.cs	6
 src/FileSync.Host/SnapshotCommand.cs	1
 src/FileSync.Ipc/NdjsonCodec.cs	1
@@ -36,7 +36,7 @@ src/FileSync.Storage/Versioner.cs	2
 src/FileSync.Transport/BlockPipeline.cs	4
 src/FileSync.Transport/CreditWindow.cs	1
 src/FileSync.Transport/DeviceIdentity.cs	3
-src/FileSync.Transport/PeerConnection.cs	11
+src/FileSync.Transport/PeerConnection.cs	12
 src/FileSync.Transport/PeerConnector.cs	4
 src/FileSync.Ui.Core/Connection/DaemonLauncher.cs	1
 src/FileSync.Ui.Core/Connection/IpcClient.cs	7

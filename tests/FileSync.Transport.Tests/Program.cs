@@ -171,7 +171,7 @@ Check("单方能力不进交集", !negotiated.Contains(Capability.ZstdBlocks) &&
 
 var receivedNonce = new TaskCompletionSource<ulong>(TaskCreationOptions.RunContinuationsAsynchronously);
 var receiveLoop = accepted.Connection!.RunReceiveLoopAsync(
-    (type, payload) =>
+    (type, flags, payload) =>
     {
         if (type == FrameType.Ping)
         {
@@ -198,7 +198,7 @@ var lateDial = await client.DialAsync(serverPoint, identityA.Id, lateCts.Token);
 var lateAccepted = await lateAccept;
 
 var lateNonce = new TaskCompletionSource<ulong>(TaskCreationOptions.RunContinuationsAsynchronously);
-var lateLoop = lateAccepted.Connection!.RunReceiveLoopAsync((type, payload) =>
+var lateLoop = lateAccepted.Connection!.RunReceiveLoopAsync((type, flags, payload) =>
 {
     if (type == FrameType.Ping)
     {
@@ -306,41 +306,49 @@ var blockHashBytes = new byte[BlockHash.SizeBytes];
 blockHash.WriteTo(blockHashBytes);
 var staleVersion = FileVersion.Encode(new FileVersion(VersionVector.Empty.Increment(9), 0));
 
-static async ValueTask Respond(PeerConnection connection, BlockData data, CancellationToken ct) =>
-    await connection.SendAsync(data, ct);
-
+// 假服务端发**裸帧**（新格式）：这条路径与生产服务端的 HandleBlockAsync 出口一致。
+// 旧 protobuf 格式由后面的"兼容分支"用例单独覆盖。
 var serveBlocks = serving.RunReceiveLoopAsync(
-    (type, payload) =>
+    async (type, flags, payload) =>
     {
         if (type != FrameType.Request)
         {
-            return ValueTask.CompletedTask;
+            return;
         }
 
         var request = BlockRequest.Parser.ParseFrom(payload.Span);
         if (request.BlockIdx == 0)
         {
-            return Respond(serving, new BlockData
-            {
-                Id = request.Id,
-                Size = (uint)blockBytes.Length,
-                Data = ByteString.CopyFrom(blockBytes),
-                Hash = ByteString.CopyFrom(blockHashBytes),
-            }, timeout.Token);
+            var blockPayload = BlockPayload.Copy(blockBytes, blockHash);
+            await serving.SendBlockAsync(
+                new BlockFrameHeader
+                {
+                    RequestId = request.Id,
+                    Size = blockBytes.Length,
+                    Status = BlockFrameStatus.Ok,
+                    Hash = blockHash,
+                },
+                blockPayload.Data,
+                blockPayload,
+                timeout.Token);
+            return;
         }
 
         if (request.BlockIdx == 7)
         {
-            return Respond(serving, new BlockData
-            {
-                Id = request.Id,
-                Status = 1,
-                CurrentVersion = ByteString.CopyFrom(staleVersion),
-            }, timeout.Token);
+            await serving.SendBlockAsync(
+                new BlockFrameHeader
+                {
+                    RequestId = request.Id,
+                    Status = BlockFrameStatus.Unavailable,
+                    CurrentVersion = staleVersion,
+                },
+                default,
+                owner: null,
+                timeout.Token);
         }
 
         // 其余下标故意不回：用来验证"超时"这一条路径。
-        return ValueTask.CompletedTask;
     },
     timeout.Token).AsTask();
 
@@ -349,9 +357,9 @@ using var pipeline = new BlockPipeline(pipeConn, credits: 2, timeout: TimeSpan.F
 // 流水线的响应由**读循环**投递，没有它所有请求都会超时 —— 这正是生产代码里
 // "起连接 → 起读循环 → 再发请求"的顺序要求。
 var pipeLoop = pipeConn.RunReceiveLoopAsync(
-    (type, payload) =>
+    (type, flags, payload) =>
     {
-        pipeline.OnFrame(type, payload);
+        pipeline.OnFrame(type, flags, payload);
         return ValueTask.CompletedTask;
     },
     timeout.Token).AsTask();
@@ -383,6 +391,59 @@ Check("块流水线：Unavailable 带上对端当前版本", unavailable.Status 
 await pipeConn.DisposeAsync();
 await serving.DisposeAsync();
 
+// ---------- 6a2. 兼容分支：旧服务端仍发 protobuf，客户端必须照旧读懂 ----------
+// 这是"客户端双读"这件事的**唯一证据**。没有它，兼容分支就是一段没人走过、
+// 等真要回滚发送端时才发现早就坏了的代码 —— 而那时它坏了，表现是"块全部 PeerError"。
+using var oldServer = new PeerConnector(identityA, CapabilitySet.Parse(["cdc-v1"]), new IPEndPoint(IPAddress.Loopback, 0));
+using var oldClient = new PeerConnector(identityB, CapabilitySet.Parse(["cdc-v1"]), new IPEndPoint(IPAddress.Loopback, 0));
+using var oldCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+var oldAccept = oldServer.AcceptAsync(peer => peer == identityB.Id, oldCts.Token).AsTask();
+var oldDial = await oldClient.DialAsync(new IPEndPoint(IPAddress.Loopback, oldServer.Port), identityA.Id, oldCts.Token);
+var oldAccepted = await oldAccept;
+var oldConn = oldDial.Connection!;
+var oldServing = oldAccepted.Connection!;
+
+var oldServeLoop = oldServing.RunReceiveLoopAsync(
+    async (type, flags, payload) =>
+    {
+        if (type != FrameType.Request)
+        {
+            return;
+        }
+
+        var request = BlockRequest.Parser.ParseFrom(payload.Span);
+
+        // 刻意不带 FrameFlags.RawBlock：这就是旧服务端的线上形状。
+        await oldServing.SendAsync(new BlockData
+        {
+            Id = request.Id,
+            Size = (uint)blockBytes.Length,
+            Data = ByteString.CopyFrom(blockBytes),
+            Hash = ByteString.CopyFrom(blockHashBytes),
+        }, oldCts.Token);
+    },
+    oldCts.Token).AsTask();
+
+using var oldPipeline = new BlockPipeline(oldConn, credits: 2, timeout: TimeSpan.FromSeconds(10));
+var oldLoop = oldConn.RunReceiveLoopAsync(
+    (type, flags, payload) =>
+    {
+        oldPipeline.OnFrame(type, flags, payload);
+        return ValueTask.CompletedTask;
+    },
+    oldCts.Token).AsTask();
+
+var legacy = await oldPipeline.RequestAsync(
+    new BlockRequest { Folder = "tree", Path = "a.txt", BlockIdx = 0, Hash = ByteString.CopyFrom(blockHashBytes) },
+    oldCts.Token);
+Check("旧 protobuf 块响应仍可读（双读的兼容分支）",
+    legacy.IsOk && legacy.Payload!.Length == blockBytes.Length);
+legacy.Payload?.Dispose();
+
+await oldConn.DisposeAsync();
+await oldServing.DisposeAsync();
+
 // ---------- 6b. 断线：在途请求必须在毫秒级判红，而不是等满超时 ----------
 // 这是 P1-3 的验收：对端进程被杀/网线拔掉时，原来每个在途块都要各自等满 30 s，
 // 1000 块的文件最坏约一小时才报第一个错（用户看到的是"卡住不动"）。
@@ -397,13 +458,13 @@ var dropConn = dropDial.Connection!;
 var dropServing = dropAccepted.Connection!;
 
 // 服务端故意什么都不回：只有"连接没了"能救这个请求（不是"对端给了块"，也不是"超时"）。
-var dropServeLoop = dropServing.RunReceiveLoopAsync((_, _) => ValueTask.CompletedTask, timeout.Token).AsTask();
+var dropServeLoop = dropServing.RunReceiveLoopAsync((_, _, _) => ValueTask.CompletedTask, timeout.Token).AsTask();
 
 using var dropPipeline = new BlockPipeline(dropConn, credits: 4, timeout: TimeSpan.FromSeconds(30));
 var dropLoop = dropConn.RunReceiveLoopAsync(
-    (type, payload) =>
+    (type, flags, payload) =>
     {
-        dropPipeline.OnFrame(type, payload);
+        dropPipeline.OnFrame(type, flags, payload);
         return ValueTask.CompletedTask;
     },
     timeout.Token).AsTask();
