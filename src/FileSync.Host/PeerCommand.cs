@@ -85,8 +85,17 @@ internal static class PeerCommand
             var progress = new SnapshotProgressPrinter();
 
             // 必须带墓碑：不带就等于告诉对端"这些文件我这儿没有"，删除永远传不出去（还会被拉回来）。
+            // 带 failures：被独占的文件要落一行失败记录并把条目置 stale ——
+            // 否则"读不到"在库里与"本来就是空的"无法区分，用户也永远看不到"哪些文件同步不了"。
             var snapshot = await IndexSnapshot
-                .BuildAsync(store, folder, new BlockMapProvider(store), ct, includeTombstones: true, progress: progress)
+                .BuildAsync(
+                    store,
+                    folder,
+                    new BlockMapProvider(store),
+                    ct,
+                    includeTombstones: true,
+                    progress: progress,
+                    failures: new FailureStore(store))
                 .ConfigureAwait(false);
 
             var blocked = 0;

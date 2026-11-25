@@ -121,7 +121,7 @@ public sealed partial class IndexStore : IDisposable
 public static class Migrator
 {
     /// <summary>本程序期望的库版本。加一版 = 加一个 <c>case</c> 和一个 <c>V*Schema</c> 常量。</summary>
-    public const int CurrentVersion = 6;
+    public const int CurrentVersion = 7;
 
     public static void Migrate(SqliteConnection connection)
     {
@@ -164,6 +164,7 @@ public static class Migrator
             4 => V4Schema,
             5 => V5Schema,
             6 => V6Schema,
+            7 => V7Schema,
             _ => throw new StorageException($"没有版本 {version} 的迁移步骤"),
         };
 
@@ -375,5 +376,22 @@ public static class Migrator
         ALTER TABLE conflict ADD COLUMN remote_size INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE conflict ADD COLUMN remote_mtime_utc INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE conflict ADD COLUMN remote_hash BLOB;
+        """;
+
+    /// <summary>
+    /// V7：删掉 <c>path_cache</c>（审计 P1-5）。
+    ///
+    /// 它从 V1 就存在，但**全库没有任何 INSERT**：只有两处 <c>SELECT entry_id FROM path_cache</c>。
+    /// 于是 <c>StaleMarker</c> 的置位与 <c>ResolveAsync</c> 的清位恒更新 0 行 —— 静默失效，
+    /// 连测试都必须手工 <c>INSERT INTO path_cache</c> 才能让断言成立（这就是它被发现的线索）。
+    ///
+    /// 修法不是在写入侧补 INSERT（那要给每次改名加一条 upsert，换来的只是省下 O(深度) 次点查），
+    /// 而是**删掉这张表**：路径按 <c>(parent_id, name)</c> 逐段下探，见 <c>IndexStore.Paths.cs</c>。
+    ///
+    /// 旧版本是向前阶梯，V1 里那句 <c>CREATE TABLE path_cache</c> 保持原样不动
+    /// （改历史迁移 = 已经升到 V6 的库与新建库走两条不同的路），新库会先建再在这里删掉。
+    /// </summary>
+    private const string V7Schema = """
+        DROP TABLE IF EXISTS path_cache;
         """;
 }

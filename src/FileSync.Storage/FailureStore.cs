@@ -36,17 +36,51 @@ public sealed class FailureStore
     public ValueTask<long> RecordAsync(in FileFailure failure, CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(failure.FolderId);
-        if (PathGuard.Check(failure.RelPath) != PathCheck.Ok)
-        {
-            throw new ArgumentException("relPath 必须是安全相对路径", nameof(failure));
-        }
+        ThrowIfUnsafe(failure.RelPath);
 
         // 异步方法不能带 in 参数（CS1988），值类型复制一份再交给核心实现。
         var snapshot = failure;
-        return RecordCoreAsync(snapshot, ct);
+        return RecordCoreAsync(snapshot, entryId: null, ct);
     }
 
-    private async ValueTask<long> RecordCoreAsync(FileFailure failure, CancellationToken ct)
+    /// <summary>
+    /// 记录一次"文件在、但读不到"的失败，并**在同一个事务里**把该条目置 <c>stale=1</c>。
+    ///
+    /// 为什么要绑在一起：这两件事分开写就会出现"记了失败但没标 stale"或反过来的中间态，
+    /// 而中间态恰好是排查时最想要的状态（"它到底算不算坏"）。合成一次提交，就没有这个窗口。
+    ///
+    /// 为什么需要 <paramref name="entryId"/> 而不是路径：调用方（建快照时）手里本来就有条目行，
+    /// 再去做一次路径下探是白跑；而 <c>--repair</c> 那条路径恰好反过来 —— 只有路径、没有行。
+    /// 两条入口共用同一段 upsert，只是收尾的 UPDATE 一个按 id、一个不做。
+    /// </summary>
+    public ValueTask<long> RecordUnreadableAsync(
+        in FileFailure failure,
+        long entryId,
+        CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(failure.FolderId);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(entryId);
+        ThrowIfUnsafe(failure.RelPath);
+
+        var snapshot = failure;
+        return RecordCoreAsync(snapshot, entryId, ct);
+    }
+
+    /// <summary>
+    /// 参数校验**在返回 ValueTask 之前**做（不是放在 async 方法里）。
+    /// 差别是可观察的：前者让 <c>RecordAsync(bad)</c> 当场抛 <see cref="ArgumentException"/>，
+    /// 后者在 await 时才抛 —— 而调用方经常把返回值丢掉（`_ = await ...` 已经是常态），
+    /// 于是"非法路径"从崩溃退化成一条没人看的 UnobservedTaskException。
+    /// </summary>
+    private static void ThrowIfUnsafe(ReadOnlySpan<char> relPath)
+    {
+        if (PathGuard.Check(relPath) != PathCheck.Ok)
+        {
+            throw new ArgumentException("relPath 必须是安全相对路径", nameof(relPath));
+        }
+    }
+
+    private async ValueTask<long> RecordCoreAsync(FileFailure failure, long? entryId, CancellationToken ct)
     {
         var now = NowMs();
         var state = Errors.Classify(failure.Code) == ErrorClass.Transient
@@ -89,6 +123,16 @@ public sealed class FailureStore
                 command.Parameters.AddWithValue("$detail", (object?)failure.Detail ?? DBNull.Value);
 
                 var id = Convert.ToInt64(command.ExecuteScalar(), CultureInfo.InvariantCulture);
+
+                if (entryId is { } target)
+                {
+                    using var mark = _store.Connection.CreateCommand();
+                    mark.Transaction = transaction;
+                    mark.CommandText = "UPDATE entry SET stale = 1 WHERE id = $id";
+                    mark.Parameters.AddWithValue("$id", target);
+                    mark.ExecuteNonQuery();
+                }
+
                 transaction.Commit();
                 return id;
             }
@@ -160,9 +204,15 @@ public sealed class FailureStore
     }
 
     /// <summary>
-    /// 用户手动回归（<c>fsync repair</c>）：删失败记录 + 清 <c>stale/blocked</c>。
-    /// 幂等：没有记录返回 0。路径到条目的映射靠 <c>path_cache</c>；缓存没命中时只清记录，
-    /// 下次扫描会重新判定（宁可不改索引，也不要猜路径对应的条目）。
+    /// 用户手动回归（<c>--repair</c> / UI 的"重试"）：删失败记录 + 清 <c>stale/blocked</c>。
+    /// 幂等：没有记录返回 0。
+    ///
+    /// 条目按 <c>(parent_id, name)</c> 逐段定位（<see cref="IndexStore.ResolvePathAsync"/>）——
+    /// 这一段以前查 <c>path_cache</c>，而那张表没有任何写入点，于是这条 UPDATE **恒更新 0 行**：
+    /// 失败记录删掉了，条目上的 stale 却永远留着，两个状态从此互相矛盾（审计 P1-5）。
+    /// 定位放在事务**外面**是刻意的：事务里所有命令都必须显式挂 <c>Transaction</c>，
+    /// 而解析是一个只读查询；先解析再开事务，只留下一个无害的窗口 —— 条目在两步之间被删，
+    /// 那句 UPDATE 影响 0 行，本来也不需要清一个不存在的条目。
     /// </summary>
     public ValueTask<int> ResolveAsync(string folderId, ReadOnlySpan<char> relPath, CancellationToken ct)
     {
@@ -178,6 +228,8 @@ public sealed class FailureStore
 
     private async ValueTask<int> ResolveCoreAsync(string folderId, string relPath, CancellationToken ct)
     {
+        var entry = await _store.ResolvePathAsync(folderId, relPath, ct).ConfigureAwait(false);
+
         await _store.WriteGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
@@ -190,14 +242,20 @@ public sealed class FailureStore
             delete.Parameters.AddWithValue("$path", relPath);
             var removed = delete.ExecuteNonQuery();
 
-            using var unblock = _store.Connection.CreateCommand();
-            unblock.Transaction = transaction;
-            unblock.CommandText = """
-                UPDATE entry SET stale = 0, blocked = 0
-                WHERE id IN (SELECT entry_id FROM path_cache WHERE full_path = $path)
-                """;
-            unblock.Parameters.AddWithValue("$path", relPath);
-            unblock.ExecuteNonQuery();
+            if (entry is not null)
+            {
+                using var unblock = _store.Connection.CreateCommand();
+                unblock.Transaction = transaction;
+
+                // 带 `AND (stale <> 0 OR blocked <> 0)` 只为少写一行 WAL：绝大多数条目本来就是干净
+                // 的，无谓的 UPDATE 会让每次 repair 都把整页重写一遍。
+                unblock.CommandText = """
+                    UPDATE entry SET stale = 0, blocked = 0
+                    WHERE id = $id AND (stale <> 0 OR blocked <> 0)
+                    """;
+                unblock.Parameters.AddWithValue("$id", entry.Id);
+                unblock.ExecuteNonQuery();
+            }
 
             transaction.Commit();
             return removed;
@@ -255,8 +313,12 @@ public sealed class FailureStore
         Enum.TryParse<FailureState>(reader.GetString(10), out var state) ? state : FailureState.Quarantined,
         reader.IsDBNull(11) ? null : reader.GetString(11));
 
-    /// <summary>错误码落库为 <c>FS-3001</c>：跨版本可读，比裸整数更容易在 sqlite3 CLI 里辨认。</summary>
-    private static string FormatCode(ErrorCode code) => $"FS-{(int)code:D4}";
+    /// <summary>
+    /// 错误码落库为 <c>FS-3001</c>：跨版本可读，比裸整数更容易在 sqlite3 CLI 里辨认。
+    /// 公开是因为 <c>--failures</c> 要打印同一个格式 —— 两处各写一份 <c>$"FS-{..:D4}"</c>
+    /// 就等着某天只改了一处，然后"库里是 FS-5001、CLI 显示 FS-5001 "（多个空格之类）对不上。
+    /// </summary>
+    public static string FormatCode(ErrorCode code) => $"FS-{(int)code:D4}";
 
     private static ErrorCode ParseCode(string text) =>
         text.Length == 7 && text.StartsWith("FS-", StringComparison.Ordinal)
@@ -267,55 +329,13 @@ public sealed class FailureStore
     private static long NowMs() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 }
 
-/// <summary>
-/// 索引标记（STOR-M09 的 StaleMarker）：<c>stale=1</c> 的条目不参与 outbound 推送，
-/// 这是"读不到 ≠ 空文件"的唯一防线（§11.4 规则 4）。
-/// </summary>
-public sealed class StaleMarker
-{
-    private readonly IndexStore _store;
+// 这里曾经有一个 `StaleMarker.MarkStale(folderId, relPath, stale)`：同步方法、
+// 用 `WriteGate.Wait()` 占一个线程池线程、唯一实现是 `UPDATE ... WHERE id IN (SELECT entry_id
+// FROM path_cache ...)` —— 在**没有任何写入点**的表上，它恒更新 0 行，于是"标记 stale"这件事
+// 从落地那天起就没有生效过，而调用点为零这件事让它连报错的机会都没有。
+//
+// 删掉而不是改成异步，因为它的两个语义已被两处更准确的方法吸收：
+//   * "读不到 → 记一笔并置 stale" = `FailureStore.RecordUnreadableAsync`（同事务，不分裂状态）；
+//   * "修好了 → 清 stale"        = `FailureStore.ResolveAsync`（按条目 id 清，不再查路径表）。
+// 保留一个抽象的"标记器"只会诱使下一个人再给它配一张缓存表。
 
-    public StaleMarker(IndexStore store)
-    {
-        ArgumentNullException.ThrowIfNull(store);
-        _store = store;
-    }
-
-    /// <summary>
-    /// 标记/取消标记。条目不存在是正常情况（扫描与写库之间有竞态），静默忽略。
-    /// <paramref name="folderId"/> 为对齐文档签名保留：<c>path_cache</c> 目前没有 folder 维度。
-    /// </summary>
-    public void MarkStale(string folderId, ReadOnlySpan<char> relPath, bool stale)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(folderId);
-        if (PathGuard.Check(relPath) != PathCheck.Ok)
-        {
-            return;
-        }
-
-        var path = relPath.ToString();
-        _store.WriteGate.Wait();
-        try
-        {
-            using var transaction = _store.BeginImmediate();
-            using var command = _store.Connection.CreateCommand();
-            command.Transaction = transaction;
-            command.CommandText = """
-                UPDATE entry SET stale = $stale
-                WHERE id IN (SELECT entry_id FROM path_cache WHERE full_path = $path)
-                """;
-            command.Parameters.AddWithValue("$stale", stale ? 1 : 0);
-            command.Parameters.AddWithValue("$path", path);
-            command.ExecuteNonQuery();
-            transaction.Commit();
-        }
-        catch (SqliteException ex)
-        {
-            throw new StorageException("标记 stale 出错", ex);
-        }
-        finally
-        {
-            _store.WriteGate.Release();
-        }
-    }
-}

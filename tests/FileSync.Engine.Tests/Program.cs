@@ -1175,6 +1175,47 @@ try
         Check("进度把不可读单独计数", goneReports[^1].Unreadable == 1);
         Check("一个文件读不到不影响其余命中", goneReports[^1].Cached == live.Count - 1);
 
+        // ---- 被独占：这条链以前整段是空的 ----
+        // `file_failure` 没有生产写入点、`stale` 没有任何读取方、`StaleMarker` 没有调用者 ——
+        // 于是"文件读不到"在库里与"文件本来就没内容"长得一模一样。这一组断言钉住三件事：
+        // 记一行失败、把条目置 stale、以及**可读之后 stale 要能被清掉**（否则它又变成只涨不落的账）。
+        var failureStore = new FailureStore(store);
+        using (var reset = store.Connection.CreateCommand())
+        {
+            reset.CommandText = "UPDATE entry SET block_size = 0 WHERE name = 'f004.txt'";
+            reset.ExecuteNonQuery();
+        }
+
+        using (var hold = new FileStream(
+            Path.Join(snapRoot, "f004.txt"), FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            var lockReports = new List<SnapshotProgress>();
+            var locked = await IndexSnapshot.BuildAsync(
+                store, folder, provider, default, includeTombstones: true,
+                progress: new CollectingProgress(lockReports), failures: failureStore);
+
+            Check("被独占 → Locked（不是 Missing，也不是空块表）",
+                locked.TryGetFile("f004.txt", out var lockedFile) && lockedFile.Map.IsLocked);
+
+            var rows = await failureStore.ListAsync(folder.Id, null, 20, default);
+            Check("被独占 → 落一行 SharingViolation",
+                rows.Count(r => r.RelPath == "f004.txt" && r.Code == ErrorCode.SharingViolation) == 1);
+            Check("被独占 → 条目置 stale=1", await store.CountStaleAsync(folder.Id, default) == 1);
+
+            // 仍然不落库：块表是"读到了才有"的东西，读不到就不能覆盖成空表。
+            var lockedRow = (await store.GetByParentName(folder.RootEntryId, "f004.txt".AsSpan(), default))!;
+            Check("被独占 → 块表不落库（版本位仍为 0）", lockedRow.BlockSize == 0);
+        }
+
+        // 释放后重跑：块表重建成功，同一次提交里把 stale 清掉（不是等下一次 repair）。
+        var healed = await IndexSnapshot.BuildAsync(
+            store, folder, provider, default, includeTombstones: true, failures: failureStore);
+        Check("可读之后重建块表", healed.TryGetFile("f004.txt", out var healedFile) && !healedFile.Map.IsLocked);
+        Check("块表重建成功 → stale 自动清零", await store.CountStaleAsync(folder.Id, default) == 0);
+        Check("失败记录不因自愈而消失（要人确认才算回归）",
+            (await failureStore.ListAsync(folder.Id, null, 20, default))
+                .Count(r => r.RelPath == "f004.txt") == 1);
+
         // ---- 墓碑：出现在快照里，但不取块表、也不算不可读 ----
         var doomed = await store.GetByParentName(folder.RootEntryId, "f003.txt".AsSpan(), default);
         await store.MarkDeletedAsync(

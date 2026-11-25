@@ -119,10 +119,18 @@ public sealed class IndexSnapshot
     /// <item>BFS 只查库（N 次 <c>GetChildren</c>），先把"有哪些文件"收齐，块表留空占位；</item>
     /// <item>每 200 个文件一块：一条 <c>IN</c> 查询读缓存 → 未命中的 4 路并发读盘构建 →
     /// 整块**一个事务**写回 → 报一次进度；</item>
-    /// <item>块表读不到的（文件被删/被独占）**不落库**，只在本轮标成 <c>Missing</c>/<c>Locked</c>。</item>
+    /// <item>块表读不到的（文件被删/被独占）**不落库**，只在本轮标成 <c>Missing</c>/<c>Locked</c>；
+    /// 被独占的还会记一行 <c>file_failure</c> 并置 <c>stale=1</c>（给了 <c>failures</c> 时）。</item>
     /// </list>
     /// 为什么必须分块而不是"先全查缓存再全构建"：缓存命中的块表也是内存，5 万个文件的块表
     /// 一次全读出来就是几百 MB；分块让峰值内存与批大小成正比，而不是与库大小成正比。
+    ///
+    /// <paramref name="failures"/> 决定"读不到"要不要**记账**：给了它，被独占的文件会写一行
+    /// <c>file_failure</c> 并把条目置 <c>stale=1</c>（同事务）；不给就只是本轮标
+    /// <see cref="BlockMap.Locked"/>，什么都不留。为什么要记：不记账的"读不到"在库里和
+    /// "这个文件本来就没内容"完全一样，用户唯一能看到的只是"同步为什么没动静"。
+    /// **<see cref="BlockMap.Missing"/> 不记账** —— 文件不在了不是错误，是待删的候选，
+    /// 由扫描/删除通路处理；把它记成失败会让每轮快照都给"已删除"刷一次 attempts。
     /// </summary>
     public static async ValueTask<IndexSnapshot> BuildAsync(
         IndexStore store,
@@ -130,7 +138,8 @@ public sealed class IndexSnapshot
         BlockMapProvider? provider,
         CancellationToken ct,
         bool includeTombstones = false,
-        IProgress<SnapshotProgress>? progress = null)
+        IProgress<SnapshotProgress>? progress = null,
+        FailureStore? failures = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(folder);
@@ -190,7 +199,7 @@ public sealed class IndexSnapshot
 
         if (provider is not null)
         {
-            await FillBlockMapsAsync(provider, folder, files, progress, ct).ConfigureAwait(false);
+            await FillBlockMapsAsync(provider, folder, files, progress, failures, ct).ConfigureAwait(false);
         }
 
         return new IndexSnapshot(folder.Id, folder.LocalPath, files, dirs);
@@ -206,6 +215,7 @@ public sealed class IndexSnapshot
         FolderRow folder,
         List<SnapshotFile> files,
         IProgress<SnapshotProgress>? progress,
+        FailureStore? failures,
         CancellationToken ct)
     {
         var total = files.Count;
@@ -308,6 +318,28 @@ public sealed class IndexSnapshot
                 if (map.IsMissing || map.IsLocked)
                 {
                     unreadable++;
+
+                    // 只有"被独占"才记账：这是"文件在、内容读不出"的唯一形态。
+                    // 记账失败绝不能中断快照 —— RecordUnreadableAsync 内部已经把写库异常吞成返回值 0，
+                    // 这里不必也不该再包一层：吞两次和吞一次没有区别，只会掩盖第一次留下的日志。
+                    if (map.IsLocked && failures is not null)
+                    {
+                        var file = files[start + i];
+                        _ = await failures.RecordUnreadableAsync(
+                            new FileFailure(
+                                folder.Id,
+                                file.Path,
+                                ErrorCode.SharingViolation,
+                                FailurePhase.Hash,
+                                Attempts: 0,
+
+                                // file_id 列存的是 **fs_file_id**（文件系统 id），不是 entry.id。
+                                // 拿 entry.id 去填会写进一个语义完全不同的数字，将来按 file_id
+                                // 反查条目就会指到另一个文件 —— 宁可不填。
+                                Detail: "文件被其它程序独占，块表未建立"),
+                            file.Row.Id,
+                            ct).ConfigureAwait(false);
+                    }
                 }
                 else if (fromCache[i])
                 {

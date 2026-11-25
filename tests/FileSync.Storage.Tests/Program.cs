@@ -117,21 +117,29 @@ static void InsertEntry(
     bool deleted,
     long seq,
     byte[]? fsFileId,
-    byte[] version)
+    byte[] version,
+    string folderId = "",
+    int type = EntryType.File)
 {
     using var command = connection.CreateCommand();
     command.Transaction = transaction;
+
+    // folder_id 与 type 是可选的：绝大多数用例只关心 (parent_id, name) 这棵树，
+    // 但 `CountStaleAsync` 按 folder 过滤、目录条目要能被 ResolvePath 下探，
+    // 这两件事都必须由测试自己如实写进库，不能靠"反正用不到"。
     command.CommandText = """
-        INSERT INTO entry(id, parent_id, name, type, size, mtime_utc, fs_file_id, version, deleted, seq, block_size)
-        VALUES($id, $parent, $name, 0, 10, 0, $fid, $ver, $deleted, $seq, 3)
+        INSERT INTO entry(id, parent_id, name, type, size, mtime_utc, fs_file_id, version, deleted, seq, block_size, folder_id)
+        VALUES($id, $parent, $name, $type, 10, 0, $fid, $ver, $deleted, $seq, 3, $folder)
         """;
     command.Parameters.AddWithValue("$id", id);
     command.Parameters.AddWithValue("$parent", parentId);
     command.Parameters.AddWithValue("$name", name);
+    command.Parameters.AddWithValue("$type", type);
     command.Parameters.AddWithValue("$fid", (object?)fsFileId ?? DBNull.Value);
     command.Parameters.AddWithValue("$ver", version);
     command.Parameters.AddWithValue("$deleted", deleted ? 1 : 0);
     command.Parameters.AddWithValue("$seq", seq);
+    command.Parameters.AddWithValue("$folder", folderId);
     command.ExecuteNonQuery();
 }
 
@@ -543,8 +551,13 @@ try
 
         Check("V1 表齐全", new[]
         {
-            "entry", "block", "folder", "peer_folder_state", "journal", "conflict", "path_cache",
+            "entry", "block", "folder", "peer_folder_state", "journal", "conflict",
         }.All(tables.Contains));
+
+        // V7 删掉了 path_cache：新库是"先按 V1 建、再按 V7 删"，最终不该留下它。
+        // 这条断言比"代码里没有 path_cache 字符串"强得多 —— 它检查的是**库**的状态，
+        // 而 P1-5 的原始症状正是"表在、没人写"。
+        Check("V7 之后 path_cache 不存在", !tables.Contains("path_cache"));
         Check("关键索引齐全", new[] { "ix_entry_seq", "ix_entry_fsid", "ix_entry_parent", "ix_block_hash8" }
             .All(indexes.Contains));
         Check("V2 增加 last_error 列", Convert.ToInt64(
@@ -846,33 +859,83 @@ try
             () => failureStore.RecordAsync(
                 new FileFailure("f1", "../x", ErrorCode.IoFailure, FailurePhase.Scan, 0), default));
 
+        // 建一棵**真的**树：folder → docs/ → a.txt。
+        // 以前这段是手工往 path_cache 插一行 "docs/a.txt" —— 测试替生产代码补上了那张表没有写入点的洞，
+        // 于是 P1-5（"按路径操作恒更新 0 行"）在自检里一直是绿的。测试不该伪造生产不会产生的状态。
+        var failFolder = await new FolderStore(store).UpsertAsync(
+            "f1", "f1", Path.Join(root, "tree-f1"), type: 0, blockPolicy: 0, default);
+        var entryVersion = FileVersion.Encode(new FileVersion(VersionVector.Empty, 0));
+
         using (var tx = store.BeginImmediate())
         {
             var connection = tx.Connection!;
-            InsertEntry(connection, tx, 500, 0, "a.txt", false, 1, null,
-                FileVersion.Encode(new FileVersion(VersionVector.Empty, 0)));
-            using var command = connection.CreateCommand();
-            command.Transaction = tx;
-            command.CommandText = "INSERT INTO path_cache(entry_id, full_path) VALUES(500, 'docs/a.txt')";
-            command.ExecuteNonQuery();
+            InsertEntry(connection, tx, 500, failFolder.RootEntryId, "docs", false, 1, null, entryVersion,
+                failFolder.Id, EntryType.Directory);
+            InsertEntry(connection, tx, 501, 500, "a.txt", false, 2, null, entryVersion, failFolder.Id);
             tx.Commit();
         }
 
-        new StaleMarker(store).MarkStale("f1", "docs/a.txt", true);
+        Check("ResolvePath 单层：docs 命中目录条目",
+            (await store.ResolvePathAsync("f1", "docs", default))?.Id == 500);
+        Check("ResolvePath 多层：docs/a.txt 命中文件条目",
+            (await store.ResolvePathAsync("f1", "docs/a.txt", default))?.Id == 501);
+        Check("ResolvePath 空路径 = 同步根本身",
+            (await store.ResolvePathAsync("f1", string.Empty, default))?.Id == failFolder.RootEntryId);
+        Check("ResolvePath 缺一段 → null",
+            await store.ResolvePathAsync("f1", "docs/missing.txt", default) is null);
+        Check("ResolvePath 中间段是文件 → null",
+            await store.ResolvePathAsync("f1", "docs/a.txt/inner", default) is null);
+        Check("ResolvePath 大小写严格：docs/A.TXT 不匹配",
+            await store.ResolvePathAsync("f1", "docs/A.TXT", default) is null);
+        Check("ResolvePath 拒绝 .. 段",
+            await store.ResolvePathAsync("f1", "../etc/passwd", default) is null);
+        Check("ResolvePath 未知文件夹 → null",
+            await store.ResolvePathAsync("nope", "docs/a.txt", default) is null);
+
+        // RecordUnreadable 是"记失败 + 置 stale"的合体：两次调用只涨 attempts，
+        // 不能因为 upsert 又把 stale 写回 0，也不能造出第二行。
+        Check("RecordUnreadable 返回行 id",
+            await failureStore.RecordUnreadableAsync(
+                new FileFailure("f1", "docs/a.txt", ErrorCode.SharingViolation, FailurePhase.Hash, 0),
+                entryId: 501,
+                default) > 0);
         using (var raw = OpenRaw(failureDb))
         {
-            Check("MarkStale 置 stale=1",
-                Convert.ToInt64(Scalar(raw, "SELECT stale FROM entry WHERE id = 500")) == 1);
+            Check("RecordUnreadable 置 stale=1",
+                Convert.ToInt64(Scalar(raw, "SELECT stale FROM entry WHERE id = 501")) == 1);
         }
 
+        // 用"增量为 1"而不是"等于 2"：前面几段已经为同一路径记过别的失败，
+        // 写死绝对值会让这条断言变成与上文强耦合的脆断言（改上文就红，且红得没有信息量）。
+        var beforeRepeat = (await failureStore.ListAsync("f1", null, 10, default))
+            .Single(r => r.RelPath == "docs/a.txt" && r.Code == ErrorCode.SharingViolation).Attempts;
+
+        _ = await failureStore.RecordUnreadableAsync(
+            new FileFailure("f1", "docs/a.txt", ErrorCode.SharingViolation, FailurePhase.Hash, 0),
+            entryId: 501,
+            default);
+
+        var repeatRows = (await failureStore.ListAsync("f1", null, 10, default))
+            .Where(r => r.RelPath == "docs/a.txt" && r.Code == ErrorCode.SharingViolation)
+            .ToArray();
+        Check("重复 RecordUnreadable 只涨 attempts 不增行",
+            repeatRows.Length == 1 && repeatRows[0].Attempts == beforeRepeat + 1);
+        Check("CountStale 数到这一条", await store.CountStaleAsync("f1", default) == 1);
+
+        // Resolve 的前半段（删失败行）本来就能过，后半段（清 stale）以前恒更新 0 行。
+        // 所以这里必须同时断言两件事，只测"删了 2 行"会漏掉真正的缺陷。
         Check("Resolve 删除该路径全部失败记录",
             await failureStore.ResolveAsync("f1", "docs/a.txt", default) == 2);
         Check("Resolve 幂等", await failureStore.ResolveAsync("f1", "docs/a.txt", default) == 0);
         using (var raw = OpenRaw(failureDb))
         {
             Check("Resolve 清 stale 与 blocked", Convert.ToInt64(
-                Scalar(raw, "SELECT stale + blocked FROM entry WHERE id = 500")) == 0);
+                Scalar(raw, "SELECT stale + blocked FROM entry WHERE id = 501")) == 0);
         }
+
+        Check("Resolve 后 CountStale 归零", await store.CountStaleAsync("f1", default) == 0);
+        Check("Resolve 不认识的路径不抛（只返回 0）",
+            await failureStore.ResolveAsync("f1", "docs/never-existed.txt", default) == 0);
 
         await failureStore.RecordAsync(
             new FileFailure("f2", "old.txt", ErrorCode.AccessDenied, FailurePhase.Scan, 0), default);

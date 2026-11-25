@@ -275,7 +275,12 @@ public sealed partial class IndexStore
 
             _version = connection.CreateCommand();
             _version.Transaction = transaction;
-            _version.CommandText = "UPDATE entry SET block_size = $v WHERE id = $id";
+
+            // `stale = 0` 跟着版本位一起写：这个方法只在"块表**刚被成功构建**"时被调用
+            // （读不到的文件由调用方挡在 Persist 之前），所以"块表能写进来"本身就是
+            // "这个文件现在可读"的证据。让 stale 自己找地方清，是这类标记最常见的腐烂方式 ——
+            // 而它上一次腐烂的形态就是：从来没有代码读它，也从来没有代码清它。
+            _version.CommandText = "UPDATE entry SET block_size = $v, stale = 0 WHERE id = $id";
             _version.Parameters.Add("$v", SqliteType.Integer);
             _version.Parameters.Add("$id", SqliteType.Integer);
             _version.Prepare();

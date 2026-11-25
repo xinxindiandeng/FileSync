@@ -63,7 +63,8 @@ internal static class SnapshotCommand
                 new BlockMapProvider(store),
                 ct,
                 includeTombstones: true,
-                progress: printer).ConfigureAwait(false);
+                progress: printer,
+                failures: new FailureStore(store)).ConfigureAwait(false);
 
             started.Stop();
 

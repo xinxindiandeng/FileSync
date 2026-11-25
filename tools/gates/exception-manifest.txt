@@ -48,3 +48,4 @@ src/FileSync.Ui.Core/ViewModels/FoldersViewModel.cs	3
 src/FileSync.Ui.Core/ViewModels/PeersViewModel.cs	2
 src/FileSync.Ui.Core/ViewModels/SettingsViewModel.cs	3
 src/FileSync.Ui.Core/ViewModels/ShellViewModel.cs	1
+src/FileSync.Host/FailureCommands.cs	2
