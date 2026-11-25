@@ -59,13 +59,32 @@ public sealed class PeerConnection : IAsyncDisposable
     /// <summary>关闭时等写泵退出的上限。等不到就直接 dispose 流把它打断。</summary>
     private static readonly TimeSpan DrainTimeout = TimeSpan.FromSeconds(5);
 
+    /// <summary>
+    /// 管道段大小。**默认值是 4 KiB，而块帧是 1–8 MiB**：默认段下收一帧要 256–2048 次
+    /// <c>ReadAsync</c>，每次都要一段新缓冲（4 KiB 一段 → 64 MiB 负载 = 16 384 次分配、65 MB 垃圾），
+    /// 实测 1 GiB 传输的客户端 CPU 因此是 11.1 s，而 128 KiB 段下是 2.9 s（同一台机、同一条回环）。
+    ///
+    /// 128 KiB 的依据：它 ≥ 一个 TLS 记录（16 KiB）的整数倍、能装下任何控制帧，
+    /// 又远小于块上限（4 MiB 的平均块 = 32 段，而不是 1024 段）。
+    /// **不要为了"省一次拷贝"把它调到块上限**：段是池化的，8 MiB 段会让每条连接常驻 8 MiB，
+    /// 而真正的收益在段数，不在单段大小。
+    /// </summary>
+    private const int PipeBufferBytes = 128 << 10;
+
     internal PeerConnection(SslStream ssl, TcpClient tcp, DeviceId peerId)
     {
         _ssl = ssl;
         _tcp = tcp;
         PeerId = peerId;
-        _reader = PipeReader.Create(ssl, new StreamPipeReaderOptions(leaveOpen: true));
-        _writer = PipeWriter.Create(ssl, new StreamPipeWriterOptions(leaveOpen: true));
+        _reader = PipeReader.Create(
+            ssl,
+            new StreamPipeReaderOptions(
+                bufferSize: PipeBufferBytes,
+                minimumReadSize: PipeBufferBytes,
+                leaveOpen: true));
+        _writer = PipeWriter.Create(
+            ssl,
+            new StreamPipeWriterOptions(minimumBufferSize: PipeBufferBytes, leaveOpen: true));
         _outbound = Channel.CreateBounded<OutboundFrame>(new BoundedChannelOptions(OutboundCapacity)
         {
             SingleReader = true,

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using FileSync.Core;
 using FileSync.Engine;
@@ -44,6 +45,15 @@ internal static class PeerCommand
     private const int MaxEntriesPerBatch = 20_000;
 
     private static readonly TimeSpan IndexTimeout = TimeSpan.FromSeconds(60);
+
+    /// <summary>
+    /// 本进程累计 CPU 时间（毫秒）。**吞吐基准只认这个数，不认墙钟**：
+    /// 回环上传 1 GiB 的墙钟里混着等磁盘、等内核缓冲、等 TCP 窗口的时间，
+    /// 而"复制了几次、哈希了几遍、CRC 是查表还是 SIMD"只体现在 CPU 上。
+    /// 两个数一起报，才能说清优化到底动了哪一头。
+    /// </summary>
+    private static long CpuMs() => (long)Process.GetCurrentProcess().TotalProcessorTime.TotalMilliseconds;
+
 
     /// <summary>退出码：0 成功；2 参数；3 路径不存在；4 存储；5 配置；6 连接失败；7 协议/超时。</summary>
     public static async Task<int> ServeAsync(PeerServeRequest request, CancellationToken ct)
@@ -165,6 +175,8 @@ internal static class PeerCommand
                 await using var connection = accepted.Connection!;
                 Console.WriteLine($"已连接：{connection.PeerId.ToBase32()[..16]}…");
 
+                var connCpu = CpuMs();
+                var connClock = Stopwatch.StartNew();
                 var sent = await SendIndexAsync(connection, snapshot, ct).ConfigureAwait(false);
                 Console.WriteLine($"索引已发送：{sent} 批 / {snapshot.Files.Count + snapshot.Directories.Count} 条");
 
@@ -203,6 +215,11 @@ internal static class PeerCommand
                     ct).ConfigureAwait(false);
 
                 Console.WriteLine($"连接结束（{result}）：应答块 {served}，拒绝 {failed}");
+                // 基准用它算"服务端每秒吐了多少字节、花掉多少 CPU"。
+                // 必须在这里打印（而不是只写 --json）：--serve 没有 --json 形态，
+                // 而基准脚本要跑的就是真实的那条命令。
+                Console.WriteLine(
+                    $"连接统计：{served} 块，耗时 {connClock.ElapsedMilliseconds} ms，CPU {CpuMs() - connCpu} ms");
                 Console.Out.Flush();
 
                 if (request.Once)
@@ -478,7 +495,21 @@ internal static class PeerCommand
 
             // 空目录没有任何文件会顺带建出来，必须显式补（否则它只存在于索引里）。
             var dirsCreated = executor.EnsureDirectories(dirs.Select(d => d.Path));
+
+            // 计时只包住"搬字节"这一段：索引交换、需求计算、落库都不算吞吐。
+            var transferCpu = CpuMs();
+            var allocBefore = GC.GetTotalAllocatedBytes(precise: false);
+            var gen2Before = GC.CollectionCount(2);
+            var transferClock = Stopwatch.StartNew();
             var report = await executor.ExecuteAsync(plan, ct).ConfigureAwait(false);
+            transferClock.Stop();
+            var transferMs = transferClock.ElapsedMilliseconds;
+            var transferCpuMs = CpuMs() - transferCpu;
+
+            // 分配量是"复制次数"的直接证词：每块一次 ByteString + 一次 ToByteArray，
+            // 会让分配量达到负载的 2 倍以上（P2-15）。不报这个数，"要不要去掉复制"就只能靠猜。
+            var allocMb = (GC.GetTotalAllocatedBytes(precise: false) - allocBefore) / (1024 * 1024);
+            var gen2 = GC.CollectionCount(2) - gen2Before;
 
             // ── 冲突收尾：胜方真的落盘了才记账；否则把败方移回原名 ──
             var committedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -690,11 +721,14 @@ internal static class PeerCommand
                     $"\"added\":{applied.Added},\"updated\":{applied.Updated},\"unchanged\":{applied.Unchanged}," +
                     $"\"deleted\":{deleteReport.Deleted},\"wouldDelete\":{deleteReport.WouldDelete}," +
                     $"\"blockedDeletes\":{blockedDeletes},\"backedUp\":{backedUp},\"deferred\":{deleteReport.Deferred}," +
-                    $"\"tombstonesWritten\":{tombstonesWritten}}}");
+                    $"\"tombstonesWritten\":{tombstonesWritten}," +
+                    $"\"transferMs\":{transferMs},\"cpuMs\":{transferCpuMs}," +
+                    $"\"flushMs\":{executor.FlushMs},\"allocMb\":{allocMb},\"gen2\":{gen2}}}");
                 return report.Failures.Count == 0 && deleteReport.Failed == 0 && conflictsFailed == 0 ? 0 : 7;
             }
 
             Console.WriteLine($"传输：文件 {report.CommittedCount}，块 {report.Blocks}，字节 {report.Bytes}，失败 {report.Failures.Count}");
+            Console.WriteLine($"耗时：{transferMs} ms（CPU {transferCpuMs} ms）");
             Console.WriteLine($"落库：新增 {applied.Added}，更新 {applied.Updated}，未变 {applied.Unchanged}");
             if (selection.Conflicts.Count > 0)
             {

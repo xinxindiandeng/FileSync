@@ -111,6 +111,48 @@ Check("CRC-32C 空输入为 0", Crc32C.Compute([]) == 0u);
 Check("CRC-32C \"abc\" = 0x364B3FB7",
     Crc32C.Compute(Encoding.ASCII.GetBytes("abc")) == 0x364B3FB7u);
 
+// 硬件路径（Sse4.2 crc32q / ARM CRC）与查表路径**必须逐位一致**。
+// 只测已知向量是不够的：那些向量（9 B / 3 B）刚好覆盖"8 字节主体 + 尾巴"，
+// 却漏掉"6.5 KiB 跨多轮 8 字节 + 尾巴落在奇数字节"这种真实帧尺寸的组合。
+// 参考实现写在测试里，不复用被测代码 —— 否则"两边一起错"会被判成通过。
+uint ReferenceCrc32C(ReadOnlySpan<byte> data)
+{
+    var table = new uint[256];
+    for (uint i = 0; i < 256; i++)
+    {
+        var c = i;
+        for (var bit = 0; bit < 8; bit++)
+        {
+            c = (c & 1) != 0 ? (c >> 1) ^ 0x82F63B78u : c >> 1;
+        }
+
+        table[i] = c;
+    }
+
+    var crc = 0xFFFFFFFFu;
+    foreach (var b in data)
+    {
+        crc = table[(crc ^ b) & 0xFF] ^ (crc >> 8);
+    }
+
+    return ~crc;
+}
+
+var mismatched = 0;
+var random = new Random(20261125);
+foreach (var length in new[] { 0, 1, 7, 8, 9, 15, 16, 17, 31, 63, 64, 65, 1000, 4096, 65536, 100_003 })
+{
+    var probe = new byte[length];
+    random.NextBytes(probe);
+    if (Crc32C.Compute(probe) != ReferenceCrc32C(probe))
+    {
+        mismatched++;
+        Console.WriteLine($"        长度 {length}：硬件实现与查表实现不一致");
+    }
+}
+
+Check("CRC-32C 硬件路径与查表路径逐位一致（16 种长度）", mismatched == 0);
+
 Console.WriteLine("== 帧往返 ==");
 var payload = Encoding.UTF8.GetBytes("{\"hello\":\"world\"}");
 var bytes = await WriteFrameAsync(FrameType.Hello, payload, FrameFlags.LastOfStream);

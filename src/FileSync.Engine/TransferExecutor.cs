@@ -95,6 +95,16 @@ public sealed class TransferExecutor
     /// <summary>失败计数与降权表的互斥。取块是并发的，而这两个字典是共享的。</summary>
     private readonly Lock _stateGate = new();
 
+    /// <summary>
+    /// 本轮在 <c>FlushFileBuffers</c> 上花掉的总毫秒（各文件累加）。
+    ///
+    /// 存在的理由：这个数**必须能单独报出来**，否则"1 GiB 用了 10.5 s"会被当成协议慢。
+    /// 实测这台机上 256 MiB 写进页缓存 54 ms、落盘 2351 ms —— 用户付的是后者，
+    /// 而这部分与复制次数、CRC、并发度**全都无关**。没有这个数，B6 的优化就没法和
+    /// "磁盘耐久性"这只手区分开，只能靠猜。
+    /// </summary>
+    public long FlushMs { get; private set; }
+
     public TransferExecutor(
         IReadOnlyDictionary<DeviceId, IBlockSource> sources,
         TransferOptions options,
@@ -268,6 +278,8 @@ public sealed class TransferExecutor
                 // **必须在提交之前关句柄**：PartWriter 用 FileShare.None 打开临时文件，
                 // 不关就 File.Replace → ERROR_SHARING_VIOLATION，表现成"提交失败：DestinationLocked"。
                 // 这一条是实测出来的，不是推断出来的。
+                // 落盘耗时在关句柄之前收账：flush 发生在最后一块写完的那一刻，不是提交时。
+                FlushMs += writer.FlushMs;
                 writer.Dispose();
             }
 

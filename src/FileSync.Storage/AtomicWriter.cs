@@ -62,6 +62,14 @@ public sealed class PartWriter : IDisposable
     private bool _flushed;
     private bool _disposed;
 
+    /// <summary>
+    /// 本临时文件在 <c>FlushFileBuffers</c> 上花掉的总毫秒。**这是"吞吐"里最容易被误读的一段**：
+    /// 写进页缓存是 4 GB/s 量级（256 MiB 实测 54 ms），而把它真正压到盘上是磁盘速度
+    /// （同一台机 256 MiB 实测 2351 ms，≈ 114 MB/s）。两者差 40 倍，
+    /// 混在一起报出来的"传输 100 MiB/s"会被当成协议慢，实际是耐久性代价。
+    /// </summary>
+    public long FlushMs { get; private set; }
+
     private PartWriter(string tempPath, SafeFileHandle handle, long expectedSize)
     {
         TempPath = tempPath;
@@ -170,7 +178,9 @@ public sealed class PartWriter : IDisposable
         // FlushFileBuffers 没有异步形式，这一步会占住调用线程 —— 每文件一次，可以接受。
         if (!_flushed && Covered == ExpectedSize)
         {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
             RandomAccess.FlushToDisk(_handle);
+            FlushMs += clock.ElapsedMilliseconds;
             _flushed = true;
         }
     }

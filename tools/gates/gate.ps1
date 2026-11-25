@@ -118,7 +118,7 @@ function Test-Banned([string]$root) {
         'DllImport'                = 'DllImport'
         'File.ReadAllBytes'        = 'File\.ReadAllBytes'
         'GetFiles('                = 'GetFiles\('
-        'GC.Collect'               = 'GC\.Collect'
+        'GC.Collect'               = 'GC\.Collect\s*\('   # 只禁"强制回收"这个**调用**；GC.CollectionCount / GetTotalAllocatedBytes 是只读计数器（B6 度量用）
         '.Result'                  = '\.Result\b'
         '.Wait()'                  = '\.Wait\(\)'
         'async void'               = 'async\s+void\s+\w+\s*\('
