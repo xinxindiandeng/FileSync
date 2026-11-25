@@ -58,6 +58,7 @@ public sealed class PartWriter : IDisposable
 {
     private readonly SafeFileHandle _handle;
     private readonly List<(long Start, long End)> _ranges = [];
+    private long _coveredBytes;
     private bool _flushed;
     private bool _disposed;
 
@@ -77,23 +78,14 @@ public sealed class PartWriter : IDisposable
     /// <summary>
     /// 覆盖完整且数据已 <c>FlushFileBuffers</c>。只"收到全部字节"不算完成 ——
     /// 提交时若未耐久，rename 之后断电会得到半截文件（不变量 1）。
+    ///
+    /// **预分配不影响这个判断**：文件长度在打开时就已经等于 <see cref="ExpectedSize"/>，
+    /// 但"覆盖"只认真正写过的字节区间。否则一个空文件（预分配的零）就能骗过提交。
     /// </summary>
-    public bool IsComplete => _flushed && Covered == ExpectedSize;
+    public bool IsComplete => _flushed && _coveredBytes == ExpectedSize;
 
     /// <summary>已覆盖的字节数（重叠写只算一次）。</summary>
-    private long Covered
-    {
-        get
-        {
-            var total = 0L;
-            foreach (var (start, end) in _ranges)
-            {
-                total += end - start;
-            }
-
-            return total;
-        }
-    }
+    private long Covered => _coveredBytes;
 
     /// <summary>
     /// 在目标目录下新建临时文件（I2-09：同目录才保证同卷 rename）。
@@ -101,6 +93,15 @@ public sealed class PartWriter : IDisposable
     /// 文档要求返回 <see cref="CommitOutcome.DestinationLocked"/>，但签名返回的是 <see cref="PartWriter"/>，
     /// 无法携带枚举；调用方按 <see cref="Errors.FromIo"/> 归类即可。
     /// 续传位图尚未持久化：重新 Open 会截断，M6 再补（ponytail: 当前唯一用途是一次性下载）。
+    ///
+    /// **预分配**（<c>SetLength</c>）：NTFS 上不预分配就是逐次扩展，每写一块都可能触发
+    /// 一次元数据更新与簇分配；预分配把这段成本挪到打开时一次做完，也让"磁盘写不下"
+    /// 在**开始传输之前**就暴露，而不是传了 99% 才失败。
+    ///
+    /// 共享模式保持 <c>None</c>：这个文件是**我们自己刚创建的**，不是用户的文件。
+    /// I2-01 要求 <c>ReadWrite|Delete</c> 的理由是"不制造虚假占用"，对私有临时文件不成立；
+    /// 而放开共享会让另一个进程能在提交一瞬间改它。见 <c>TransferExecutor</c> 里
+    /// "必须在提交之前关句柄"那条实测结论。
     /// </summary>
     public static ValueTask<PartWriter> OpenAsync(string tempPath, long expectedSize, CancellationToken ct)
     {
@@ -114,8 +115,26 @@ public sealed class PartWriter : IDisposable
             throw new DirectoryNotFoundException($"临时目录不存在：{PathGuard.SanitizeForLog(directory ?? tempPath)}");
         }
 
-        var handle = File.OpenHandle(tempPath, FileMode.Create, FileAccess.Write, FileShare.None);
+        // Asynchronous：让 RandomAccess.WriteAsync 真的是重叠 I/O，而不是"线程池上跑同步写"。
+        var handle = File.OpenHandle(
+            tempPath,
+            FileMode.Create,
+            FileAccess.Write,
+            FileShare.None,
+            FileOptions.Asynchronous);
+
         var writer = new PartWriter(tempPath, handle, expectedSize);
+
+        try
+        {
+            RandomAccess.SetLength(handle, expectedSize);
+        }
+        catch
+        {
+            // 预分配失败（磁盘满/配额）：句柄必须自己关掉 —— 这里没有别的持有者。
+            handle.Dispose();
+            throw;
+        }
 
         // 空文件不需要写，但同样要耐久后 IsComplete 才能为 true。
         if (expectedSize == 0)
@@ -132,7 +151,7 @@ public sealed class PartWriter : IDisposable
     /// <paramref name="blockIndex"/> 仅用于诊断；覆盖判定看字节区间，不看块序号连续性。
     /// 越界 → <see cref="InvalidOperationException"/>（会静默撑大文件，破坏提交前置条件）。
     /// </summary>
-    public ValueTask WriteAtAsync(long offset, ReadOnlyMemory<byte> data, int blockIndex, CancellationToken ct)
+    public async ValueTask WriteAtAsync(long offset, ReadOnlyMemory<byte> data, int blockIndex, CancellationToken ct)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ct.ThrowIfCancellationRequested();
@@ -144,17 +163,16 @@ public sealed class PartWriter : IDisposable
                 $"写入越界：offset={offset}, length={data.Length}, expected={ExpectedSize}, block={blockIndex}");
         }
 
-        RandomAccess.Write(_handle, data.Span, offset);
+        await RandomAccess.WriteAsync(_handle, data, offset, ct).ConfigureAwait(false);
         AddCoverage(offset, offset + data.Length);
 
         // 收齐最后一块立刻 flush：完成 = 覆盖完整 + 数据已落盘，不只是"字节到齐"。
+        // FlushFileBuffers 没有异步形式，这一步会占住调用线程 —— 每文件一次，可以接受。
         if (!_flushed && Covered == ExpectedSize)
         {
             RandomAccess.FlushToDisk(_handle);
             _flushed = true;
         }
-
-        return ValueTask.CompletedTask;
     }
 
     /// <summary>只关闭句柄，不删除临时文件 —— 删不删是调用方的决定（journal 可能声明可续传）。</summary>
@@ -169,23 +187,40 @@ public sealed class PartWriter : IDisposable
         _handle.Dispose();
     }
 
-    /// <summary>把 [start, end) 并入有序区间表，重叠与相邻都合并。</summary>
+    /// <summary>
+    /// 把 [start, end) 并入有序区间表，重叠与相邻都合并；同时增量维护已覆盖字节数。
+    ///
+    /// 增量维护不是"顺手优化"：<see cref="IsComplete"/> 每写一块都要问一次覆盖率，
+    /// 原来每次重算整个区间表（O(n)），1 万块的文件就是 5000 万次加法 —— 与一次随机写同量级，
+    /// 白送 CPU。现在每次只看"新并入的长度减去被吞掉的重叠"。
+    /// </summary>
     private void AddCoverage(long start, long end)
     {
+        if (end <= start)
+        {
+            return;
+        }
+
         var i = 0;
         while (i < _ranges.Count && _ranges[i].End < start)
         {
             i++;
         }
 
-        while (i < _ranges.Count && _ranges[i].Start <= end)
+        var mergedStart = start;
+        var mergedEnd = end;
+        var swallowed = 0L;
+
+        while (i < _ranges.Count && _ranges[i].Start <= mergedEnd)
         {
-            start = Math.Min(start, _ranges[i].Start);
-            end = Math.Max(end, _ranges[i].End);
+            mergedStart = Math.Min(mergedStart, _ranges[i].Start);
+            mergedEnd = Math.Max(mergedEnd, _ranges[i].End);
+            swallowed += _ranges[i].End - _ranges[i].Start;
             _ranges.RemoveAt(i);
         }
 
-        _ranges.Insert(i, (start, end));
+        _ranges.Insert(i, (mergedStart, mergedEnd));
+        _coveredBytes += (mergedEnd - mergedStart) - swallowed;
     }
 }
 

@@ -77,6 +77,15 @@ Check("本地不可读 → Unreadable（不推断删除）",
 Check("远端不可读 → Unreadable",
     NeedCalculator.Calculate(localSame, new FileEntry("a.txt", V(v1), false, true, remoteBlocks)).Kind == NeedKind.Unreadable);
 
+// 这一条是 B5 的负向对照逼出来的：对端把"读不到"标成 Invalid（没有块表），
+// 本地又没有同名条目 —— 判定顺序若先走"本地没有 → 整份拉"，就会拉到 0 块，
+// 然后提交一个 **0 字节文件**。对端只是暂时读不了，这边却把文件变成了空的。
+Check("本地没有 + 远端不可读 → Unreadable（不是 All：会拉成 0 字节）",
+    NeedCalculator.Calculate(null, new FileEntry("a.txt", V(v1), false, true, [])).Kind == NeedKind.Unreadable);
+
+Check("本地没有 + 远端不可读且是墓碑 → Unreadable（不可读优先于墓碑，反正不拉内容）",
+    NeedCalculator.Calculate(null, new FileEntry("a.txt", V(v1), true, true, [])).Kind == NeedKind.Unreadable);
+
 Check("本地墓碑 + 远端墓碑 → None",
     NeedCalculator.Calculate(new LocalEntry(V(v1), true, false, []), new FileEntry("a.txt", V(v1), true, false, [])).Kind == NeedKind.None);
 

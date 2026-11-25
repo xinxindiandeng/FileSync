@@ -47,8 +47,10 @@ public sealed class BlockMapProvider
         }
 
         var fresh = await BuildAsync(fullPath, ct).ConfigureAwait(false);
-        if (fresh.IsMissing || fresh.IsLocked)
+        if (fresh.IsUnusable)
         {
+            // 消失 / 被独占 / 正在被改：都不落库。写下去等于把一次瞬时状态当成长期事实 ——
+            // 前两者会让对端以为文件是空的，后者会让读侧按错误的块边界取数据。
             return fresh;
         }
 

@@ -98,6 +98,7 @@ internal static class SnapshotCommand
                     $"{{\"db\":\"{IndexerCommand.Esc(db)}\",\"folder\":\"{IndexerCommand.Esc(folder.Id)}\"," +
                     $"\"files\":{snapshot.Files.Count - tombstones},\"directories\":{snapshot.Directories.Count}," +
                     $"\"tombstones\":{tombstones},\"unreadable\":{progress.Unreadable}," +
+                    $"\"unstable\":{progress.Unstable}," +
                     $"\"bytes\":{snapshot.TotalBytes},\"blocks\":{blocks}," +
                     $"\"built\":{progress.Built},\"cached\":{progress.Cached},\"commits\":{commits}," +
                     $"\"elapsedMs\":{started.ElapsedMilliseconds}}}");
@@ -108,7 +109,8 @@ internal static class SnapshotCommand
             Console.WriteLine($"文件夹：{folder.Id} → {folder.LocalPath}");
             Console.WriteLine(
                 $"快照：文件 {snapshot.Files.Count - tombstones}，目录 {snapshot.Directories.Count}，" +
-                $"字节 {snapshot.TotalBytes}，墓碑 {tombstones}，不可读 {progress.Unreadable}");
+                $"字节 {snapshot.TotalBytes}，墓碑 {tombstones}，不可读 {progress.Unreadable}，" +
+                $"读取期间在变 {progress.Unstable}");
             Console.WriteLine(
                 $"块表：{blocks} 行（构建 {progress.Built}，缓存 {progress.Cached}），提交 {commits} 次，" +
                 $"耗时 {started.ElapsedMilliseconds} ms");
@@ -153,7 +155,7 @@ internal sealed class SnapshotProgressPrinter : IProgress<SnapshotProgress>
         _lastStep = step;
         Console.Error.WriteLine(
             $"  块表 {value.FilesDone}/{value.FilesTotal}" +
-            $"（构建 {value.Built}，缓存 {value.Cached}，不可读 {value.Unreadable}）");
+            $"（构建 {value.Built}，缓存 {value.Cached}，不可读 {value.Unreadable}，在变 {value.Unstable}）");
     }
 }
 

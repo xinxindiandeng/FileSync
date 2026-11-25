@@ -1400,6 +1400,102 @@ finally
     }
 }
 
+// ---------- IO 规范（B5）----------
+// 这一段测三件"不写下来就会退化"的事：
+//   1. 临时文件**打开即预分配**（磁盘写不下要在开始传之前暴露，而不是传到 99%）；
+//   2. 完成判定看**覆盖区间**，不看文件长度（预分配让长度一开始就等于最终长度，
+//      拿长度当判据的话，一个全是零的半成品会被当成"传完了"）；
+//   3. 别人**以写方式打开**的文件照样能建块表（P2-17：只给 Read 共享会把"日志/下载中"
+//      永久判成 Locked，那个文件永不入索引）。
+Console.WriteLine("== IO 规范 ==");
+var ioDir = Path.Join(Path.GetTempPath(), "fsync-storage-io-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(ioDir);
+try
+{
+    // A. 预分配：只写 1 KiB，关掉之后长度仍是 4 KiB。
+    //    句柄用 FileShare.None 打开期间别人 stat 不了，所以只能在 Dispose 之后看。
+    var partA = Path.Join(ioDir, "a.part");
+    var writerA = await PartWriter.OpenAsync(partA, 4096, default);
+    await writerA.WriteAtAsync(0, new byte[1024], 0, default);
+    Check("只写 1 KiB 时尚未完成", !writerA.IsComplete);
+    writerA.Dispose();
+    Check("PartWriter 打开即预分配到最终长度", new FileInfo(partA).Length == 4096);
+
+    // B. 覆盖率：乱序 + 重复写，收齐才算完成。
+    var partB = Path.Join(ioDir, "b.part");
+    using (var writerB = await PartWriter.OpenAsync(partB, 4096, default))
+    {
+        var tail = new byte[2048];
+        Array.Fill(tail, (byte)0xBB);
+        await writerB.WriteAtAsync(2048, tail, 1, default);
+        Check("只写后半时未完成", !writerB.IsComplete);
+
+        var head = new byte[2048];
+        Array.Fill(head, (byte)0xAA);
+        await writerB.WriteAtAsync(0, head, 0, default);
+        await writerB.WriteAtAsync(0, head, 0, default);
+        Check("重复写同一区间后覆盖完整 → IsComplete", writerB.IsComplete);
+
+        try
+        {
+            await writerB.WriteAtAsync(4090, new byte[16], 2, default);
+            Check("越界写必须抛", false);
+        }
+        catch (InvalidOperationException)
+        {
+            Check("越界写必须抛", true);
+        }
+    }
+
+    var written = File.ReadAllBytes(partB);
+    Check("乱序写入落在正确偏移",
+        written.Length == 4096 && written[0] == 0xAA && written[2047] == 0xAA
+        && written[2048] == 0xBB && written[4095] == 0xBB);
+
+    // C. 共享模式（P2-17）：别人拿着写句柄时，块表照样要能建出来。
+    var held = Path.Join(ioDir, "held.log");
+    await File.WriteAllTextAsync(held, "line-1\nline-2\n");
+    using (var holder = File.OpenHandle(held, FileMode.Open, FileAccess.Write, FileShare.ReadWrite))
+    {
+        var map = await BlockMapBuilder.BuildAsync(held, default);
+        Check("别人以写方式打开文件时仍能建块表（不是 Locked）",
+            !map.IsMissing && !map.IsLocked && !map.IsChanging);
+        Check("块长合计 = 文件长度", map.Blocks.Sum(b => (long)b.Size) == map.Size && map.Size == new FileInfo(held).Length);
+        Check("至少切出 1 块", map.Blocks.Count >= 1);
+    }
+
+    // D. 稳定性判据（纯函数）：大小变、mtime 变、两者都没变。
+    var stamp = new DateTime(2026, 11, 25, 12, 0, 0, DateTimeKind.Utc);
+    Check("大小与 mtime 都没变 → 稳定", BlockMapBuilder.IsStable(100, stamp, 100, stamp));
+    Check("大小变了 → 不稳定（追加/截断）", !BlockMapBuilder.IsStable(100, stamp, 107, stamp));
+    Check("mtime 变了 → 不稳定（等长原地改写）",
+        !BlockMapBuilder.IsStable(100, stamp, 100, stamp.AddTicks(1)));
+    Check("两者都变 → 不稳定", !BlockMapBuilder.IsStable(100, stamp, 90, stamp.AddSeconds(1)));
+
+    // E. 文件稳定之后重建：块表必须跟着新长度走（不落库的 Changing 不会留下脏缓存）。
+    await File.AppendAllTextAsync(held, "line-3\n");
+    var grown = await BlockMapBuilder.BuildAsync(held, default);
+    Check("追加后重建的块表大小 = 新长度",
+        grown.Size == new FileInfo(held).Length && grown.Blocks.Sum(b => (long)b.Size) == grown.Size);
+}
+catch (Exception ex)
+{
+    failures++;
+    checks++;
+    Console.WriteLine($"  FAIL  IO 规范用例异常：{ex.GetType().Name} {ex.Message}");
+}
+finally
+{
+    try
+    {
+        Directory.Delete(ioDir, recursive: true);
+    }
+    catch (IOException)
+    {
+        // 句柄释放延迟。
+    }
+}
+
 Console.WriteLine();
 Console.WriteLine(failures == 0 ? $"全部通过：{checks} 项检查" : $"失败 {failures} / {checks} 项检查");
 return failures == 0 ? 0 : 1;

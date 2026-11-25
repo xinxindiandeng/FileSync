@@ -25,11 +25,24 @@ public sealed class BlockMap
     /// <summary>文件被其它程序独占打开。与"空文件"必须区分。</summary>
     public static BlockMap Locked { get; } = new() { Blocks = [], CdcVersion = 0, Size = 0 };
 
+    /// <summary>
+    /// 构建期间文件被改动（大小或 mtime 变了）。**这不是错误**：日志在被追加、下载还没结束，
+    /// 都是正常现象。它只说"这一份块表对应的是过去的某个瞬间"，所以**不能落库** ——
+    /// 落库就等于把一次瞬时快照当成长期事实，而读侧会按错误的块边界去取数据。
+    /// </summary>
+    public static BlockMap Changing { get; } = new() { Blocks = [], CdcVersion = 0, Size = 0 };
+
     /// <summary>是否为 <see cref="Missing"/> 单例。</summary>
     public bool IsMissing => ReferenceEquals(this, Missing);
 
     /// <summary>是否为 <see cref="Locked"/> 单例。</summary>
     public bool IsLocked => ReferenceEquals(this, Locked);
+
+    /// <summary>是否为 <see cref="Changing"/> 单例。</summary>
+    public bool IsChanging => ReferenceEquals(this, Changing);
+
+    /// <summary>三种"没拿到可用块表"的形态：都不落库，但原因不同（消失 / 被占用 / 正在变）。</summary>
+    public bool IsUnusable => IsMissing || IsLocked || IsChanging;
 }
 
 /// <summary>
@@ -41,8 +54,10 @@ public sealed class BlockMap
 /// （默认档 4 倍），但 SHA-256 只对每个块算一次。ponytail: 若基准显示扫描成为瓶颈，
 /// 再把 FastCdc 改成可中途暂停的增量状态机，接口不变。
 ///
-/// 文件在读取期间被截断时按已读到的前缀产出 —— 这与"读到一半文件变了"是同一类问题，
-/// 由上层用 mtime/FileId 复核（<c>ChangedDuringRead</c>）后再决定是否重建。
+/// 文件在读取期间被截断或被改写时：**读到的前缀**照常算成块，但 <see cref="BuildAsync"/>
+/// 会在返回前复核大小与 mtime，变了就返回 <see cref="BlockMap.Changing"/>（不落库、下一轮重建）。
+/// 这条判据不是"锦上添花"：`BlockReader` 取块时会按块表里的 hash 复核内容，
+/// 一份"对应的过去瞬间"的块表不会传错数据，但会让每次取块都判 Mismatch —— 失败而不是成功。
 /// </summary>
 public static class BlockMapBuilder
 {
@@ -53,8 +68,14 @@ public static class BlockMapBuilder
 
     /// <summary>
     /// 主路径：按路径读。文件消失 → <see cref="BlockMap.Missing"/>；
-    /// 被独占 → <see cref="BlockMap.Locked"/>；其它 I/O 失败照常抛，由上层按 <see cref="Errors"/> 归类。
-    /// 共享模式含 <c>Delete</c>（I2-01）：读取期间允许对端删除/改名，不制造虚假占用。
+    /// 被独占 → <see cref="BlockMap.Locked"/>；**读的过程中被改了** → <see cref="BlockMap.Changing"/>；
+    /// 其它 I/O 失败照常抛，由上层按 <see cref="Errors"/> 归类。
+    ///
+    /// 共享模式是 <c>ReadWrite | Delete</c>（I2-01），与 <see cref="BlockReader"/> 一致。
+    /// 以前这里只给 <c>Read</c>：另一个进程以写方式打开（日志、正在下载的文件）就会拿到
+    /// <c>ERROR_SHARING_VIOLATION</c>，于是那个文件**永远**被判成 <see cref="Locked"/>、永不入索引。
+    /// 放开写共享之后，"读到一半内容变了"由 <see cref="IsStable"/> 兜住 ——
+    /// 靠**复核**发现变化，而不是靠**拒绝**避免变化。
     ///
     /// ⚠ 这个方法**必须 `await` 到底**再离开 `using`：它以前是"返回一个已完成 ValueTask"，
     /// 于是 `using var handle` 在读取全部发生在同一次调用内时才碰巧安全。读取改成异步之后，
@@ -77,8 +98,24 @@ public static class BlockMapBuilder
                 fullPath,
                 FileMode.Open,
                 FileAccess.Read,
-                FileShare.Read | FileShare.Delete);
-            return await BuildFromHandleAsync(handle, RandomAccess.GetLength(handle), ct).ConfigureAwait(false);
+                FileShare.ReadWrite | FileShare.Delete,
+                FileOptions.Asynchronous);
+
+            // mtime 取在"开句柄之后、读之前"：开句柄这个动作本身不改 mtime，
+            // 但它保证我们比较的是同一个文件对象对应的目录项。
+            var size = RandomAccess.GetLength(handle);
+            var mtime = LastWriteUtc(fullPath);
+
+            var map = await BuildFromHandleAsync(handle, size, ct).ConfigureAwait(false);
+
+            // 读后复核：大小或 mtime 变了 = 这份块表对应的是"过去的某个瞬间"。
+            // 返回 Changing 而不抛：调用方据此**不落库**，下一轮重建即可。
+            if (!IsStable(size, mtime, RandomAccess.GetLength(handle), LastWriteUtc(fullPath)))
+            {
+                return BlockMap.Changing;
+            }
+
+            return map;
         }
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
@@ -86,8 +123,31 @@ public static class BlockMapBuilder
         }
         catch (IOException ex) when ((ex.HResult & 0xFFFF) is 0x20 or 0x21)
         {
-            // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION
+            // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION（对方用了 FileShare.None）
             return BlockMap.Locked;
+        }
+    }
+
+    /// <summary>
+    /// 读前读后是否一致。抽成纯函数是为了能被自检直接钉住 —— 真去构造"读到一半被写"的竞态
+    /// 只能靠睡等，那种用例迟早变成偶发红。
+    ///
+    /// 两个判据缺一不可：**大小**变说明被追加/截断；**mtime** 变说明内容被原地改写
+    /// （日志轮转、编辑器保存都这么干，大小可能一字节都不变）。
+    /// </summary>
+    public static bool IsStable(long sizeBefore, DateTime mtimeBefore, long sizeAfter, DateTime mtimeAfter) =>
+        sizeBefore == sizeAfter && mtimeBefore == mtimeAfter;
+
+    /// <summary>取最后写时间；文件在两次 stat 之间消失 → <see cref="DateTime.MinValue"/>（必然判为不稳定）。</summary>
+    private static DateTime LastWriteUtc(string fullPath)
+    {
+        try
+        {
+            return File.GetLastWriteTimeUtc(fullPath);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return DateTime.MinValue;
         }
     }
 

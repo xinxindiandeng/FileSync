@@ -2,7 +2,7 @@ src/FileSync.Engine/ConflictCommands.cs	5
 src/FileSync.Engine/ConflictCoordinator.cs	5
 src/FileSync.Engine/DeleteExecutor.cs	4
 src/FileSync.Engine/JournalScheduler.cs	1
-src/FileSync.Engine/TransferExecutor.cs	4
+src/FileSync.Engine/TransferExecutor.cs	5
 src/FileSync.Host/ConfigLoader.cs	5
 src/FileSync.Host/DaemonData.cs	13
 src/FileSync.Host/HostSelfTest.cs	10
@@ -17,8 +17,8 @@ src/FileSync.Scanner/FswWatcher.cs	2
 src/FileSync.Scanner/FullScanner.cs	4
 src/FileSync.Scanner/UsnReader.cs	1
 src/FileSync.Scanner/UsnSession.cs	1
-src/FileSync.Storage/AtomicWriter.cs	5
-src/FileSync.Storage/BlockMapBuilder.cs	2
+src/FileSync.Storage/AtomicWriter.cs	6
+src/FileSync.Storage/BlockMapBuilder.cs	3
 src/FileSync.Storage/BlockReader.cs	4
 src/FileSync.Storage/ConflictStore.cs	2
 src/FileSync.Storage/EntryBatchWriter.cs	1

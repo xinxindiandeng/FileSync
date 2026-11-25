@@ -99,12 +99,20 @@ internal static class PeerCommand
                 .ConfigureAwait(false);
 
             var blocked = 0;
+            var unstable = 0;
             var tombstones = 0;
             foreach (var file in snapshot.Files)
             {
                 if (file.Row.Deleted)
                 {
                     tombstones++;
+                    continue;
+                }
+
+                if (file.Map.IsChanging)
+                {
+                    // 日志/下载中的文件：不是错误，只是这一轮不推它的块（对端会看到 Invalid）。
+                    unstable++;
                     continue;
                 }
 
@@ -124,7 +132,7 @@ internal static class PeerCommand
 
             Console.WriteLine(
                 $"快照：文件 {snapshot.Files.Count - tombstones}，目录 {snapshot.Directories.Count}，字节 {snapshot.TotalBytes}，" +
-                $"不可读 {blocked}，墓碑 {tombstones}，耗时 {(DateTimeOffset.Now - started).TotalMilliseconds:F0} ms" +
+                $"不可读 {blocked}，读取期间在变 {unstable}，墓碑 {tombstones}，耗时 {(DateTimeOffset.Now - started).TotalMilliseconds:F0} ms" +
                 $"（块表构建 {progress.Last.Built}，缓存 {progress.Last.Cached}，库内提交 {store.BlockTableCommits} 次）");
 
             using var identity = DeviceIdentity.LoadOrCreate(IdentityPath(request.ConfigPath));
@@ -1114,7 +1122,10 @@ internal static class PeerCommand
 
             // 墓碑既没有块表也不"不可读"：把墓碑标成 Invalid 会让对端按"暂不可提供数据"处理，
             // 于是删除被降级成 DEFER，永远走不到删除那一步。
-            Invalid = !file.Row.Deleted && (file.Map.IsMissing || file.Map.IsLocked),
+            //
+            // Changing（读的过程中被改）也必须算 Invalid：它有 Size 但没有块表，
+            // 不标 Invalid 就等于告诉对端"这个文件是空的"，对端会拉 0 块并提交空文件。
+            Invalid = !file.Row.Deleted && file.Map.IsUnusable,
             BlockSize = file.Row.Deleted ? 0 : (uint)Math.Max(0, file.Map.CdcVersion),
             FileId = file.Row.FsFileId is { Length: FsFileIdCodec.Size } raw ? FsFileIdCodec.Unpack(raw) : 0,
             Deleted = file.Row.Deleted,

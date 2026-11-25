@@ -226,7 +226,21 @@ public sealed class TransferExecutor
         }
 
         var fetched = 0;
-        var writer = await PartWriter.OpenAsync(tempPath, item.Size, ct).ConfigureAwait(false);
+
+        PartWriter writer;
+        try
+        {
+            writer = await PartWriter.OpenAsync(tempPath, item.Size, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // 预分配（B5）把"磁盘写不下"提前到打开临时文件时暴露 —— 这是好事，
+            // 但**必须是单条失败**：ExecuteAsync 的注释承诺"一个被占用的文件不该让 999 个正常文件都传不过去"，
+            // 而那个循环里没有兜底 try。这里把 I/O 异常按 Win32 码归类（磁盘满 / 拒绝访问 / 其它）。
+            TryDelete(tempPath);
+            var code = Errors.FromIo(ex.HResult & 0xFFFF);
+            return Fail(item, 0, BlockFetchStatus.PeerError, $"创建临时文件失败：{Errors.Describe(code)}", path: item.Path);
+        }
         try
         {
             try

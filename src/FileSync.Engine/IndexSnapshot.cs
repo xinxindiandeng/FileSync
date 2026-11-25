@@ -15,12 +15,16 @@ public sealed record SnapshotDir(string Path, EntryRow Row);
 /// 计数是**累计**的，最后一条的 <see cref="FilesDone"/> 一定等于 <see cref="FilesTotal"/>。
 /// 引擎只报数字，怎么节流/写到哪儿由 Host 决定（引擎不碰 Console）。
 /// </summary>
+/// <param name="Unreadable">消失或被独占 —— 是"读不到"，会计入失败表（后者）。</param>
+/// <param name="Unstable">读到了但构建期间文件在变（日志/下载）—— **不是错误**，
+/// 只是这一轮的块表不能落库，下一轮重建。</param>
 public readonly record struct SnapshotProgress(
     int FilesDone,
     int FilesTotal,
     int Built,
     int Cached,
-    int Unreadable);
+    int Unreadable,
+    int Unstable);
 
 /// <summary>
 /// 一个文件夹的索引快照（ENGN-M04 的输入端）：从根条目做 BFS，把 <c>(parent_id, name)</c>
@@ -223,8 +227,9 @@ public sealed class IndexSnapshot
         var built = 0;
         var cached = 0;
         var unreadable = 0;
+        var unstable = 0;
 
-        progress?.Report(new SnapshotProgress(0, total, 0, 0, 0));
+        progress?.Report(new SnapshotProgress(0, total, 0, 0, 0, 0));
 
         for (var start = 0; start < total; start += FilesPerChunk)
         {
@@ -291,8 +296,9 @@ public sealed class IndexSnapshot
                     maps[slot] = map;
 
                     // 只写"真的读到了块"的：把一次临时占用写成"这个文件没有块"，
-                    // 等于让对端以为文件是空的，那一轮就白传了。
-                    if (!map.IsMissing && !map.IsLocked && rows[slot] is { } row)
+                    // 等于让对端以为文件是空的，那一轮就白传了。Changing 同理 ——
+                    // 它对应的是一份已经过期的快照，写进去只会让下一次取块全判 Mismatch。
+                    if (!map.IsUnusable && rows[slot] is { } row)
                     {
                         persist.Add((row.Id, map));
                     }
@@ -315,8 +321,16 @@ public sealed class IndexSnapshot
                 var map = maps[i] ?? BlockMap.Missing;
                 files[start + i] = files[start + i] with { Map = map };
 
-                if (map.IsMissing || map.IsLocked)
+                if (map.IsUnusable)
                 {
+                    if (map.IsChanging)
+                    {
+                        // 文件在构建期间被改了：**不记失败**。日志被追加、下载没结束都是正常现象，
+                        // 把它记成"故障"会让失败表被日常写操作灌满，真正的问题反而找不到。
+                        unstable++;
+                        continue;
+                    }
+
                     unreadable++;
 
                     // 只有"被独占"才记账：这是"文件在、内容读不出"的唯一形态。
@@ -351,7 +365,7 @@ public sealed class IndexSnapshot
                 }
             }
 
-            progress?.Report(new SnapshotProgress(done, total, built, cached, unreadable));
+            progress?.Report(new SnapshotProgress(done, total, built, cached, unreadable, unstable));
         }
     }
 

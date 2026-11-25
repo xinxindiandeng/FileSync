@@ -23,6 +23,15 @@ public static class NeedCalculator
                 $"对端条目自相矛盾：{remote.Path} 已删除但仍有 {remote.Blocks.Length} 个块");
         }
 
+        // 不可读优先于一切，包括"本地没有这条"。顺序写反过一次，后果是**数据丢失**：
+        // 对端把"读不到"的文件标成 Invalid（没有块表），本地又没有同名条目 → 走"整份拉" →
+        // 拉到 0 块 → 提交一个 0 字节文件。对端明明只是暂时读不了，这边却把它变成了空文件。
+        // 所以这一支必须在 local is null 之前（B5 的负向对照就是这么发现的）。
+        if (remote.Unreadable)
+        {
+            return Need.Unreadable;
+        }
+
         // 本地根本没有这条：远端活着就整份拉，远端是墓碑就无事可做。
         if (local is null)
         {
@@ -31,8 +40,7 @@ public static class NeedCalculator
 
         var l = local.Value;
 
-        // 不可读优先，且两侧都要看：对端不可读同样不能当作"它删了"。
-        if (l.Unreadable || remote.Unreadable)
+        if (l.Unreadable)
         {
             return Need.Unreadable;
         }
