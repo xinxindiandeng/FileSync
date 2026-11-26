@@ -1267,6 +1267,7 @@ public sealed class DaemonData : IAsyncDisposable
             : quarantined > 0 ? "error"
             : "idle";
 
+        var policy = AuthorityOf(folder.Id);
         var dto = new FolderDto(
             folder.Id,
             Label(folder),
@@ -1280,10 +1281,234 @@ public sealed class DaemonData : IAsyncDisposable
             stats.TotalBytes,
             stats.TotalBytes,
             0,
-            DateTimeOffset.MinValue);
+            DateTimeOffset.MinValue)
+        {
+            // 权威轴：与文件夹列表同一次装配，避免 UI 为了显示"主端是谁"再发一次请求。
+            Authority = policy.ToConfigString(),
+            Primary = policy.PrimaryText,
+            PrimaryLabel = policy.HasPrimary ? AuthorityText(policy) : string.Empty,
+            PrimaryIsSelf = policy.HasPrimary && policy.Primary.Short == _deviceShort,
+        };
 
         return new FolderLoad(dto, pending, conflicts, new FailureCounts(retryable, quarantined, skipped));
     }
+
+    /// <summary>
+    /// 同步计划：拨号到对端取一份索引，与本地索引逐路径比较，回答
+    /// 「哪个文件最新 / 要推还是拉 / 发往哪台设备」。
+    ///
+    /// **只读索引，不传字节**：看计划永远不该改动磁盘。真正搬数据仍走 <c>--pull</c>
+    /// 那条带冲突裁决与版本库的链路。
+    ///
+    /// 连不上是常态，不是异常 —— 与远端浏览同一约定：<c>Ok=false</c> + 可展示原因。
+    /// </summary>
+    public async ValueTask<SyncPlanDto> PlanAsync(PlanRequestDto request, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
+        var section = FindFolder(request.FolderId);
+        var policy = AuthorityOf(section.Id);
+        var authorityText = AuthorityText(policy);
+
+        // 没指定设备就取第一个已配对：单设备用户只有一个选项，不该被迫先选。
+        var peer = string.IsNullOrWhiteSpace(request.DeviceId)
+            ? _config.Peers.FirstOrDefault()
+            : FindPeer(request.DeviceId);
+
+        if (peer is null)
+        {
+            var reason = _config.Peers.Length == 0
+                ? "还没有配对任何设备（先到「设备」页添加）"
+                : $"设备不存在：{request.DeviceId}";
+            return new SyncPlanDto(false, reason, section.Id, string.Empty,
+                policy.ToConfigString(), authorityText, [], 0, 0, 0);
+        }
+
+        if (!DeviceId.TryParse(peer.DeviceId, out var peerId))
+        {
+            return new SyncPlanDto(false, $"设备 ID 不合法：{peer.DeviceId}", section.Id, string.Empty,
+                policy.ToConfigString(), authorityText, [], 0, 0, 0);
+        }
+
+        var peerLabel = PeerLabel(peer, peerId);
+
+        var (session, connectError) = await RemoteBrowser
+            .OpenAsync(peer, _config, _configPath, ct)
+            .ConfigureAwait(false);
+        if (session is null)
+        {
+            return new SyncPlanDto(false, connectError, section.Id, peerLabel,
+                policy.ToConfigString(), authorityText, [], 0, 0, 0);
+        }
+
+        await using (session)
+        {
+            var remote = new FileEntry[session.Files.Count];
+            for (var i = 0; i < remote.Length; i++)
+            {
+                remote[i] = session.Files[i].Entry;
+            }
+
+            IndexSnapshot local;
+            await _dbGate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                var row = await _folders.GetAsync(section.Id, ct).ConfigureAwait(false)
+                          ?? throw new IpcFaultException("FS-4004", $"文件夹尚未建库：{section.Id}（先跑一次扫描）");
+
+                // 带墓碑：不然"我删了、它还在"会被算成"本地缺失"，方向直接反过来。
+                local = await IndexSnapshot
+                    .BuildAsync(_store, row, provider: null, ct, includeTombstones: true)
+                    .ConfigureAwait(false);
+            }
+            finally
+            {
+                _dbGate.Release();
+            }
+
+            var plan = SyncPlanner.Build(
+                section.Id,
+                PeerCommand.BuildLocalView(local),
+                remote,
+                policy,
+                new DeviceId(_deviceShort, 0, 0, 0),
+                peerId,
+                peerLabel);
+
+            var rows = new PlanRowDto[plan.Rows.Count];
+            for (var i = 0; i < rows.Length; i++)
+            {
+                var row = plan.Rows[i];
+                rows[i] = new PlanRowDto(
+                    row.Path,
+                    row.Relation.ToString(),
+                    row.Action.ToString(),
+                    row.Winner.ToString(),
+                    row.LocalMtimeUtc > 0 ? FromTicks(row.LocalMtimeUtc) : null,
+                    row.RemoteMtimeUtc > 0 ? FromTicks(row.RemoteMtimeUtc) : null,
+                    row.LocalVersion,
+                    row.RemoteVersion,
+                    row.DirectionText,
+                    row.Reason);
+            }
+
+            return new SyncPlanDto(
+                true,
+                null,
+                section.Id,
+                plan.PeerLabel,
+                policy.ToConfigString(),
+                authorityText,
+                rows,
+                plan.Conflicts,
+                plan.Pushes,
+                plan.Pulls);
+        }
+    }
+
+    /// <summary>
+    /// 设置权威策略并落盘。校验与 <see cref="ConfigLoader.Normalize"/> 同一套规则 ——
+    /// 主端只能指向本机或已配对设备，否则等于写入一个"永远判冲突"的值，
+    /// 而用户会以为保护已经生效。
+    /// </summary>
+    public async ValueTask<CommandResultDto> SetAuthorityAsync(AuthoritySetDto request, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
+        var section = FindFolder(request.FolderId);
+        var mode = request.Mode?.Trim() ?? string.Empty;
+        var primary = request.Primary?.Trim() ?? string.Empty;
+
+        // UI 拿不到本机 id（它是 daemon 的身份，刻意不在契约里），允许传 "self" 代指本机。
+        // 只在这一个入口做转换：配置文件里写 "self" 仍然判错，避免出现"配置里有个魔法字符串"。
+        if (string.Equals(primary, "self", StringComparison.OrdinalIgnoreCase))
+        {
+            primary = _deviceShort.ToString("x16");
+        }
+
+        if (!Authority.Parse(mode, primary, out var policy))
+        {
+            return new CommandResultDto(
+                false,
+                $"非法的权威模式：{mode}（可选 peer / primary / mirror / backup）");
+        }
+
+        if (policy.Mode == AuthorityMode.Primary && !policy.HasPrimary)
+        {
+            return new CommandResultDto(false, "primary 模式必须指定主端设备");
+        }
+
+        if (policy.HasPrimary && !IsKnownDevice(policy.Primary.Short))
+        {
+            return new CommandResultDto(false, $"主端 {policy.PrimaryText} 既不是本机也不是已配对设备");
+        }
+
+        // out/in 参数不能被 lambda 捕获（CS1628），先在 lambda 外落到局部值。
+        var modeText = policy.ToConfigString();
+        var primaryText = policy.PrimaryText;
+
+        await UpdateConfigAsync(
+            cfg => cfg with
+            {
+                Folders = cfg.Folders
+                    .Select(f => string.Equals(f.Id, section.Id, StringComparison.OrdinalIgnoreCase)
+                        ? f with { Authority = modeText, Primary = primaryText }
+                        : f)
+                    .ToArray(),
+            },
+            ct).ConfigureAwait(false);
+
+        AddEvent("info", section.Label, $"权威模式已改为 {policy.ToConfigString()}（{AuthorityText(policy)}）");
+        return new CommandResultDto(true, "已更新");
+    }
+
+    /// <summary>
+    /// 从配置读某个同步根的权威策略。<see cref="FolderLoad"/> 与 <see cref="PlanAsync"/> 共用这一份取值：
+    /// 各算一遍迟早出现"文件夹页显示主端 X、计划页按无主判"。
+    /// </summary>
+    private AuthorityPolicy AuthorityOf(string folderId)
+    {
+        if (_config.Folders.FirstOrDefault(f => string.Equals(f.Id, folderId, StringComparison.OrdinalIgnoreCase)) is not { } section)
+        {
+            return AuthorityPolicy.Peer;
+        }
+
+        return Authority.Parse(section.Authority, section.Primary, out var policy) ? policy : AuthorityPolicy.Peer;
+    }
+
+    /// <summary>权威策略的可读描述："无主（对等）" / "客厅 NAS" / "本机"。</summary>
+    private string AuthorityText(in AuthorityPolicy policy)
+    {
+        if (policy.Mode == AuthorityMode.Peer)
+        {
+            return "无主（对等）";
+        }
+
+        if (!policy.HasPrimary)
+        {
+            return "主端未指定";
+        }
+
+        if (policy.Primary.Short == _deviceShort)
+        {
+            return "本机";
+        }
+
+        // in 参数不能被 lambda 捕获（CS1628）；先落到局部值。
+        var primaryShort = policy.Primary.Short;
+        var name = _config.Peers
+            .FirstOrDefault(p => Authority.TryParseDevice(p.DeviceId, out var id) && id.Short == primaryShort)
+            ?.Name;
+
+        return string.IsNullOrWhiteSpace(name) ? policy.PrimaryText : name;
+    }
+
+    private bool IsKnownDevice(ulong shortId) =>
+        shortId == _deviceShort
+        || _config.Peers.Any(p => Authority.TryParseDevice(p.DeviceId, out var id) && id.Short == shortId);
+
+    private static string PeerLabel(PeerSection peer, DeviceId id) =>
+        string.IsNullOrWhiteSpace(peer.Name) ? id.Short.ToString("x16") : peer.Name;
 
     private async ValueTask SetPausedAsync(string id, bool paused, CancellationToken ct)
     {

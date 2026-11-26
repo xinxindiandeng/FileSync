@@ -274,6 +274,14 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
                     return D(await data.RescanAsync(FolderRef(request).Id, ct).ConfigureAwait(false),
                         IpcJsonContext.Default.CommandResultDto);
 
+                case IpcProtocol.Methods.FoldersSetAuthority:
+                {
+                    var body = Read(request, IpcJsonContext.Default.AuthoritySetDto)
+                               ?? throw new IpcFaultException("FS-5001", "参数缺失");
+                    return D(await data.SetAuthorityAsync(body, ct).ConfigureAwait(false),
+                        IpcJsonContext.Default.CommandResultDto);
+                }
+
                 case IpcProtocol.Methods.FilesList:
                     return D(await data.FilesAsync(FolderRef(request).Id, ct).ConfigureAwait(false),
                         IpcJsonContext.Default.FileListResultDto);
@@ -308,6 +316,14 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
                                ?? throw new IpcFaultException("FS-5001", "参数缺失");
                     return D(await data.RemotePreviewAsync(body, ct).ConfigureAwait(false),
                         IpcJsonContext.Default.FilePreviewDto);
+                }
+
+                case IpcProtocol.Methods.SyncPlan:
+                {
+                    var body = Read(request, IpcJsonContext.Default.PlanRequestDto)
+                               ?? throw new IpcFaultException("FS-5001", "参数缺失");
+                    return D(await data.PlanAsync(body, ct).ConfigureAwait(false),
+                        IpcJsonContext.Default.SyncPlanDto);
                 }
 
                 case IpcProtocol.Methods.ConflictsList:

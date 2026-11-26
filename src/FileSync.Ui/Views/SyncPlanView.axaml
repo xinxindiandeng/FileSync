@@ -1,0 +1,183 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:vm="using:FileSync.Ui.Core.ViewModels"
+             xmlns:ipc="using:FileSync.Ipc"
+             mc:Ignorable="d"
+             d:DesignWidth="948" d:DesignHeight="640"
+             x:Class="FileSync.Ui.Views.SyncPlanView"
+             x:DataType="vm:SyncPlanViewModel">
+
+    <!--
+        三块从上到下：选文件夹/设备 → 设主从 → 看计划。
+        自上而下的顺序就是用户的心智顺序：先确定"看哪个目录、连哪台"，
+        再决定"谁说了算"，最后才读结论。把权威设置塞进表格上方而不是设置页，
+        是因为它直接改变同一屏里的结论 —— 放在别处，用户改完看不到效果。
+    -->
+    <Grid RowDefinitions="Auto,Auto,Auto,*" RowSpacing="12">
+
+        <!-- 选择器 -->
+        <StackPanel Classes="toolbar">
+            <ComboBox ItemsSource="{Binding Folders}"
+                      SelectedItem="{Binding SelectedFolder, Mode=TwoWay}"
+                      MinWidth="{DynamicResource FieldWidth}"
+                      PlaceholderText="选择同步文件夹">
+                <ComboBox.ItemTemplate>
+                    <DataTemplate x:DataType="ipc:FolderDto">
+                        <TextBlock Text="{Binding Name}" />
+                    </DataTemplate>
+                </ComboBox.ItemTemplate>
+            </ComboBox>
+
+            <ComboBox ItemsSource="{Binding Peers}"
+                      SelectedItem="{Binding SelectedPeer, Mode=TwoWay}"
+                      MinWidth="{DynamicResource FieldWidth}"
+                      PlaceholderText="选择设备">
+                <ComboBox.ItemTemplate>
+                    <DataTemplate x:DataType="ipc:PeerDto">
+                        <TextBlock Text="{Binding Name}" />
+                    </DataTemplate>
+                </ComboBox.ItemTemplate>
+            </ComboBox>
+
+            <Button Content="刷新计划" Classes="ghost" Command="{Binding ReloadCommand}" />
+            <TextBlock Text="正在连接对端…" Classes="micro" VerticalAlignment="Center"
+                       IsVisible="{Binding IsLoading}" />
+        </StackPanel>
+
+        <!-- 主从设置 -->
+        <Border Grid.Row="1" Classes="card">
+            <StackPanel Spacing="8">
+                <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Text="主从与裁决" Classes="h3" VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="1" Text="{Binding AuthoritySummary}" Classes="chip"
+                               VerticalAlignment="Center" />
+                </Grid>
+
+                <Grid ColumnDefinitions="Auto,*,Auto,*,Auto" ColumnSpacing="8">
+                    <TextBlock Text="权威模式" Classes="muted" VerticalAlignment="Center" />
+                    <ComboBox Grid.Column="1" ItemsSource="{Binding AuthorityOptions}"
+                              SelectedItem="{Binding SelectedMode, Mode=TwoWay}">
+                        <ComboBox.ItemTemplate>
+                            <DataTemplate x:DataType="vm:AuthorityChoice">
+                                <TextBlock Text="{Binding Label}" />
+                            </DataTemplate>
+                        </ComboBox.ItemTemplate>
+                    </ComboBox>
+
+                    <TextBlock Grid.Column="2" Text="主端" Classes="muted" VerticalAlignment="Center"
+                               IsVisible="{Binding NeedsPrimary}" />
+                    <ComboBox Grid.Column="3" ItemsSource="{Binding PrimaryOptions}"
+                              SelectedItem="{Binding SelectedPrimary, Mode=TwoWay}"
+                              IsVisible="{Binding NeedsPrimary}">
+                        <ComboBox.ItemTemplate>
+                            <DataTemplate x:DataType="vm:PrimaryChoice">
+                                <TextBlock Text="{Binding Label}" />
+                            </DataTemplate>
+                        </ComboBox.ItemTemplate>
+                    </ComboBox>
+
+                    <Button Grid.Column="4" Content="应用" Classes="primary"
+                            Command="{Binding ApplyAuthorityCommand}" />
+                </Grid>
+
+                <!--
+                    这句必须一直在：用户最自然的误解是"设了主端就等于主端永远赢"。
+                    实际主端只在两边同时改（并发）时说话；因果上更新的一方仍然胜出。
+                    把它写在这里而不是藏进帮助文档，因为误解的代价是数据丢失。
+                -->
+                <TextBlock Text="{Binding ModeHint}" Classes="micro" TextWrapping="Wrap" />
+                <!--
+                    这句用 muted 而不是 micro：它是"主端不等于永远赢"的警告，丢掉的后果是数据被静默覆盖。
+                    micro（TextSubtleBrush）在浅色下只有 2.5:1、深色下 4.2:1，低于 WCAG AA 的 4.5:1，
+                    拿它写警示语等于把警示藏起来。
+                -->
+                <TextBlock Classes="muted" TextWrapping="Wrap"
+                           Text="主端只在“双方同时修改”时决定谁保留原名；若一方在因果上更新（对方改完之后又改过），仍以更新的版本为准 —— 否则从端离线期间的修改会被静默丢弃。" />
+            </StackPanel>
+        </Border>
+
+        <!-- 状态与统计 -->
+        <StackPanel Grid.Row="2" Spacing="8">
+            <TextBlock Text="{Binding StatusText}" Classes="micro" IsVisible="{Binding HasStatus}" />
+            <TextBlock Text="{Binding ErrorText}" Classes="micro" IsVisible="{Binding HasError}"
+                       TextWrapping="Wrap" />
+        </StackPanel>
+
+        <!-- 计划表 -->
+        <Border Grid.Row="3" Classes="card flush" IsVisible="{Binding ShowTable}">
+            <Grid RowDefinitions="Auto,*">
+                <Border Classes="tablehead">
+                    <Grid ColumnDefinitions="1.4*,86,86,86,60,104,2.5*">
+                        <TextBlock Text="文件" Classes="label" />
+                        <TextBlock Grid.Column="1" Text="本地修改" Classes="label" />
+                        <TextBlock Grid.Column="2" Text="远端修改" Classes="label" />
+                        <TextBlock Grid.Column="3" Text="谁更新" Classes="label" />
+                        <TextBlock Grid.Column="4" Text="动作" Classes="label" />
+                        <TextBlock Grid.Column="5" Text="方向" Classes="label" />
+                        <TextBlock Grid.Column="6" Text="依据" Classes="label" />
+                    </Grid>
+                </Border>
+
+                <ScrollViewer Grid.Row="1">
+                    <ItemsControl ItemsSource="{Binding Rows}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="vm:PlanRowViewModel">
+                                <Border Classes="tablerow">
+                                    <Grid ColumnDefinitions="1.4*,86,86,86,60,104,2.5*">
+                                        <TextBlock Text="{Binding Path}" TextTrimming="CharacterEllipsis"
+                                                   ToolTip.Tip="{Binding Path}" VerticalAlignment="Center" />
+
+                                        <TextBlock Grid.Column="1" Text="{Binding LocalTime}" Classes="muted"
+                                                   VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="2" Text="{Binding RemoteTime}" Classes="muted"
+                                                   VerticalAlignment="Center" />
+
+                                        <TextBlock Grid.Column="3" Text="{Binding Verdict}"
+                                                   VerticalAlignment="Center" />
+
+                                        <StackPanel Grid.Column="4" Orientation="Horizontal" Spacing="4"
+                                                    VerticalAlignment="Center">
+                                            <!--
+                                                四种状态四色：传输(强调色) / 冲突(警示) / 删除(危险) / 不动(灰)。
+                                                "推"和"拉"同色是有意的 —— 二者都会搬数据，区别只写在方向列里。
+                                            -->
+                                            <Ellipse Classes="dot" Classes.accent="{Binding IsTransfer}"
+                                                     Classes.warn="{Binding IsConflict}"
+                                                     Classes.err="{Binding IsDelete}" />
+                                            <TextBlock Text="{Binding ActionText}" Classes="micro"
+                                                       VerticalAlignment="Center" />
+                                        </StackPanel>
+
+                                        <TextBlock Grid.Column="5" Text="{Binding Direction}" Classes="micro"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   ToolTip.Tip="{Binding Direction}"
+                                                   VerticalAlignment="Center" />
+
+                                        <TextBlock Grid.Column="6" Text="{Binding Reason}" Classes="muted"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   ToolTip.Tip="{Binding Reason}"
+                                                   VerticalAlignment="Center" />
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </ScrollViewer>
+            </Grid>
+        </Border>
+
+        <!-- 空态。用两句话分开"没数据"与"没文件夹"，因为处置完全不同。 -->
+        <StackPanel Grid.Row="3" VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="8"
+                    IsVisible="{Binding IsEmpty}">
+            <TextBlock Text="两侧没有需要同步的条目" Classes="h3" HorizontalAlignment="Center" />
+            <TextBlock Text="本地与所选设备的版本已经一致。新增或修改文件后会出现在这里。" Classes="muted"
+                       HorizontalAlignment="Center" />
+        </StackPanel>
+
+        <TextBlock Grid.Row="3" Text="先选一个同步文件夹，再选一台设备。" Classes="muted"
+                   VerticalAlignment="Center" HorizontalAlignment="Center"
+                   IsVisible="{Binding !HasFolder}" />
+    </Grid>
+</UserControl>

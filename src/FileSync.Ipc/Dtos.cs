@@ -33,7 +33,28 @@ public sealed record FolderDto(
     long TotalBytes,
     long DoneBytes,
     long BytesPerSec,
-    DateTimeOffset LastSyncedAt);
+    DateTimeOffset LastSyncedAt)
+{
+    /// <summary>
+    /// 权威轴（与 <c>Mode</c> 的方向轴分开）：<c>peer</c> / <c>primary</c> /
+    /// <c>mirror</c> / <c>backup</c>。用 init 而不是位置参数，是为了让既有构造点
+    /// 不必为一个"老配置默认为 peer"的字段全员改签名。
+    /// </summary>
+    public string Authority { get; init; } = "peer";
+
+    /// <summary>主端设备 id（16 位十六进制短 id）；无主端时为空。</summary>
+    public string Primary { get; init; } = string.Empty;
+
+    /// <summary>主端的可读名字（找不到对应设备时为空，UI 退回显示短 id）。</summary>
+    public string PrimaryLabel { get; init; } = string.Empty;
+
+    /// <summary>
+    /// 主端是否就是本机。单独给一个布尔值而不是让 UI 比 <c>Primary</c> 与自己的 id：
+    /// UI 根本拿不到本机 id（它是 daemon 的身份，不在契约里），
+    /// 让它去比会迫使 UI 从别处猜一个"我"。
+    /// </summary>
+    public bool PrimaryIsSelf { get; init; }
+}
 
 /// <summary>文件夹详情页头部的失败统计。</summary>
 public sealed record FolderDetailDto(
@@ -220,3 +241,51 @@ public sealed record SettingsPatchDto(
     string? IndexPath,
     string? LogLevel,
     int? ConcurrentConnections);
+
+/// <summary>
+/// 同步计划请求。<c>DeviceId</c> 为空时取第一个已配对设备 ——
+/// "看计划"是高频动作，不该强制用户先选设备（单设备用户永远只有一个选项）。
+/// </summary>
+public sealed record PlanRequestDto(string FolderId, string? DeviceId);
+
+/// <summary>
+/// 计划里的一行。枚举以**字符串**下发（<c>Push</c> / <c>Conflict</c> …），
+/// 中文由 UI 映射：契约里放本地化文本，换语言时会让历史日志与旧界面互相看不懂。
+///
+/// <c>LocalModifiedAt</c>/<c>RemoteModifiedAt</c> 为 null 表示该侧没有这条（不是"1970 年"）。
+/// <c>LocalVersion</c>/<c>RemoteVersion</c> 是**各自设备**的写入次数，只用于展示，
+/// **不可用来比较谁更新**（两者互不包含时就是并发）。
+/// </summary>
+public sealed record PlanRowDto(
+    string Path,
+    string Relation,
+    string Action,
+    string Winner,
+    DateTimeOffset? LocalModifiedAt,
+    DateTimeOffset? RemoteModifiedAt,
+    ulong LocalVersion,
+    ulong RemoteVersion,
+    string Direction,
+    string Reason);
+
+/// <summary>
+/// 一份计划。<c>Ok=false</c> 时 <c>Error</c> 是可直接展示的原因（连不上/没配对），
+/// 与远端浏览同一约定：连不上是常态，不是异常。
+/// </summary>
+public sealed record SyncPlanDto(
+    bool Ok,
+    string? Error,
+    string FolderId,
+    string Peer,
+    string Authority,
+    string AuthorityText,
+    PlanRowDto[] Rows,
+    int Conflicts,
+    int Pushes,
+    int Pulls);
+
+/// <summary>
+/// 设置权威策略。<c>Mode</c> 取 <c>peer</c>/<c>primary</c>/<c>mirror</c>/<c>backup</c>；
+/// <c>Primary</c> 只在非 <c>peer</c> 时有意义（<c>peer</c> 带主端会被配置层判错）。
+/// </summary>
+public sealed record AuthoritySetDto(string FolderId, string Mode, string? Primary);

@@ -79,6 +79,21 @@ public sealed record FolderSection
     /// <summary>sendReceive / sendOnly / receiveOnly。默认双向。</summary>
     public string Mode { get; init; } = "sendReceive";
 
+    /// <summary>
+    /// 权威轴（ADR-023：与 <see cref="Mode"/> 的方向轴**分开**，不合并）：
+    /// <c>peer</c> / <c>primary</c> / <c>mirror</c> / <c>backup</c>。默认 <c>peer</c>（无主）。
+    ///
+    /// 它只回答"两边同时改了同一路径时谁赢"，不回答"能不能收/发"（那是 <see cref="Mode"/>）。
+    /// 合成一个键会让 <c>mirror</c> 还得再说一遍主端是谁，配置立刻出现自相矛盾的组合。
+    /// </summary>
+    public string Authority { get; init; } = "peer";
+
+    /// <summary>
+    /// 主端设备 id（16 位十六进制短 id，或 Base32 全 id）。
+    /// 仅 <c>primary</c>/<c>mirror</c>/<c>backup</c> 有意义；<c>peer</c> 下必须留空。
+    /// </summary>
+    public string Primary { get; init; } = string.Empty;
+
     /// <summary>暂停只影响调度，不删索引（暂停不该让数据看起来"没了"）。</summary>
     public bool Paused { get; init; }
 }

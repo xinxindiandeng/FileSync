@@ -469,6 +469,47 @@ var tieMirror = ConflictResolver.Resolve(tieRemote, tieLocal);
 Check("完全平局镜像仍一致",
     !tieMirror.ALocalKeepsName && tieMirror.ConflictFileName == tieDecision.ConflictFileName);
 
+// ── 主端只在并发时说话 ──────────────────────────────────────────────────────
+// 这几条是负向对照逼出来的：原来 ConflictResolver 加了 authority 参数却一条用例都没有，
+// 注入"主端恒失效"时整套测试全绿 —— 那等于功能没被守住。
+var primaryLocal = new AuthorityPolicy(AuthorityMode.Primary, new DeviceId(0x10, 0, 0, 0));
+var primaryRemote = new AuthorityPolicy(AuthorityMode.Primary, new DeviceId(0x20, 0, 0, 0));
+var primaryThird = new AuthorityPolicy(AuthorityMode.Primary, new DeviceId(0x99, 0, 0, 0));
+
+// sideLocal 的 mtime 更小：纯按 mtime 判，胜方是远端。主端是本地时必须反过来。
+Check("主端胜：主端 mtime 更小时仍保留原名",
+    ConflictResolver.Resolve(sideLocal, sideRemote, primaryLocal).ALocalKeepsName);
+
+Check("主端胜：主端在第二个参数时它也保留原名",
+    !ConflictResolver.Resolve(sideRemote, sideLocal, primaryLocal).ALocalKeepsName);
+
+Check("主端是远端时按主端判（与 mtime 同向）",
+    !ConflictResolver.Resolve(sideLocal, sideRemote, primaryRemote).ALocalKeepsName);
+
+// 反向构造：让本地 mtime 更大（纯按 mtime 本地胜），主端是远端 —— 主端必须压过 mtime。
+// 没有这一条，"主端是远端"的用例与 mtime 判定同向，注入主端失效也照样绿。
+var mtimeLocalWin = new ConflictSide(
+    new FileVersion(vectorA, epochTicks + TimeSpan.TicksPerHour), 0x10, true, "r.txt");
+var mtimeRemoteLose = new ConflictSide(new FileVersion(vectorB, epochTicks), 0x20, false, "r.txt");
+Check("主端是远端时压过 mtime（远端更旧仍保留原名）",
+    !ConflictResolver.Resolve(mtimeLocalWin, mtimeRemoteLose, primaryRemote).ALocalKeepsName);
+
+// 主端既不在 a 也不在 b（它是第三台设备）：不能猜，退回常规裁决。
+Check("主端不在两侧时退回 mtime",
+    !ConflictResolver.Resolve(sideLocal, sideRemote, primaryThird).ALocalKeepsName);
+
+// peer 表示"无主"：即使配了 Primary 也不该生效（配置层会判错，内核也不能悄悄用）。
+Check("peer 模式忽略主端字段",
+    !ConflictResolver.Resolve(
+        sideLocal, sideRemote, new AuthorityPolicy(AuthorityMode.Peer, new DeviceId(0x10, 0, 0, 0)))
+        .ALocalKeepsName);
+
+var primaryForward = ConflictResolver.Resolve(sideLocal, sideRemote, primaryLocal);
+var primaryBackward = ConflictResolver.Resolve(sideRemote, sideLocal, primaryLocal);
+Check("主端场景仍对称（保名方取反、冲突名相同）",
+    primaryForward.ALocalKeepsName != primaryBackward.ALocalKeepsName
+    && primaryForward.ConflictFileName == primaryBackward.ConflictFileName);
+
 var equalA = new ConflictSide(new FileVersion(vectorA, 1), 1, true, "a");
 var equalB = new ConflictSide(new FileVersion(vectorA, 2), 2, false, "a");
 Throws<InvalidOperationException>("版本相等时抛异常", () => ConflictResolver.Resolve(equalA, equalB));

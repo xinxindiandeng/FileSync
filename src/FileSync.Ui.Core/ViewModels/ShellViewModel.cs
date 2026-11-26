@@ -32,6 +32,7 @@ public sealed class ShellViewModel : ObservableObject, IAsyncDisposable
         Overview = new OverviewViewModel(Client);
         Folders = new FoldersViewModel(Client);
         Files = new FilesViewModel(Client);
+        SyncPlan = new SyncPlanViewModel(Client);
         Conflicts = new ConflictsViewModel(Client);
         Peers = new PeersViewModel(Client);
         Activity = new ActivityViewModel(Client);
@@ -42,6 +43,7 @@ public sealed class ShellViewModel : ObservableObject, IAsyncDisposable
             (PageViewModel)Overview,
             Folders,
             Files,
+            SyncPlan,
             Conflicts,
             Peers,
             Activity,
@@ -71,6 +73,7 @@ public sealed class ShellViewModel : ObservableObject, IAsyncDisposable
     public OverviewViewModel Overview { get; }
     public FoldersViewModel Folders { get; }
     public FilesViewModel Files { get; }
+    public SyncPlanViewModel SyncPlan { get; }
     public ConflictsViewModel Conflicts { get; }
     public PeersViewModel Peers { get; }
     public ActivityViewModel Activity { get; }
@@ -96,6 +99,7 @@ public sealed class ShellViewModel : ObservableObject, IAsyncDisposable
             OnPropertyChanged(nameof(IsOverviewActive));
             OnPropertyChanged(nameof(IsFoldersActive));
             OnPropertyChanged(nameof(IsFilesActive));
+            OnPropertyChanged(nameof(IsSyncPlanActive));
             OnPropertyChanged(nameof(IsConflictsActive));
             OnPropertyChanged(nameof(IsPeersActive));
             OnPropertyChanged(nameof(IsActivityActive));
@@ -111,6 +115,7 @@ public sealed class ShellViewModel : ObservableObject, IAsyncDisposable
     public bool IsOverviewActive => CurrentPageKey == "overview";
     public bool IsFoldersActive => CurrentPageKey == "folders";
     public bool IsFilesActive => CurrentPageKey == "files";
+    public bool IsSyncPlanActive => CurrentPageKey == "plan";
     public bool IsConflictsActive => CurrentPageKey == "conflicts";
     public bool IsPeersActive => CurrentPageKey == "peers";
     public bool IsActivityActive => CurrentPageKey == "activity";

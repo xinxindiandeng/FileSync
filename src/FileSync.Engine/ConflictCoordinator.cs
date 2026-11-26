@@ -51,7 +51,8 @@ public sealed record ConflictOptions(
     string Root,
     ulong DeviceShort,
     VersionStrategy? Strategy = null,
-    TimeProvider? Clock = null)
+    TimeProvider? Clock = null,
+    AuthorityPolicy Policy = default)
 {
     public VersionStrategy EffectiveStrategy => Strategy ?? VersionStrategy.Staggered;
 }
@@ -102,7 +103,7 @@ public sealed class ConflictCoordinator
         ConflictSide remote,
         CancellationToken ct)
     {
-        var decision = ConflictResolver.Resolve(local, remote);
+        var decision = ConflictResolver.Resolve(local, remote, _options.Policy);
         var normalized = Normalize(relativePath);
         if (normalized is null)
         {

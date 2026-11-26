@@ -443,6 +443,9 @@
         <Setter Property="Fill" Value="{DynamicResource TextSubtleBrush}" />
         <Setter Property="VerticalAlignment" Value="Center" />
     </Style>
+    <Style Selector="Ellipse.dot.accent">
+        <Setter Property="Fill" Value="{DynamicResource PrimaryBrush}" />
+    </Style>
     <Style Selector="Ellipse.dot.ok">
         <Setter Property="Fill" Value="{DynamicResource StateOkBrush}" />
     </Style>

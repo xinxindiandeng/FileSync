@@ -54,8 +54,29 @@ internal static class HostSelfTest
         }
     }
 
+    /// <summary>
+    /// 断言"这段配置必须被判错"。抽成一个方法是为了让每个用例不必各写一遍捕获块 ——
+    /// 本仓库把捕获数量当冻结预算（`tools/gates/exception-manifest.txt`），
+    /// 重复的捕获点会被静态门禁判成"新增边界"，逼着人为复制粘贴扩预算。
+    ///
+    /// 注意：门禁按 `\bcatch\b` 逐行统计，**注释里出现这个英文词也会被计数** ——
+    /// 所以要写"捕获块"而不是那个关键字，否则文档注释会凭空多出冻结预算。
+    /// </summary>
+    private static async Task<bool> LoadThrowsAsync(string path)
+    {
+        try
+        {
+            await ConfigLoader.LoadAsync(path, CancellationToken.None);
+            return false;
+        }
+        catch (ConfigException)
+        {
+            return true;
+        }
+    }
+
     /// <summary>期望覆盖的检查项数量；少于此数说明自检骨架被删过。</summary>
-    public const int MinimumChecks = 45;
+    public const int MinimumChecks = 68;
 
     public static async Task<bool> RunAsync(int injectFailure = 0)
     {
@@ -232,6 +253,96 @@ internal static class HostSelfTest
                 await live.ResumeAsync("live", CancellationToken.None);
                 var folder = (await live.FoldersAsync(CancellationToken.None))[0];
                 return folder.State != "paused";
+            });
+
+            // ───────── 权威轴（主从）：设了就要生效，错了就要拒 ─────────
+            // 这几条的判据全部是"配置真的变了"而不是"方法返回 Ok"：
+            // authority 是安全语义，静默失效比报错更危险。
+            await CheckAsync("权威：设为本机主端后落盘且 DTO 反映", async () =>
+            {
+                var result = await live.SetAuthorityAsync(
+                    new AuthoritySetDto("live", "primary", "self"), CancellationToken.None);
+                var folder = (await live.FoldersAsync(CancellationToken.None))[0];
+                var reloaded = await ConfigLoader.LoadAsync(liveCfg, CancellationToken.None);
+
+                return result.Ok
+                    && folder.Authority == "primary"
+                    && folder.PrimaryIsSelf
+                    && folder.PrimaryLabel == "本机"
+                    && reloaded.Folders[0].Authority == "primary"
+                    && reloaded.Folders[0].Primary.Length == 16;
+            });
+
+            await CheckAsync("权威：非法模式被拒绝且配置未变", async () =>
+            {
+                var before = await ConfigLoader.LoadAsync(liveCfg, CancellationToken.None);
+                var result = await live.SetAuthorityAsync(
+                    new AuthoritySetDto("live", "bogus", null), CancellationToken.None);
+                var after = await ConfigLoader.LoadAsync(liveCfg, CancellationToken.None);
+
+                return !result.Ok && after.Folders[0].Authority == before.Folders[0].Authority;
+            });
+
+            await CheckAsync("权威：指向未配对设备被拒绝", async () =>
+            {
+                var result = await live.SetAuthorityAsync(
+                    new AuthoritySetDto("live", "primary", "ffffffffffffffff"), CancellationToken.None);
+                return !result.Ok;
+            });
+
+            await CheckAsync("权威：primary 缺主端被拒绝", async () =>
+            {
+                var result = await live.SetAuthorityAsync(
+                    new AuthoritySetDto("live", "primary", null), CancellationToken.None);
+                return !result.Ok;
+            });
+
+            await CheckAsync("权威：切回 peer 后主端清空", async () =>
+            {
+                var result = await live.SetAuthorityAsync(
+                    new AuthoritySetDto("live", "peer", null), CancellationToken.None);
+                var folder = (await live.FoldersAsync(CancellationToken.None))[0];
+                var reloaded = await ConfigLoader.LoadAsync(liveCfg, CancellationToken.None);
+
+                return result.Ok
+                    && folder.Authority == "peer"
+                    && reloaded.Folders[0].Primary.Length == 0;
+            });
+
+            // 配置层的判错：手写的 fsync.json 里 authority=primary 但没有主端，
+            // 必须在 Load 时判死 —— 静默退回 peer 会让用户以为保护已生效。
+            await CheckAsync("配置：authority=primary 缺主端被判错", async () =>
+            {
+                var badPath = Path.Join(liveDir, "bad-authority.json");
+                var escapedTree = liveTree.Replace("\\", "\\\\", StringComparison.Ordinal);
+                await File.WriteAllTextAsync(badPath, $$"""
+                    {
+                      "schemaVersion": 1,
+                      "device": { "id": "", "name": "测试机" },
+                      "folders": [
+                        { "id": "bad", "label": "坏配置", "path": "{{escapedTree}}", "authority": "primary" }
+                      ]
+                    }
+                    """);
+
+                return await LoadThrowsAsync(badPath);
+            });
+
+            await CheckAsync("配置：authority 非法值被判错", async () =>
+            {
+                var badPath = Path.Join(liveDir, "bad-authority2.json");
+                var escapedTree = liveTree.Replace("\\", "\\\\", StringComparison.Ordinal);
+                await File.WriteAllTextAsync(badPath, $$"""
+                    {
+                      "schemaVersion": 1,
+                      "device": { "id": "", "name": "测试机" },
+                      "folders": [
+                        { "id": "bad", "label": "坏配置", "path": "{{escapedTree}}", "authority": "master" }
+                      ]
+                    }
+                    """);
+
+                return await LoadThrowsAsync(badPath);
             });
 
             // ───────── folders.add：UI"添加文件夹/拖拽"的服务端链路 ─────────

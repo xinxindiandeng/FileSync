@@ -265,6 +265,60 @@ SeedTree(filesVm);
 Shot(new Window { Width = 1000, Height = 680, Content = new FilesView { DataContext = filesVm } },
     "page-files-light-blue");
 
+// ── 同步计划：计划来自真实拨号，离屏环境没有对端 ────────────────────────────
+// 所以直接灌一份结果，验证的是**布局与取值类型**（Grid 星号列、时间格式化、
+// 枚举名到中文的映射），不验证"连得上对端"—— 那由集成测试守。
+var planNow = DateTimeOffset.Now;
+shell.SyncPlan.ApplyPlanForTests(new SyncPlanDto(
+    Ok: true,
+    Error: null,
+    FolderId: "work",
+    Peer: "家用笔记本",
+    Authority: "primary",
+    AuthorityText: "本机",
+    Rows:
+    [
+        new PlanRowDto(@"docs\季度报告.docx", "Concurrent", "Conflict", "Local",
+            planNow.AddMinutes(-12), planNow.AddMinutes(-39), 4, 3,
+            "⇄ 家用笔记本", "双方同时修改；主端是本机（primary），本地保留原名"),
+        new PlanRowDto(@"src\Program.cs", "LocalNewer", "Push", "Local",
+            planNow.AddMinutes(-3), planNow.AddHours(-2), 7, 6,
+            "→ 家用笔记本", "本地更新 → 发往 家用笔记本"),
+        new PlanRowDto(@"assets\logo.png", "RemoteNewer", "Pull", "Remote",
+            planNow.AddDays(-2), planNow.AddMinutes(-25), 1, 3,
+            "← 家用笔记本", "家用笔记本 更新 → 取回本地"),
+        new PlanRowDto(@"notes\todo.md", "LocalOnly", "Push", "Local",
+            planNow.AddHours(-6), null, 2, 0,
+            "→ 家用笔记本", "仅本地有 → 发往 家用笔记本"),
+        new PlanRowDto(@"build\out.bin", "RemoteDeleted", "DeleteLocal", "Remote",
+            planNow.AddDays(-5), planNow.AddMinutes(-50), 2, 4,
+            "← 家用笔记本", "家用笔记本 已删除，且本地没有后续修改 → 删除本地"),
+        new PlanRowDto(@"docs\readme.md", "Same", "None", "None",
+            planNow.AddHours(-8), planNow.AddHours(-8), 3, 3,
+            "—", "两侧一致"),
+    ],
+    Conflicts: 1,
+    Pushes: 2,
+    Pulls: 2));
+
+shell.NavigateCommand.Execute("plan");
+Pump();
+Check("页面切换 plan", shell.CurrentPageKey == "plan");
+Check("计划页读到文件夹", shell.SyncPlan.Folders.Count == 3, $"count={shell.SyncPlan.Folders.Count}");
+Check("计划页默认选中文件夹", shell.SyncPlan.SelectedFolder is not null,
+    shell.SyncPlan.SelectedFolder?.Name ?? "null");
+Shot(new ShellWindow { DataContext = shell }, "shell-plan-light-blue");
+
+// 同一页再渲一次深色 + 非默认强调色。
+// 上一轮的教训：侧栏「冲突」整段消失只在浅色下复现，只看一张单主题截图会漏掉——
+// 计划页新引入三类着色（"谁更新"列、→/←/⇄ 方向列、删除行的错误色圆点），
+// 它们都吃语义槽，必须两个主题各看一眼才算审过。
+Accent("violet", ThemeVariant.Dark);
+Theme(ThemeVariant.Dark);
+Shot(new ShellWindow { DataContext = shell }, "shell-plan-dark-violet");
+Theme(ThemeVariant.Light);
+Accent("blue", ThemeVariant.Light);
+
 // ── 连接中：不是"空数据"，而是"还没拿到首个快照" ─────────────────────────────
 var connecting = new ShellViewModel(new SyncClient(new StateStore()));
 Check("空存储停在连接中", connecting.State == PageState.Connecting, connecting.State.ToString());
@@ -295,14 +349,25 @@ static StateStore Seed()
         FailedItems: 3,
         TransferredToday: 1_288_490_188);
 
+    // Mode 是方向轴（sendReceive/sendOnly/receiveOnly），Authority 是权威轴。
+    // 早先的种子把 "primary"/"mirror" 写进 Mode，等于把两条轴混在一起（ADR-023 明确禁止）。
     var folders = new[]
     {
-        new FolderDto("work", "工作文档", @"G:\工作\文档", "primary", "syncing",
-            1280, 42, 1238, 0, 12_884_901_888, 8_589_934_592, 2_411_724, now.AddMinutes(-1)),
-        new FolderDto("design", "设计素材", @"G:\设计\素材", "mirror", "paused",
-            8642, 0, 8642, 3, 48_318_382_080, 48_318_382_080, 0, now.AddHours(-5)),
-        new FolderDto("notes", "笔记", @"G:\资料\笔记", "backup", "idle",
-            412, 0, 412, 0, 96_468_992, 96_468_992, 0, now.AddSeconds(-30)),
+        new FolderDto("work", "工作文档", @"G:\工作\文档", "sendReceive", "syncing",
+            1280, 42, 1238, 0, 12_884_901_888, 8_589_934_592, 2_411_724, now.AddMinutes(-1))
+        {
+            Authority = "primary", Primary = "self", PrimaryLabel = "本机", PrimaryIsSelf = true,
+        },
+        new FolderDto("design", "设计素材", @"G:\设计\素材", "receiveOnly", "paused",
+            8642, 0, 8642, 3, 48_318_382_080, 48_318_382_080, 0, now.AddHours(-5))
+        {
+            Authority = "mirror", Primary = "NAS-01", PrimaryLabel = "客厅 NAS",
+        },
+        new FolderDto("notes", "笔记", @"G:\资料\笔记", "receiveOnly", "idle",
+            412, 0, 412, 0, 96_468_992, 96_468_992, 0, now.AddSeconds(-30))
+        {
+            Authority = "backup", Primary = "NAS-01", PrimaryLabel = "客厅 NAS",
+        },
     };
 
     var conflicts = new[]

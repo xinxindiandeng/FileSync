@@ -258,6 +258,24 @@ public static class ConfigLoader
         }
 
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // 主端只能指向"本机"或"已配对的对端"。允许未知 id 会让一个手写笔误变成
+        // "永远判冲突"（primary 不在两侧）或"永远不推"（从端以为自己不是主端）——
+        // 两种都是静默失效，而配置正是唯一该判死的地方。
+        var knownDevices = new HashSet<ulong>();
+        if (Authority.TryParseDevice(device.Id, out var selfDevice))
+        {
+            knownDevices.Add(selfDevice.Short);
+        }
+
+        foreach (var peer in peers)
+        {
+            if (Authority.TryParseDevice(peer.DeviceId, out var peerDevice))
+            {
+                knownDevices.Add(peerDevice.Short);
+            }
+        }
+
         for (var i = 0; i < folders.Length; i++)
         {
             var folder = folders[i];
@@ -294,7 +312,48 @@ public static class ConfigLoader
                     ErrorCode.ConfigInvalid);
             }
 
-            folders[i] = folder with { Path = Path.GetFullPath(folder.Path), Mode = mode.ToConfigString() };
+            // 权威轴（ADR-023）：与 mode 分开，非法值判死。
+            // 静默退回 peer 最危险 —— "以为设了主端、其实还是无主"只在并发那一刻暴露，
+            // 而那一刻用户已经认为有保护了。
+            var authorityText = string.IsNullOrWhiteSpace(folder.Authority) ? "peer" : folder.Authority;
+            if (!Authority.Parse(authorityText, folder.Primary ?? string.Empty, out var policy))
+            {
+                throw new ConfigException(
+                    $"同步根 {folder.Id} 的 authority 非法：{PathGuard.SanitizeForLog(folder.Authority)}" +
+                    "（可选 peer / primary / mirror / backup；主端写 primary 字段或 primary:<id>）",
+                    ErrorCode.ConfigInvalid);
+            }
+
+            if (policy.Mode == AuthorityMode.Primary && !policy.HasPrimary)
+            {
+                throw new ConfigException(
+                    $"同步根 {folder.Id} 的 authority=primary 但没有写主端 id" +
+                    "（authority 写 primary:<id>，或单独写 primary 字段）",
+                    ErrorCode.ConfigInvalid);
+            }
+
+            // peer 是"无主"；带主端是自相矛盾的配置，多半是 authority 写漏了一半。
+            if (policy.Mode == AuthorityMode.Peer && policy.HasPrimary)
+            {
+                throw new ConfigException(
+                    $"同步根 {folder.Id} 的 authority=peer 不应再写 primary（peer 表示无主）",
+                    ErrorCode.ConfigInvalid);
+            }
+
+            if (policy.HasPrimary && !knownDevices.Contains(policy.Primary.Short))
+            {
+                throw new ConfigException(
+                    $"同步根 {folder.Id} 的主端 {policy.PrimaryText} 既不是本机也不是已配对设备",
+                    ErrorCode.ConfigInvalid);
+            }
+
+            folders[i] = folder with
+            {
+                Path = Path.GetFullPath(folder.Path),
+                Mode = mode.ToConfigString(),
+                Authority = policy.ToConfigString(),
+                Primary = policy.PrimaryText,
+            };
         }
 
         foreach (var peer in peers)

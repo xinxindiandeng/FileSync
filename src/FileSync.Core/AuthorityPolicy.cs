@@ -30,6 +30,21 @@ public readonly record struct AuthorityPolicy(AuthorityMode Mode, DeviceId Prima
 
     /// <summary>是否配置了合法的主端。</summary>
     public bool HasPrimary => Primary != default;
+
+    /// <summary>
+    /// 写回配置时的规范文本。与 <see cref="Authority.Parse"/> 互逆：
+    /// 配置里同时出现 <c>Primary</c> 与 <c>primary</c> 只会让 diff 变成噪音（同 <c>FolderMode</c> 的约定）。
+    /// </summary>
+    public string ToConfigString() => Mode switch
+    {
+        AuthorityMode.Primary => "primary",
+        AuthorityMode.Mirror => "mirror",
+        AuthorityMode.Backup => "backup",
+        _ => "peer",
+    };
+
+    /// <summary>主端的 16 位十六进制短 id（配置字段与 UI 都用这个形态）；无主端时为空串。</summary>
+    public string PrimaryText => HasPrimary ? Primary.Short.ToString("x16", CultureInfo.InvariantCulture) : string.Empty;
 }
 
 /// <summary>裁决结论。Left/Right 指 <c>Decide(a, b)</c> 里的第一/第二个参数。</summary>

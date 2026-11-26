@@ -161,6 +161,29 @@ public sealed class SyncClient : IAsyncDisposable
             IpcJsonContext.Default.FilePreviewDto,
             ct);
 
+    /// <summary>
+    /// 同步计划：daemon 会拨号到对端取一份索引再与本地比较，所以这是**网络请求**，
+    /// 可能要等几秒；对端不在线时按 <c>Ok=false</c> + 原因返回，不抛异常。
+    /// </summary>
+    public Task<SyncPlanDto> GetPlanAsync(string folderId, string? deviceId, CancellationToken ct) =>
+        _ipc.RequestAsync(
+            IpcProtocol.Methods.SyncPlan,
+            Param(new PlanRequestDto(folderId, deviceId), IpcJsonContext.Default.PlanRequestDto),
+            IpcJsonContext.Default.SyncPlanDto,
+            ct);
+
+    /// <summary>设置权威模式（主从）：peer / primary / mirror / backup。</summary>
+    public Task<CommandResultDto> SetAuthorityAsync(
+        string folderId,
+        string mode,
+        string? primary,
+        CancellationToken ct) =>
+        _ipc.RequestAsync(
+            IpcProtocol.Methods.FoldersSetAuthority,
+            Param(new AuthoritySetDto(folderId, mode, primary), IpcJsonContext.Default.AuthoritySetDto),
+            IpcJsonContext.Default.CommandResultDto,
+            ct);
+
     /// <summary>查询活动事件。</summary>
     public Task<PageDto<EventDto>> QueryEventsAsync(string? level, string? folderId, CancellationToken ct) =>
         _ipc.RequestAsync(

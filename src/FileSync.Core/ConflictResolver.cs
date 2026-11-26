@@ -35,13 +35,18 @@ public static class ConflictResolver
     /// 裁决顺序不可调换：
     /// <list type="number">
     /// <item>版本必须是 Concurrent，否则调用方本就不该来裁决 → 抛异常；</item>
+    /// <item>**权威方**：配置了主端、且并发双方里恰好有一方是主端 → 主端保留原名（§12.4）；</item>
     /// <item>mtime 大者保留原名；</item>
     /// <item>mtime 相等 → Device 大者保留（不是"本地优先"，那会破坏对称性）；</item>
     /// <item>仍相等（同一设备）→ 本地侧保留，作为确定性兜底；</item>
     /// <item>连 IsLocal 都相同 → 无法区分，抛异常，绝不随机。</item>
     /// </list>
+    ///
+    /// **主端只在第 2 步说话**：走到这里已经保证两侧版本并发（第 1 步），
+    /// 所以"主端胜"覆盖不到"因果上更新的版本"。这是 <c>primary</c> 的唯一边界 ——
+    /// 若它连因果都覆盖，从端离线期间的修改会被静默丢弃（§12.4）。
     /// </summary>
-    public static ConflictDecision Resolve(in ConflictSide a, in ConflictSide b)
+    public static ConflictDecision Resolve(in ConflictSide a, in ConflictSide b, in AuthorityPolicy policy = default)
     {
         var relation = a.Version.Vector.Compare(b.Version.Vector);
         if (relation != VersionRelation.Concurrent)
@@ -50,7 +55,16 @@ public static class ConflictResolver
         }
 
         bool aKeeps;
-        if (a.Version.MtimeUtcTicks != b.Version.MtimeUtcTicks)
+        var aIsPrimary = policy.HasPrimary && policy.Mode != AuthorityMode.Peer && a.Device == policy.Primary.Short;
+        var bIsPrimary = policy.HasPrimary && policy.Mode != AuthorityMode.Peer && b.Device == policy.Primary.Short;
+
+        if (aIsPrimary != bIsPrimary)
+        {
+            // 只有"恰好一方是主端"才判主端胜。两侧都不是主端（主端是第三台设备）
+            // 或两侧都是主端（配置指向了本机又被对端复用）都退回常规裁决，绝不猜。
+            aKeeps = aIsPrimary;
+        }
+        else if (a.Version.MtimeUtcTicks != b.Version.MtimeUtcTicks)
         {
             aKeeps = a.Version.MtimeUtcTicks > b.Version.MtimeUtcTicks;
         }

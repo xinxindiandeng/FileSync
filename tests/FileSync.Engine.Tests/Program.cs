@@ -1259,10 +1259,127 @@ finally
     }
 }
 
+// ── SyncPlan：谁最新、往哪发 ────────────────────────────────────────────────
+// 这组断言的目的是让"界面说的方向"与"实际字节流向"锁在一起：
+// 计划与传输共用 NeedCalculator 的判定，任何一边改动都会在这里红。
+Console.WriteLine();
+Console.WriteLine("SyncPlan（谁最新 / 发往哪台设备）");
+
+var selfId = new DeviceId(0x11, 0, 0, 0);
+var peerId = new DeviceId(0x22, 0, 0, 0);
+const string peerLabel = "客厅 NAS";
+
+LocalEntry Local(FileVersion version, bool deleted = false) => new(version, deleted, false, []);
+FileEntry Remote(string path, FileVersion version, bool deleted = false) => new(path, version, deleted, false, []);
+
+var selfOnce = VersionVector.Empty.Increment(selfId.Short);
+var selfTwice = selfOnce.Increment(selfId.Short);
+var peerOnce = VersionVector.Empty.Increment(peerId.Short);
+
+Dictionary<string, LocalEntry> Mine(params (string Path, LocalEntry Entry)[] items)
+{
+    var map = new Dictionary<string, LocalEntry>(StringComparer.Ordinal);
+    foreach (var (path, entry) in items)
+    {
+        map[path] = entry;
+    }
+
+    return map;
+}
+
+SyncPlanView Plan(Dictionary<string, LocalEntry> local, FileEntry[] remote, AuthorityPolicy policy) =>
+    SyncPlanner.Build("f1", LocalIndexView.FromEntries(local), remote, policy, selfId, peerId, peerLabel);
+
+// 1. 只有本地有：要发出去，且方向指向对端。
+var localOnly = Plan(Mine(("a.txt", Local(V(selfOnce)))), [], AuthorityPolicy.Peer);
+Check("本地独有 → 推给对端",
+    localOnly.Rows.Count == 1
+    && localOnly.Rows[0].Action == PlanAction.Push
+    && localOnly.Rows[0].Relation == PlanRelation.LocalOnly
+    && localOnly.Rows[0].DirectionText.Contains('→'));
+
+// 2. 只有远端有：要取回来。
+var remoteOnly = Plan([], [Remote("b.txt", V(peerOnce))], AuthorityPolicy.Peer);
+Check("远端独有 → 取回本地",
+    remoteOnly.Rows.Count == 1
+    && remoteOnly.Rows[0].Action == PlanAction.Pull
+    && remoteOnly.Rows[0].Relation == PlanRelation.RemoteOnly
+    && remoteOnly.Rows[0].DirectionText.Contains('←'));
+
+// 3. 因果：本地版本严格更新。
+var newer = Plan(Mine(("c.txt", Local(V(selfTwice)))), [Remote("c.txt", V(selfOnce))], AuthorityPolicy.Peer);
+Check("因果上本地更新 → 推",
+    newer.Rows[0].Relation == PlanRelation.LocalNewer && newer.Rows[0].Action == PlanAction.Push);
+
+// 4. 因果：远端版本严格更新。
+var older = Plan(Mine(("d.txt", Local(V(selfOnce)))), [Remote("d.txt", V(selfTwice))], AuthorityPolicy.Peer);
+Check("因果上远端更新 → 拉",
+    older.Rows[0].Relation == PlanRelation.RemoteNewer && older.Rows[0].Action == PlanAction.Pull);
+
+// 5. 并发且无主：双保留，谁都不赢。
+var peerPolicy = AuthorityPolicy.Peer;
+var concurrent = Plan(Mine(("e.txt", Local(V(selfOnce)))), [Remote("e.txt", V(peerOnce))], peerPolicy);
+Check("并发 + peer → 冲突双保留",
+    concurrent.Rows[0].Relation == PlanRelation.Concurrent
+    && concurrent.Rows[0].Action == PlanAction.Conflict
+    && concurrent.Rows[0].Winner == PlanWinner.Both);
+
+// 6. 并发 + 主端是本机：本地保留原名。
+var selfIsPrimary = new AuthorityPolicy(AuthorityMode.Primary, selfId);
+var concurrentSelf = Plan(Mine(("f.txt", Local(V(selfOnce)))), [Remote("f.txt", V(peerOnce))], selfIsPrimary);
+Check("并发 + 主端是本机 → 本地保留原名",
+    concurrentSelf.Rows[0].Action == PlanAction.Conflict
+    && concurrentSelf.Rows[0].Winner == PlanWinner.Local);
+
+// 7. 并发 + 主端是对端：对端保留原名。
+var peerIsPrimary = new AuthorityPolicy(AuthorityMode.Primary, peerId);
+var concurrentPeer = Plan(Mine(("g.txt", Local(V(selfOnce)))), [Remote("g.txt", V(peerOnce))], peerIsPrimary);
+Check("并发 + 主端是对端 → 对端保留原名",
+    concurrentPeer.Rows[0].Action == PlanAction.Conflict
+    && concurrentPeer.Rows[0].Winner == PlanWinner.Remote);
+
+// 8. **主端不覆盖因果**：这条是本项目最容易被"优化"掉的一条。
+//    本机是主端，但远端版本因果更新 —— 必须仍然拉取，否则从端离线期间的修改被静默丢弃。
+var causalWins = Plan(Mine(("h.txt", Local(V(selfOnce)))), [Remote("h.txt", V(selfTwice))], selfIsPrimary);
+Check("主端不覆盖因果：远端更新时仍拉取",
+    causalWins.Rows[0].Action == PlanAction.Pull && causalWins.Rows[0].Winner == PlanWinner.Remote);
+
+// 9. 墓碑方向：远端删了且本地没改 → 删本地；本地删了且远端没改 → 删远端。
+var remoteTomb = Plan(Mine(("i.txt", Local(V(selfOnce)))), [Remote("i.txt", V(selfOnce), deleted: true)], AuthorityPolicy.Peer);
+Check("远端墓碑 → 删本地",
+    remoteTomb.Rows[0].Action == PlanAction.DeleteLocal && remoteTomb.Rows[0].Relation == PlanRelation.RemoteDeleted);
+
+var localTomb = Plan(Mine(("j.txt", Local(V(selfOnce), deleted: true))), [Remote("j.txt", V(selfOnce))], AuthorityPolicy.Peer);
+Check("本地墓碑 → 把删除推出去",
+    localTomb.Rows[0].Action == PlanAction.DeleteRemote && localTomb.Rows[0].Relation == PlanRelation.LocalDeleted);
+
+// 9b. 方向列只说"往哪边走"：动作列已经写明删本地/双保留，
+//     方向再带"（删除）""（双保留）"就会被 120px 的方向列截成"（双保…"（截图里踩过）。
+Check("方向文本不带括号后缀",
+    concurrent.Rows[0].DirectionText.Contains('⇄')
+    && remoteTomb.Rows[0].DirectionText.Contains('←')
+    && localTomb.Rows[0].DirectionText.Contains('→')
+    && concurrent.Rows[0].DirectionText.IndexOf('（') < 0
+    && remoteTomb.Rows[0].DirectionText.IndexOf('（') < 0
+    && localTomb.Rows[0].DirectionText.IndexOf('（') < 0);
+
+// 10. 版本相同：不产生任何动作。
+var identical = Plan(Mine(("k.txt", Local(V(selfOnce)))), [Remote("k.txt", V(selfOnce))], AuthorityPolicy.Peer);
+Check("版本相同 → 无动作",
+    identical.Rows[0].Action == PlanAction.None && identical.Rows[0].Relation == PlanRelation.Same);
+
+// 11. 统计与排序：冲突排最前，且三个计数各自正确。
+var mixed = Plan(
+    Mine(("1.txt", Local(V(selfOnce))), ("2.txt", Local(V(selfTwice)))),
+    [Remote("1.txt", V(peerOnce)), Remote("3.txt", V(peerOnce))],
+    AuthorityPolicy.Peer);
+Check("统计：冲突 1 / 推 1 / 拉 1",
+    mixed.Conflicts == 1 && mixed.Pushes == 1 && mixed.Pulls == 1);
+Check("排序：冲突排在最前", mixed.Rows[0].Action == PlanAction.Conflict);
+
 Console.WriteLine(failures == 0 ? $"全部通过：{checks} 项检查" : $"失败 {failures} / {checks} 项");
 return failures == 0 ? 0 : 1;
 
-/// <summary>把进度逐条收下来：断言要看的是"最后一条覆盖全部"，不是"随便有输出"。</summary>
 internal sealed class CollectingProgress(List<SnapshotProgress> sink) : IProgress<SnapshotProgress>
 {
     public void Report(SnapshotProgress value) => sink.Add(value);

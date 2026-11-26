@@ -289,6 +289,8 @@ internal static class PeerCommand
         {
             var folderId = FirstNonEmpty(request.FolderId, DeriveFolderId(target))!;
             var mode = ResolveMode(config, folderId);
+            // 权威轴与方向轴分开取：方向决定"能不能收"，权威决定"并发了谁赢"。
+            var authority = ResolveAuthority(config, folderId);
             if (!mode.AllowsReceive())
             {
                 ConsoleOut.Error(
@@ -425,7 +427,7 @@ internal static class PeerCommand
             // ── 冲突：先把本地败方改名，再把胜方当普通文件拉下来 ──
             // 顺序不能反：先拉胜方会直接覆盖本地未同步的修改，连版本库都来不及留。
             var coordinator = new ConflictCoordinator(
-                new ConflictOptions(folder.Id, folder.RootEntryId, target, identity.Id.Short),
+                new ConflictOptions(folder.Id, folder.RootEntryId, target, identity.Id.Short, Policy: authority),
                 store);
 
             var conflictOutcomes = new List<ConflictOutcome>();
@@ -838,6 +840,18 @@ internal static class PeerCommand
             {
                 ConsoleOut.Error(
                     $"同步根 {folder.Id} 是 receiveOnly：删除意图不外传（--delete 已拒绝，未写墓碑）");
+                return 2;
+            }
+
+            // 权威轴的同一道闸：mirror/backup 的从端不传播删除，防"本地误删被同步成事实"。
+            // 与方向轴分开判，是为了让报错能说清是哪一条挡住的 —— 两者常常同时成立，但修法不同。
+            var authority = ResolveAuthority(config, folder.Id);
+            _ = Authority.TryParseDevice(config.Device.Id, out var selfDevice);
+            if (!Authority.AllowDelete(authority, selfDevice))
+            {
+                ConsoleOut.Error(
+                    $"同步根 {folder.Id} 的 authority={authority.ToConfigString()} 且本机不是主端：" +
+                    "删除意图不外传（--delete 已拒绝，未写墓碑）");
                 return 2;
             }
 
@@ -1257,7 +1271,14 @@ internal static class PeerCommand
         return proto;
     }
 
-    private static LocalIndexView BuildLocalView(IndexSnapshot local)
+    /// <summary>
+    /// 把索引快照折成需求计算用的只读视图。共享给同步计划（<c>DaemonData.PlanAsync</c>）——
+    /// 两份实现迟早漂移，而漂移的后果是"计划说要拉、实际判定成跳过"。
+    ///
+    /// <c>Unreadable</c> 恒为 false：它是扫描期的状态，不落库。所以计划看不出"暂时读不到"，
+    /// 那一层由失败项表负责（UI 上是另一栏），不要在这里假装知道。
+    /// </summary>
+    internal static LocalIndexView BuildLocalView(IndexSnapshot local)
     {
         var entries = new Dictionary<string, LocalEntry>(StringComparer.OrdinalIgnoreCase);
         foreach (var file in local.Files)
@@ -1404,6 +1425,21 @@ internal static class PeerCommand
         && FolderModes.TryParse(section.Mode, out var mode)
             ? mode
             : FolderMode.SendReceive;
+
+    /// <summary>
+    /// 读同步根的权威策略（与 <see cref="ResolveMode"/> 是两条轴，ADR-023）。
+    /// <see cref="ConfigLoader.Normalize"/> 已经判过合法性，这里只做取值；
+    /// 取不到（没有该 folder / 老配置没有该字段）就是 <c>peer</c> —— 与"默认无主"一致。
+    /// </summary>
+    private static AuthorityPolicy ResolveAuthority(AppConfig config, string folderId)
+    {
+        if (config.Folders.FirstOrDefault(f => string.Equals(f.Id, folderId, StringComparison.OrdinalIgnoreCase)) is not { } section)
+        {
+            return AuthorityPolicy.Peer;
+        }
+
+        return Authority.Parse(section.Authority, section.Primary, out var policy) ? policy : AuthorityPolicy.Peer;
+    }
 
     private static string DeriveFolderId(string fullPath)
     {

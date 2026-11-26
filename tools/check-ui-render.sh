@@ -10,8 +10,8 @@
 #   * 每一页都能渲染出 1180×760 的帧，且体积超过阈值
 #   * 三套强调色都能把语义槽换掉（换色前后 PrimaryBrush 不是同一个对象）
 #   * 侧栏每段可见文字与最近一层实色底的对比度 ≥ 4.5:1（浅色/深色各一条）
-#   * 连接中 / 概览 / 文件夹 / 冲突 / 设备 / 活动 / 设置 / 文件 + 空白对照 + 第二强调色，
-#     共 10 张产物齐全（程序内合计 26 条断言）
+#   * 连接中 / 概览 / 文件夹 / 冲突 / 设备 / 活动 / 设置 / 文件 / 计划（浅色+深色）+ 空白对照
+#     + 第二强调色，共 12 张产物齐全（程序内合计 33 条断言）
 #
 # 不覆盖：像素级视觉回归（没有基线图对比）。这一层靠人眼看 out/ui-render/*.png。
 set -u
@@ -66,14 +66,15 @@ fi
 # 产物清单：少一张就说明某一页没渲出来（例如某个 DataTemplate 崩了）。
 EXPECTED="shell-overview-light-blue shell-overview-light-green shell-overview-dark-violet
 shell-folders-light-blue shell-conflicts-light-blue shell-peers-light-blue
-shell-activity-light-blue shell-settings-light-blue page-files-light-blue shell-connecting-light"
+shell-activity-light-blue shell-settings-light-blue shell-plan-light-blue shell-plan-dark-violet
+page-files-light-blue shell-connecting-light"
 MISSING=""
 for name in $EXPECTED; do
   [ -s "$OUT/$name.png" ] || MISSING="$MISSING $name"
 done
 
 if [ -z "$MISSING" ]; then
-  ok "10 张截图产物齐全（$OUT）"
+  ok "12 张截图产物齐全（$OUT）"
 else
   bad "截图产物缺失" "$MISSING"
 fi

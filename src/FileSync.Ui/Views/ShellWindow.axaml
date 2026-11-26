@@ -42,6 +42,9 @@
                     <Button Classes="nav" Classes.active="{Binding IsFilesActive}"
                             Command="{Binding NavigateCommand}" CommandParameter="files"
                             Content="文件" />
+                    <Button Classes="nav" Classes.active="{Binding IsSyncPlanActive}"
+                            Command="{Binding NavigateCommand}" CommandParameter="plan"
+                            Content="同步计划" />
                     <Button Classes="nav" Classes.active="{Binding IsConflictsActive}"
                             Command="{Binding NavigateCommand}" CommandParameter="conflicts">
                         <Grid ColumnDefinitions="*,Auto">

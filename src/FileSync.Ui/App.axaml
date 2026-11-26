@@ -25,6 +25,9 @@
         <DataTemplate DataType="{x:Type vm:FilesViewModel}">
             <views:FilesView />
         </DataTemplate>
+        <DataTemplate DataType="{x:Type vm:SyncPlanViewModel}">
+            <views:SyncPlanView />
+        </DataTemplate>
         <DataTemplate DataType="{x:Type vm:ConflictsViewModel}">
             <views:ConflictsView />
         </DataTemplate>
