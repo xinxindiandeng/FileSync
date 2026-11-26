@@ -375,13 +375,16 @@ static int FreePort()
 /// <summary>最小 fsync.json（camelCase，与 ConfigLoader 的写出格式一致）。</summary>
 static void WriteConfig(string path, string folderPath)
 {
+    // allowUnpaired：这些用例没有配对步骤（两个临时身份、peers 为空），
+    // 共享策略默认会拒绝任何设备。写在这里而不是命令行，是为了让“我知道在对谁开放”跟着配置走。
     var json = $$"""
         {
           "schemaVersion": 1,
           "device": { "id": "", "name": "fault-injection" },
           "server": { "port": 8385, "bind": "127.0.0.1" },
           "index": { "file": "index.db" },
-          "folders": [ { "id": "test", "label": "test", "path": "{{folderPath.Replace("\\", "\\\\")}}", "mode": "sendReceive" } ],
+          "folders": [ { "id": "test", "label": "test", "path": "{{folderPath.Replace("\\", "\\\\")}}", "mode": "sendReceive",
+                         "share": { "access": "read", "allowUnpaired": true } } ],
           "peers": [],
           "limits": {},
           "versioning": {}

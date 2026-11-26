@@ -167,8 +167,11 @@ async Task SyncSmokeAsync(string exe)
         var port = FreePort();
         var idFile = Path.Combine(serveHome, "peer.id");
         var serve = await StartServeAsync(exe,
+            // --allow-unpaired：这里没有配对步骤（两个临时身份、无 peers），
+            // 共享策略默认会拒绝任何设备 —— 写出来才是"我知道我在对谁开放"。
             $"--serve --path \"{serveDir}\" --db \"{Path.Combine(serveHome, "index.db")}\" --folder test " +
-            $"--config \"{Path.Combine(serveHome, "fsync.json")}\" --port {port} --id-file \"{idFile}\" --once", idFile);
+            $"--config \"{Path.Combine(serveHome, "fsync.json")}\" --port {port} --id-file \"{idFile}\" --once --allow-unpaired",
+            idFile);
         try
         {
             var peerId = (await File.ReadAllTextAsync(idFile)).Trim();

@@ -115,6 +115,7 @@ try
 
     // 真网络通路（离线命令，与互斥体无关）：
     //   被拉方：fsyncd --serve [--folder <id>|--path <目录>] [--port 22000] [--bind 127.0.0.1] [--id-file f] [--once]
+    //                    [--allow-unpaired]（临时发布/门禁：显式允许未配对设备读取）
     //   拉取方：fsyncd --pull <主机> --peer-id <Base32> --into <目录> [--port] [--folder] [--limit-kbps] [--json]
     if (args.Contains("--serve"))
     {
@@ -140,7 +141,10 @@ try
                 int.TryParse(portText, out var servePort) ? servePort : 22000,
                 ArgValue(args, "--bind"),
                 ArgValue(args, "--id-file"),
-                args.Contains("--once")),
+                args.Contains("--once"),
+
+                // 显式放宽设备限制。默认关闭；只有临时发布与门禁脚本会打开。
+                args.Contains("--allow-unpaired")),
             ct);
     }
 

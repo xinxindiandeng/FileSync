@@ -184,7 +184,7 @@ fi
 
 # ---- 4. 真传：被写句柄持有的文件必须逐字节到达对端 ----
 dotnet "$DLL_REL" --serve --folder tree --db "$DB_A" --config "$CFG_A" --port 0 \
-  --id-file "$(to_win "$WORK/da/peer.id")" --once > "$WORK/serve.log" 2>&1 &
+  --id-file "$(to_win "$WORK/da/peer.id")" --once --allow-unpaired > "$WORK/serve.log" 2>&1 &
 SERVE_PID=$!
 
 ready=0

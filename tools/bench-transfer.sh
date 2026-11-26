@@ -109,7 +109,7 @@ run_one() {
   idfile="$d/a/peer.id"
 
   dotnet "$DLL_REL" --serve --folder tree --db "$WIN_DB_A" --config "$WIN_CFG_A" \
-    --port 0 --id-file "$(to_win "$idfile")" --once > "$d/serve.log" 2>&1 &
+    --port 0 --id-file "$(to_win "$idfile")" --once --allow-unpaired > "$d/serve.log" 2>&1 &
   local serve_pid=$!
 
   local i

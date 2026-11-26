@@ -90,7 +90,7 @@ esac
 start_serve() {
   local log="$1" idfile="$2"
   dotnet "$DLL_REL" --serve --folder tree --db "$DB_A" --config "$CFG_A" --port 0 \
-    --id-file "$(to_win "$idfile")" --once > "$log" 2>&1 &
+    --id-file "$(to_win "$idfile")" --once --allow-unpaired > "$log" 2>&1 &
   SERVE_PID=$!
 
   # 大文件的索引构建比 2 MiB 慢一个量级，等到 120 s（小文件场景仍会提前返回）。

@@ -1528,7 +1528,11 @@ public sealed class DaemonData : IAsyncDisposable
         return SharePolicy.FromConfig(
             section?.Share?.Access ?? ShareAccesses.Read,
             section?.Share?.With ?? [],
-            [.. _config.Peers.Select(p => p.DeviceId)]);
+            [.. _config.Peers.Select(p => p.DeviceId)],
+
+            // 与 --serve 同一个入口、同一个参数：界面显示"共享给谁"必须与真正放行的判定一致，
+            // 少传这个标志会让界面显示"已共享"而 --serve 拒绝启动。
+            section?.Share?.AllowUnpaired ?? false);
     }
 
     /// <summary>共享策略的可读描述。白名单留空要说出"其实是哪些设备"，否则用户以为谁都看不见。</summary>
@@ -1539,14 +1543,21 @@ public sealed class DaemonData : IAsyncDisposable
             return "不共享（对端看不到这个目录）";
         }
 
-        if (!share.IsOpenToAllPeers)
+        if (share.HasNoAuthorizedDevice)
         {
-            return $"只读共享（{share.With.Length} 台指定设备）";
+            // 必须说出来：只写"只读共享"会让用户以为对端能读，实际一个都读不到，
+            // 而 --serve 此时会拒绝启动（修法见配置里的 share.allowUnpaired）。
+            return "只读共享（暂无已配对设备，当前没有设备可读）";
         }
 
-        return _config.Peers.Length == 0
-            ? "只读共享（未配置已配对设备，不限制对端）"
-            : $"只读共享（{_config.Peers.Length} 台已配对设备）";
+        if (share.IsOpenToAllPeers)
+        {
+            return "只读共享（已显式对未配对设备开放）";
+        }
+
+        // 不写"指定设备"：白名单为空时这份名单来自 peers，写成"指定"会让人以为
+        // 自己勾过谁。只陈述台数，来源由配置本身说明。
+        return $"只读共享（{share.With.Length} 台设备）";
     }
 
     /// <summary>白名单里那些设备的名字；找不到对应设备时退回短 id（不留空串，否则界面像丢数据）。</summary>
@@ -1663,19 +1674,45 @@ public sealed class DaemonData : IAsyncDisposable
         var accessOut = accessText.ToLowerInvariant() is "read" ? ShareAccesses.Read : ShareAccesses.None;
         var with = whitelist.ToArray();
 
+        // allowUnpaired 的保留规则：只在这两种"还能生效"的情况下保留，否则必须关掉 ——
+        // 配置层会把"allowUnpaired + 白名单"与"allowUnpaired + access=none"判错，
+        // 若这里原样写回，用户下一次启动就会撞到 ConfigException（而且是改完共享设置才炸）。
+        // 关掉是往更严格的方向收，且下面会在返回值里说出来，不是静默改。
+        var hadUnpaired = section.Share?.AllowUnpaired ?? false;
+        var allowUnpairedOut = hadUnpaired && accessOut != ShareAccesses.None && with.Length == 0;
+        var note = hadUnpaired && !allowUnpairedOut
+            ? "（已关闭该目录的 allowUnpaired：白名单/不共享与它冲突）"
+            : string.Empty;
+
         await UpdateConfigAsync(
             cfg => cfg with
             {
                 Folders = cfg.Folders
                     .Select(f => string.Equals(f.Id, section.Id, StringComparison.OrdinalIgnoreCase)
-                        ? f with { Share = new ShareSection { Access = accessOut, With = with } }
+                        ? f with
+                        {
+                            Share = new ShareSection
+                            {
+                                Access = accessOut,
+                                With = with,
+                                AllowUnpaired = allowUnpairedOut,
+                            },
+                        }
                         : f)
                     .ToArray(),
             },
             ct).ConfigureAwait(false);
 
         AddEvent("info", section.Label, $"共享策略已改为 {accessOut}（{ShareText(ShareOf(section.Id))}）");
-        return new CommandResultDto(true, "已更新");
+
+        // "改成了 read"与"真的有人能读"是两件事：没有已配对设备时这台机器上谁都读不到，
+        // 启动 --serve 还会被拒。这句话省掉一次"我明明共享了怎么对面连不上"的排查。
+        var after = ShareOf(section.Id);
+        var caveat = after.HasNoAuthorizedDevice
+            ? "（注意：当前没有已配对设备，暂时没有设备能读取）"
+            : string.Empty;
+
+        return new CommandResultDto(true, $"已更新{note}{caveat}");
     }
 
     private static string PeerLabel(PeerSection peer, DeviceId id) =>

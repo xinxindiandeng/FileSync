@@ -26,9 +26,11 @@ namespace FileSync.Host;
 /// 也要能在同一台开发机上跑十遍。
 ///
 /// 身份的信任模型没有放松：<c>--pull</c> 必须给出对端指纹（<c>--peer-id</c>），
-/// TLS 回调里做完整 32 字节比对。<c>--serve</c> 接受任意对端证书，但**只绑回环**
-/// （默认 <c>127.0.0.1</c>），所以"任意对端"实际上是"本机任意进程"。
-/// 绑 <c>0.0.0.0</c> 需要显式 <c>--bind</c>，那是用户在承担风险，不是默认值。
+/// TLS 回调里做完整 32 字节比对。<c>--serve</c> 在 TLS 层接受任意对端证书，但
+/// **授权不靠 TLS**：连上之后按 <c>SharePolicy</c> 判定，不授权就回 <c>Close{403}</c>
+/// 并让对端立刻知道原因；而"共享了却没有任何设备可授权"（例如一台都没配对）会在
+/// **启动时直接拒绝**，所以不存在"serve 在跑却对所有人放行"的窗口。
+/// 默认只绑回环（<c>127.0.0.1</c>）仍然保留，但它是纵深防御的一层，不再是唯一的一层。
 /// </summary>
 internal static class PeerCommand
 {
@@ -95,7 +97,7 @@ internal static class PeerCommand
             // 共享轴（第三条正交的轴）：谁能看见这个目录。
             // access=none 在启动时就拒绝，而不是等到对端连上来才沉默 —— 后者会表现成
             // 对面"对端没有推送索引"，排查方向会跑到网络上去。
-            var share = ResolveShare(config, folder.Id);
+            var share = ResolveShare(config, folder.Id, request.AllowUnpaired);
             if (!share.IsShared)
             {
                 ConsoleOut.Error(
@@ -104,9 +106,35 @@ internal static class PeerCommand
                 return 2;
             }
 
-            ConsoleOut.Line(share.IsOpenToAllPeers
-                ? "共享：只读；未配置已配对设备，因此不限制对端设备（建议只用于临时发布）"
-                : $"共享：只读；允许 {share.With.Length} 台设备");
+            // 共享了却没有任何设备可被授权：拒绝启动。
+            //
+            // 这里的"拒绝"是修复本身：以前这种状态被当成"不限制设备"，于是一个还没配对的
+            // 实例执行 --serve 就等于对能连上这个端口的所有人开放（--bind 0.0.0.0 时是全网）。
+            // 让它启动再对每个连接回 403 反而更糟 —— 表现成"对面连不上"，根因要查很久。
+            if (share.HasNoAuthorizedDevice)
+            {
+                ConsoleOut.Error(
+                    $"同步根 {folder.Id} 已设为只读共享，但没有任何设备可以被授权（未配对任何设备）：--serve 已拒绝启动");
+                ConsoleOut.Error("修法（二选一，选一个照抄）：");
+                ConsoleOut.Error(
+                    "  1) 正常共享：先配对对端（fsync 界面「设备」页，或 --pair），白名单留空即代表「所有已配对设备」");
+                ConsoleOut.Error(
+                    $"  2) 临时发布（任何能连上本端口的人都可读）：在 {request.ConfigPath ?? "fsync.json"}" +
+                    $" 的 folders[] 里给 {folder.Id} 加 \"share\": {{ \"access\": \"read\", \"allowUnpaired\": true }}");
+                ConsoleOut.Error("（临时发布请确认 --bind 是回环；绑 0.0.0.0 等于对网络开放）");
+                return 2;
+            }
+
+            if (share.IsOpenToAllPeers)
+            {
+                // 这一行必须显眼：它是"谁都能读"的唯一合法来源，且是配置/命令行显式写的。
+                ConsoleOut.Line(
+                    "共享：只读；**对未配对设备开放**（share.allowUnpaired=true 或 --allow-unpaired 显式开启）");
+            }
+            else
+            {
+                ConsoleOut.Line($"共享：只读；允许 {share.With.Length} 台设备（已配对/白名单）");
+            }
 
             ConsoleOut.Line($"构建索引快照：{folder.Id} → {folder.LocalPath}（首次会按需计算块哈希）");
             var started = DateTimeOffset.Now;
@@ -180,6 +208,14 @@ internal static class PeerCommand
 
             while (!ct.IsCancellationRequested)
             {
+                // isTrusted: null 是**有意的选择**，不是遗漏：
+                // TLS 层放行任何证书，是为了还能把话说清楚 —— 拒绝时回一条
+                // Close{403, reason}，对端立刻知道"是权限问题"；在 TLS 回调里拒绝只会得到
+                // 一个握手失败，对端既没有原因也没有日志，人只会怀疑网络。
+                //
+                // 授权因此完全落在下面的共享闸上（唯一判定点 SharePolicy.Decide），
+                // 而"没有任何设备可授权"的状态已经在启动时被拒绝 —— 不存在
+                // "serve 在跑、却对所有人放行"的窗口。
                 var accepted = await connector.AcceptAsync(isTrusted: null, ct).ConfigureAwait(false);
                 if (!accepted.IsConnected)
                 {
@@ -1484,20 +1520,25 @@ internal static class PeerCommand
     /// 读同步根的共享策略（第三条正交的轴：**谁能看见这个目录**）。
     ///
     /// 白名单留空 = 收窄到"已配对设备"（用已有 <c>peers</c> 列表，零额外配置）；
-    /// 连一台都没配对时才是不限制 —— 那通常是在手动 <c>--serve</c> 做临时发布。
+    /// 一台都没配对时**谁都不给**，除非配置里 <c>share.allowUnpaired=true</c>
+    /// 或命令行 <c>--allow-unpaired</c> 显式开启。
     /// 配置层已经判过合法性，这里只做取值。
     /// </summary>
-    private static SharePolicy ResolveShare(AppConfig config, string folderId)
+    private static SharePolicy ResolveShare(AppConfig config, string folderId, bool allowUnpairedOverride)
     {
         var section = config.Folders.FirstOrDefault(f =>
             string.Equals(f.Id, folderId, StringComparison.OrdinalIgnoreCase));
 
-        // 没有配置条目（临时根）：--serve 是显式发布动作，按"已配对设备可读"处理。
+        // 没有配置条目（临时根）：--serve 是显式发布动作，但**不因此放开设备限制** ——
+        // 缺配置就"谁都能读"正是本轮修掉的洞，临时根同样要显式 allowUnpaired。
         var share = section?.Share;
         return SharePolicy.FromConfig(
             share?.Access ?? ShareAccesses.Read,
             share?.With ?? [],
-            [.. config.Peers.Select(p => p.DeviceId)]);
+            [.. config.Peers.Select(p => p.DeviceId)],
+
+            // 命令行与配置是"或"关系：任何一个显式开启都算数（命令行用于门禁与临时发布）。
+            (share?.AllowUnpaired ?? false) || allowUnpairedOverride);
     }
 
     /// <summary>
@@ -1526,7 +1567,9 @@ internal static class PeerCommand
             // 对端可能在收到 Close 前就断了：拒绝这件事已经成立，不能因为发不出去就改判。
         }
 
-        ConsoleOut.Line($"拒绝 {shortId}…：{decision.ReasonText}");
+        // 终端/日志说真话：ReasonText 对 NotInWhitelist 与 NoTrustedDevices 都说"没共享"
+        // （不给对端反推白名单的口子），但本机必须能区分"关掉了"与"配了却没人可授权"。
+        ConsoleOut.Line($"拒绝 {shortId}…：{decision.LocalReasonText}");
 
         // 本机也要留下证词：安全事件只在对面显示是不够的，事后无从回溯"谁试过看什么"。
         if (HostDiagnostics.Log.IsEnabled(LogLevel.Warn))
@@ -1618,7 +1661,13 @@ internal sealed record PeerServeRequest(
     int Port,
     string? Bind,
     string? IdFile,
-    bool Once);
+    bool Once,
+
+    /// <summary>
+    /// 显式允许未配对设备读取（等价于配置里的 <c>share.allowUnpaired=true</c>）。
+    /// 只有临时发布与门禁会打开它；默认关闭是安全默认。
+    /// </summary>
+    bool AllowUnpaired = false);
 
 /// <summary>`--pull` 的参数。</summary>
 internal sealed record PeerPullRequest(

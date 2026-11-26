@@ -69,7 +69,7 @@ start_serve() {
   local db="$1" cfg="$2" log="$3" idfile="$4"
   # 直接后台化 dotnet：经 shell 函数后台化时 $! 是子 shell，wait 立刻返回、kill 打不到 daemon。
   dotnet "$DLL_REL" --serve --folder tree --db "$db" --config "$cfg" --port 0 \
-    --id-file "$(to_win "$idfile")" --once > "$log" 2>&1 &
+    --id-file "$(to_win "$idfile")" --once --allow-unpaired > "$log" 2>&1 &
   SERVE_PID=$!
 
   for _ in $(seq 1 200); do

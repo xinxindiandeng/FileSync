@@ -2,6 +2,7 @@
 # check-mode.sh —— 端到端断言同步根的方向模式真的在拦人（CORE-M08 的 mode 轴）。
 #
 # 它测的是**拒绝发生的位置**，不是"代码里有个 if"：
+#   0.5 没有已配对设备时不加 --allow-unpaired → --serve 拒绝启动（共享策略不再默认放宽）；
 #   1. sendOnly 的目录拒绝 --pull：退出码 2，且目标目录里没有多出文件；
 #   2. receiveOnly 的目录允许 --pull：只收不发不是"什么都不收"；
 #   3. receiveOnly 的目录拒绝 --serve：不向对端提供索引/块；
@@ -12,6 +13,7 @@
 #
 # 负向对照（见 docs/门禁说明.md）：
 #   EXPECT_MODE_REFUSAL_OVERRIDE=0 → 第 2 项（拒绝后不落盘）FAIL，其余仍 PASS。
+#   第 44 条：把 SharePolicy.Decide 的空集合分支改回"放行" → 第 0.5 项 FAIL。
 set -u
 . "$(dirname "$0")/lib.sh"
 
@@ -90,7 +92,7 @@ start_serve() {
   # 必须直接后台化 dotnet：`host ... &` 会把 shell 函数放进子 shell，
   # $! 是子 shell 的 pid，kill 打不到真正的 daemon，--once 永远等不到连接就泄漏。
   dotnet "$DLL_REL" --serve --folder tree --db "$(to_win "$WORK/a/index.db")" --config "$WIN_CFG_A" --port 0 \
-    --id-file "$(to_win "$idfile")" --once > "$log" 2>&1 &
+    --id-file "$(to_win "$idfile")" --once --allow-unpaired > "$log" 2>&1 &
   SERVE_PID=$!
 
   for _ in $(seq 1 200); do
@@ -122,6 +124,37 @@ pull_into_b() {
     --into "$WIN_DST" --db "$(to_win "$WORK/b/index.db")" --config "$WIN_CFG_B" --folder tree --json 2>&1
   return $?
 }
+
+# ── 0.5 未配对设备不再被默认放行 ──
+# 这是本轮补的洞的**门禁级**证据：配置里没有 peers、白名单为空时，
+# 以前共享策略退化为"不限制设备"，--serve 照常监听（绑 0.0.0.0 就是全网可读）。
+# 现在必须显式 --allow-unpaired 才放行，否则启动即拒绝、且不打印 endpoint。
+dotnet "$DLL_REL" --serve --folder tree --db "$(to_win "$WORK/a/index.db")" --config "$WIN_CFG_A" --port 0 --once \
+  > "$WORK/serve-unpaired.log" 2>&1 &
+unpaired_pid=$!
+unpaired_code=99
+for _ in $(seq 1 50); do
+  if ! kill -0 "$unpaired_pid" 2>/dev/null; then
+    wait "$unpaired_pid" 2>/dev/null
+    unpaired_code=$?
+    break
+  fi
+  sleep 0.1
+done
+if kill -0 "$unpaired_pid" 2>/dev/null; then
+  kill "$unpaired_pid" 2>/dev/null
+  wait "$unpaired_pid" 2>/dev/null
+fi
+
+# 断言用 ASCII 片段（allowUnpaired 出现在"修法"那一行）：中文匹配受 locale 影响，
+# 门禁不能因为终端编码不同而变红或变绿。
+if [ "$unpaired_code" -eq 2 ] \
+  && grep -q 'allowUnpaired' "$WORK/serve-unpaired.log" \
+  && ! grep -q 'endpoint:' "$WORK/serve-unpaired.log"; then
+  ok "未配对设备不再默认放行：--serve 拒绝启动（exit=2，未监听）"
+else
+  bad "未配对设备应被拒（默认不放宽）" "exit=$unpaired_code｜$(tail -3 "$WORK/serve-unpaired.log" 2>/dev/null | tr '\n' ' ')"
+fi
 
 # ── 1. sendOnly 目录拒绝接收 ──
 set_mode "$CFG_B" sendOnly
@@ -172,9 +205,11 @@ else
 fi
 
 # ── 3. receiveOnly 拒绝对外提供数据 ──
+# 带 --allow-unpaired：让"拒绝"的唯一可能原因就是 receiveOnly，
+# 而不是共享策略（这台机器没有已配对设备）。
 set_mode "$CFG_A" receiveOnly
 dotnet "$DLL_REL" --serve --folder tree --db "$(to_win "$WORK/a/index.db")" --config "$WIN_CFG_A" --port 0 --once \
-  > "$WORK/serve-refused.log" 2>&1 &
+  --allow-unpaired > "$WORK/serve-refused.log" 2>&1 &
 refused_serve_pid=$!
 refused_serve_code=99
 for _ in $(seq 1 50); do
@@ -238,5 +273,5 @@ else
   bad "未知 mode 应返回 5" "exit=$bad_mode_code｜$bad_mode_out"
 fi
 
-MIN_CHECKS=10
+MIN_CHECKS=11
 summary

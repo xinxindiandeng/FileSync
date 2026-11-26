@@ -692,6 +692,35 @@ Check("共享：白名单不含请求方时，即使请求方是唯一已配对�
     !SharePolicy.Resolve(ShareAccess.Read, [otherDevice], [peerDevice, otherDevice])
         .Decide(peerDevice).Allowed);
 
+// ───────── 本轮补的洞：没有已配对设备时不许"自动不限制" ─────────
+// 以前 Resolve(read, [], []) 得到的策略对谁都放行，于是一个还没配对的实例
+// 跑 --serve 就等于对能连上端口的所有人开放。这几条把这个退化钉死。
+var noPeerShare = SharePolicy.Resolve(ShareAccess.Read, [], []);
+var noPeerDenied = noPeerShare.Decide(peerDevice);
+
+Check("共享：没有任何已配对设备 → 谁都读不到（不再退化为不限制）",
+    noPeerShare.IsShared && !noPeerDenied.Allowed
+    && noPeerDenied.Reason == ShareDenyReason.NoTrustedDevices
+    && noPeerShare.HasNoAuthorizedDevice && !noPeerShare.IsOpenToAllPeers);
+
+var explicitOpen = SharePolicy.Resolve(ShareAccess.Read, [], [], allowUnpaired: true);
+Check("共享：显式 allowUnpaired 才回到「不限制设备」",
+    explicitOpen.IsOpenToAllPeers && explicitOpen.Decide(peerDevice).Allowed
+    && explicitOpen.Decide(otherDevice).Allowed);
+
+var openButWhitelisted = SharePolicy.Resolve(ShareAccess.Read, [peerDevice], [otherDevice], allowUnpaired: true);
+Check("共享：allowUnpaired 不越过显式白名单（白名单仍只给列出的设备）",
+    openButWhitelisted.Decide(peerDevice).Allowed
+    && !openButWhitelisted.Decide(otherDevice).Allowed);
+
+Check("共享：对端能分清「白名单外」与「还没有授权任何设备」",
+    !string.Equals(
+        SharePolicy.Resolve(ShareAccess.Read, [otherDevice], [otherDevice]).Decide(peerDevice).ReasonText,
+        noPeerDenied.ReasonText,
+        StringComparison.Ordinal)
+    && noPeerDenied.ReasonText.Contains("授权", StringComparison.Ordinal)
+    && noPeerDenied.LocalReasonText.Contains("未配对", StringComparison.Ordinal));
+
 // ───────── 方向模式（与权威策略是两条轴）─────────
 // 三次解析都真的执行，避免 && 短路让 out 变量未赋值。
 var parsedSr = FolderModes.TryParse("sendReceive", out var sr);

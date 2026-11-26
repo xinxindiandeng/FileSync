@@ -354,7 +354,9 @@ public static class ConfigLoader
             // 而那种失败只在对面报"没有共享目录"时才暴露，排查方向完全不在这里。
             var share = folder.Share ?? new ShareSection();
 
-            // 未写 = read（兼容老配置：--serve 的既有行为是"任何对端可读"）。
+            // 未写 = read：老配置（只有 path/mode）不该因为新增字段就突然"不共享"。
+            // 注意 read 的含义已经收窄：可读的是**已配对设备**；一台都没配对时
+            // 谁都读不到（要放开必须显式 allowUnpaired），见 SharePolicy。
             // 显式 none 才是关闭 —— 只有用户亲口说"别共享"才拒绝对端，不靠字段缺失去猜。
             var shareText = string.IsNullOrWhiteSpace(share.Access) ? ShareAccesses.Read : share.Access;
             if (!ShareAccesses.TryParse(shareText, out var shareAccess))
@@ -421,6 +423,24 @@ public static class ConfigLoader
                     ErrorCode.ConfigInvalid);
             }
 
+            // allowUnpaired 只在"没有可授权设备"时才有意义。另外两种组合里它永远不生效，
+            // 留着它等于给操作员一个"我已经打开了"的错觉 —— 与 access=none 带白名单同一类错误。
+            if (share.AllowUnpaired && shareAccess == ShareAccess.None)
+            {
+                throw new ConfigException(
+                    $"同步根 {folder.Id} 的 share.allowUnpaired=true 与 share.access=none 矛盾" +
+                    "（要临时发布请把 access 改成 read，或删掉 allowUnpaired）",
+                    ErrorCode.ConfigInvalid);
+            }
+
+            if (share.AllowUnpaired && whitelist.Count > 0)
+            {
+                throw new ConfigException(
+                    $"同步根 {folder.Id} 的 share.allowUnpaired=true 与共享白名单冲突" +
+                    "（白名单说的是「只给这几台」，两者同时写 allowUnpaired 永远不生效）",
+                    ErrorCode.ConfigInvalid);
+            }
+
             folders[i] = folder with
             {
                 Path = Path.GetFullPath(folder.Path),
@@ -429,8 +449,12 @@ public static class ConfigLoader
                 Primary = policy.PrimaryText,
                 Share = new ShareSection
                 {
-                    Access = new SharePolicy(shareAccess, [.. whitelist]).ToConfigString(),
+                    Access = new SharePolicy(shareAccess, [.. whitelist], share.AllowUnpaired).ToConfigString(),
                     With = [.. whitelist.Select(d => d.Short.ToString("x16", CultureInfo.InvariantCulture))],
+
+                    // 必须原样写回：少写这一行，"改一次共享设置就把临时发布开关关掉"，
+                    // 而且关了之后表现成"对端连不上"，没人会想到是这里丢的。
+                    AllowUnpaired = share.AllowUnpaired,
                 },
             };
         }

@@ -33,6 +33,15 @@ public enum ShareDenyReason
 
     /// <summary>共享了，但请求方不在白名单里。</summary>
     NotInWhitelist = 2,
+
+    /// <summary>
+    /// 目录是 <c>read</c>，但**没有任何设备可以被授权**：白名单为空、一台设备都没配对，
+    /// 且没有显式允许未配对设备。
+    ///
+    /// 这一档的存在本身就是修复：以前的实现把这种状态当成"不限制设备"，
+    /// 于是"我还没配对任何设备"被悄悄解释成"谁都能读"。
+    /// </summary>
+    NoTrustedDevices = 3,
 }
 
 /// <summary>
@@ -46,45 +55,83 @@ public readonly record struct ShareDecision(bool Allowed, ShareAccess Level, Sha
     public static ShareDecision Deny(ShareDenyReason reason, DeviceId requester) =>
         new(false, ShareAccess.None, reason, requester);
 
-    /// <summary>拒绝时给对端看的原因。<b>不区分"没这个目录"与"没权限"之外的东西</b>，
-    /// 也不回显白名单内容 —— 那会变成一个可枚举的信息泄露面。</summary>
+    /// <summary>
+    /// 拒绝原因里**能告诉对端**的那部分。原则：可说"为什么不行"，不可说"还有谁能行" ——
+    /// 白名单内容、设备台数、谁被授权过，都不能从这里漏出去。
+    ///
+    /// <see cref="ShareDenyReason.NoTrustedDevices"/> 说的是"还没授权任何设备"而不是
+    /// "没共享"：对端拿到这句话就知道不是网络问题，而它也推不出本机配了几台设备。
+    /// 给操作员看的更细的真话在 <see cref="LocalReasonText"/>。
+    /// </summary>
     public string ReasonText => Reason switch
     {
         ShareDenyReason.NotShared => "对端没有共享这个目录",
         ShareDenyReason.NotInWhitelist => "本机不在该目录的共享白名单里",
+        ShareDenyReason.NoTrustedDevices => "对端还没有授权任何设备读取这个目录",
+        _ => string.Empty,
+    };
+
+    /// <summary>
+    /// 只给本机日志/终端看的真话。区分"没共享"与"配了只读但一个人都授权不了"是
+    /// 排查的关键：两句话都显示成"对面没共享"时，操作员会去查网络。
+    /// </summary>
+    public string LocalReasonText => Reason switch
+    {
+        ShareDenyReason.NotShared => "该目录 share.access=none（明确关掉了共享）",
+        ShareDenyReason.NotInWhitelist => "请求方不在该目录的共享白名单里",
+        ShareDenyReason.NoTrustedDevices =>
+            "该目录已设为只读共享，但没有可授权的设备（未配对任何设备，且未显式允许未配对设备）",
         _ => string.Empty,
     };
 }
 
 /// <summary>
-/// 目录共享策略：访问级别 + 设备白名单。
+/// 目录共享策略：访问级别 + 设备白名单 + 是否显式允许未配对设备。
 ///
-/// 白名单为空 = 所有**已配对**设备（配对本身已经是逐指纹确认过的动作，
-/// 再要求一个个勾选只会让人随手全勾）；非空 = 只有列出的设备。
+/// 白名单为空时**不是**"谁都能读"，而是收窄到已配对设备（配对本身已经是逐指纹确认过的动作，
+/// 再要求一个个勾选只会让人随手全勾）；一台都没配对时**默认谁都不给**，
+/// 只有 <see cref="AllowUnpaired"/> 显式为 true 才回到"不限制设备"。
+///
+/// **这条默认值是修复，不是可选风格。** 以前"没有任何已配对设备"被静默解释成
+/// "不限制对端"，于是一个刚装好、还没配对的实例执行 <c>--serve</c> 就等于对全网开放
+/// （绑 <c>0.0.0.0</c> 时尤其危险）。安全默认必须是否，放宽必须是显式动作。
 /// </summary>
-public readonly record struct SharePolicy(ShareAccess Access, ImmutableArray<DeviceId> With)
+public readonly record struct SharePolicy(ShareAccess Access, ImmutableArray<DeviceId> With, bool AllowUnpaired)
 {
     /// <summary>不共享。</summary>
-    public static SharePolicy Closed => new(ShareAccess.None, []);
+    public static SharePolicy Closed => new(ShareAccess.None, [], false);
 
     /// <summary>
     /// 由配置解析出最终策略。
     ///
-    /// 白名单留空时不等于"谁都能读"，而是**收窄到已配对设备** —— 这利用了已有的
-    /// <c>peers</c> 列表，零额外配置就有默认收窄；只有连一台设备都没配对时才是"不限制"
-    /// （那种情况通常是在手动 <c>--serve</c> 做临时发布，日志里会写明）。
+    /// 优先级：<c>none</c> &gt; 显式白名单 &gt; 已配对设备 &gt; （仅当显式允许）任何人。
+    /// 最后一步是显式开关而不是兜底 —— 兜底的默认值只会是"更宽松"，
+    /// 而安全相关的兜底必须往"更严格"掉。
     /// </summary>
     public static SharePolicy Resolve(
         ShareAccess access,
         ImmutableArray<DeviceId> whitelist,
-        ImmutableArray<DeviceId> paired)
+        ImmutableArray<DeviceId> paired,
+        bool allowUnpaired = false)
     {
         if (access == ShareAccess.None)
         {
             return Closed;
         }
 
-        return new SharePolicy(access, whitelist.IsDefaultOrEmpty ? paired : whitelist);
+        if (!whitelist.IsDefaultOrEmpty)
+        {
+            return new SharePolicy(access, whitelist, allowUnpaired);
+        }
+
+        if (!paired.IsDefaultOrEmpty)
+        {
+            return new SharePolicy(access, paired, allowUnpaired);
+        }
+
+        // 谁都没配对：把"空集合"原样带下去，由 Decide 判定 ——
+        // 空集合 + 未显式允许 = 谁都不给，而不是"谁都可以"。
+        return new SharePolicy(access, [], allowUnpaired);
     }
 
     /// <summary>
@@ -97,7 +144,8 @@ public readonly record struct SharePolicy(ShareAccess Access, ImmutableArray<Dev
     public static SharePolicy FromConfig(
         string? accessText,
         IReadOnlyList<string>? whitelist,
-        IReadOnlyList<string>? paired)
+        IReadOnlyList<string>? paired,
+        bool allowUnpaired = false)
     {
         var text = string.IsNullOrWhiteSpace(accessText) ? ShareAccesses.Read : accessText;
         if (!ShareAccesses.TryParse(text, out var access))
@@ -106,7 +154,7 @@ public readonly record struct SharePolicy(ShareAccess Access, ImmutableArray<Dev
         }
 
         var explicitIds = ParseDevices(whitelist);
-        return Resolve(access, explicitIds, ParseDevices(paired));
+        return Resolve(access, explicitIds, ParseDevices(paired), allowUnpaired);
     }
 
     private static ImmutableArray<DeviceId> ParseDevices(IReadOnlyList<string>? ids)
@@ -130,8 +178,20 @@ public readonly record struct SharePolicy(ShareAccess Access, ImmutableArray<Dev
 
     public bool IsShared => Access != ShareAccess.None;
 
-    /// <summary>白名单为空 = 对所有制已配对设备开放。</summary>
-    public bool IsOpenToAllPeers => With.IsDefaultOrEmpty;
+    /// <summary>
+    /// 对**任何**设备开放。**必须是显式开关的结果**，不能因为"列表为空"就为 true ——
+    /// 那正是本轮修掉的退化路径。
+    /// </summary>
+    public bool IsOpenToAllPeers => IsShared && With.IsDefaultOrEmpty && AllowUnpaired;
+
+    /// <summary>
+    /// 共享了却谁都授权不了：白名单空、没配对任何设备、也没显式允许未配对。
+    ///
+    /// <c>--serve</c> 遇到这个状态直接拒绝启动 —— 让它起来然后对每个连接回 403
+    /// 只会表现成"对面连不上"，而真正的原因（还没配对）在启动时就能说清楚。
+    /// 界面上这个状态也必须说出来，否则"只读共享"的标签等于骗人。
+    /// </summary>
+    public bool HasNoAuthorizedDevice => IsShared && With.IsDefaultOrEmpty && !AllowUnpaired;
 
     /// <summary>
     /// 判定某设备能否访问。**唯一判定点**：服务端发索引前、应答块前都走这里，
@@ -144,9 +204,12 @@ public readonly record struct SharePolicy(ShareAccess Access, ImmutableArray<Dev
             return ShareDecision.Deny(ShareDenyReason.NotShared, requester);
         }
 
-        if (IsOpenToAllPeers)
+        if (With.IsDefaultOrEmpty)
         {
-            return ShareDecision.Allow(Access, requester);
+            // 唯一的两种空集合语义：显式允许 → 放行；否则 → 拒绝（不是放行）。
+            return AllowUnpaired
+                ? ShareDecision.Allow(Access, requester)
+                : ShareDecision.Deny(ShareDenyReason.NoTrustedDevices, requester);
         }
 
         foreach (var device in With)

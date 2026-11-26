@@ -62,21 +62,32 @@ internal static class HostSelfTest
     /// 注意：门禁按 `\bcatch\b` 逐行统计，**注释里出现这个英文词也会被计数** ——
     /// 所以要写"捕获块"而不是那个关键字，否则文档注释会凭空多出冻结预算。
     /// </summary>
-    private static async Task<bool> LoadThrowsAsync(string path)
+    private static async Task<bool> LoadThrowsAsync(string path) => await LoadErrorAsync(path) is not null;
+
+    /// <summary>
+    /// 要求异常消息里出现指定片段：「抛了」不等于「因为对的原因抛」。
+    /// 例：allowUnpaired 与白名单冲突的配置，也可能因为白名单里设备未配对而抛 ——
+    /// 只断言"抛了"就会在错误的修复上保持绿色。
+    /// </summary>
+    private static async Task<bool> LoadThrowsWithAsync(string path, string fragment) =>
+        await LoadErrorAsync(path) is { } message && message.Contains(fragment, StringComparison.Ordinal);
+
+    /// <summary>加载成功返回 null，<see cref="ConfigException"/> 返回其消息（其余异常照常抛）。</summary>
+    private static async Task<string?> LoadErrorAsync(string path)
     {
         try
         {
             await ConfigLoader.LoadAsync(path, CancellationToken.None);
-            return false;
+            return null;
         }
-        catch (ConfigException)
+        catch (ConfigException ex)
         {
-            return true;
+            return ex.Message;
         }
     }
 
     /// <summary>期望覆盖的检查项数量；少于此数说明自检骨架被删过。</summary>
-    public const int MinimumChecks = 74;
+    public const int MinimumChecks = 78;
 
     public static async Task<bool> RunAsync(int injectFailure = 0)
     {
@@ -402,6 +413,47 @@ internal static class HostSelfTest
                 return await LoadThrowsAsync(badPath);
             });
 
+            // allowUnpaired 是"显式放宽设备限制"。它与白名单、access=none 同时出现时永远不生效，
+            // 留着只会让操作员以为"我已经打开了" —— 必须在加载时判死。
+            // 断言带消息片段：否则"白名单里设备未配对"也能让这条绿，等于没测到点子上。
+            await CheckAsync("配置：allowUnpaired 与 access=none 冲突被判错", async () =>
+            {
+                var badPath = Path.Join(liveDir, "bad-share4.json");
+                var escapedTree = liveTree.Replace("\\", "\\\\", StringComparison.Ordinal);
+                await File.WriteAllTextAsync(badPath, $$"""
+                    {
+                      "schemaVersion": 1,
+                      "device": { "id": "", "name": "测试机" },
+                      "folders": [
+                        { "id": "bad", "label": "坏配置", "path": "{{escapedTree}}",
+                          "share": { "access": "none", "allowUnpaired": true } }
+                      ]
+                    }
+                    """);
+
+                return await LoadThrowsWithAsync(badPath, "allowUnpaired");
+            });
+
+            await CheckAsync("配置：allowUnpaired 与共享白名单冲突被判错", async () =>
+            {
+                var badPath = Path.Join(liveDir, "bad-share5.json");
+                var escapedTree = liveTree.Replace("\\", "\\\\", StringComparison.Ordinal);
+                await File.WriteAllTextAsync(badPath, $$"""
+                    {
+                      "schemaVersion": 1,
+                      "device": { "id": "", "name": "测试机" },
+                      "peers": [ { "deviceId": "1111222233334444", "name": "对端" } ],
+                      "folders": [
+                        { "id": "bad", "label": "坏配置", "path": "{{escapedTree}}",
+                          "share": { "access": "read", "with": ["1111222233334444"], "allowUnpaired": true } }
+                      ]
+                    }
+                    """);
+
+                // 白名单设备已配对，所以只可能因为 allowUnpaired 冲突而抛。
+                return await LoadThrowsWithAsync(badPath, "allowUnpaired");
+            });
+
             await CheckAsync("共享：setShare 只接受 none / read", async () =>
             {
                 var rejected = await live.SetShareAsync(new ShareSetDto("live", "write", null), CancellationToken.None);
@@ -414,6 +466,45 @@ internal static class HostSelfTest
                 var reloaded = await ConfigLoader.LoadAsync(liveCfg, CancellationToken.None);
                 var folder = reloaded.Folders.Single(f => f.Id == "live");
                 return result.Ok && folder.Share.Access == "read" && folder.Share.With.Length == 0;
+            });
+
+            // "设为只读"与"真的有人能读"是两件事：这台机器没有已配对设备时谁都读不到，
+            // 启动 --serve 还会被拒。这句提示省掉一次"我明明共享了怎么对面连不上"的排查。
+            await CheckAsync("共享：没有已配对设备时，setShare 会提示「暂时没人能读」", async () =>
+            {
+                var result = await live.SetShareAsync(new ShareSetDto("live", "read", null), CancellationToken.None);
+                return result.Ok && result.Message?.Contains("没有已配对设备", StringComparison.Ordinal) == true;
+            });
+
+            // 改共享设置不该把"临时发布"开关悄悄关掉：那会表现成"对端突然连不上"，
+            // 而没人会想到是上一次点「应用」丢的。
+            await CheckAsync("共享：setShare 不会丢掉 allowUnpaired", async () =>
+            {
+                var tmpDir = Path.Join(liveDir, "unpaired");
+                var tree = Path.Join(tmpDir, "tree");
+                Directory.CreateDirectory(tree);
+                var cfgPath = Path.Join(tmpDir, "fsync.json");
+                var dbPath = Path.Join(tmpDir, "index.db");
+
+                var seed = await ConfigLoader.LoadAsync(cfgPath, CancellationToken.None);
+                await ConfigLoader.SaveAsync(seed with
+                {
+                    Folders =
+                    [
+                        new FolderSection
+                        {
+                            Id = "u",
+                            Label = "临时发布",
+                            Path = tree,
+                            Share = new ShareSection { Access = "read", AllowUnpaired = true },
+                        },
+                    ],
+                }, cfgPath, CancellationToken.None);
+
+                await using var daemon = await DaemonData.OpenAsync(cfgPath, dbPath, CancellationToken.None);
+                var result = await daemon.SetShareAsync(new ShareSetDto("u", "read", null), CancellationToken.None);
+                var reloaded = await ConfigLoader.LoadAsync(cfgPath, CancellationToken.None);
+                return result.Ok && reloaded.Folders.Single(f => f.Id == "u").Share.AllowUnpaired;
             });
 
             await CheckAsync("共享：关掉共享后列表立刻反映（不共享）", async () =>

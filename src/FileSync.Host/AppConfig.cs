@@ -125,6 +125,18 @@ public sealed record ShareSection
     /// 写本机 id 会被判错：那不是"谁能访问我"，是把方向搞反了。
     /// </summary>
     public string[] With { get; init; } = [];
+
+    /// <summary>
+    /// 显式允许**未配对**设备读取（默认 <c>false</c>）。
+    ///
+    /// 只在"白名单为空且一台设备都没配对"时才有意义；那是临时发布/门禁场景，
+    /// 明确写下来才生效。**默认 false 是本轮修掉的洞**：以前这种情况被静默解释成
+    /// "不限制对端"，一个还没配对的实例执行 <c>--serve</c> 就等于对全网开放。
+    ///
+    /// 与"白名单非空"或"<c>access=none</c>"同时出现属于自相矛盾配置，加载时判错 ——
+    /// 一个永远不生效的开关比没有这个开关更坏。
+    /// </summary>
+    public bool AllowUnpaired { get; init; }
 }
 
 /// <summary>已配对的对端。<c>Fingerprint</c> 是用户逐字确认过的证书指纹。</summary>
