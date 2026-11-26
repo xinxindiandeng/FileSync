@@ -35,7 +35,10 @@ internal static partial class Program
             .LogToTrace();
 
     // 隐藏到托盘的窗口没有 MainWindowHandle，按标题兜底查找。
-    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    // LibraryImport 是**精确名**绑定：它不做平台调用的 A/W 后缀探测，
+    // 而 user32.dll 只导出 FindWindowW/A、没有 FindWindow。
+    // 不写 EntryPoint 时，AOT 下第二个实例一启动就 EntryPointNotFoundException（实测见事件日志）。
+    [LibraryImport("user32.dll", EntryPoint = "FindWindowW", StringMarshalling = StringMarshalling.Utf16)]
     private static partial IntPtr FindWindow(string? className, string? windowName);
 
     [LibraryImport("user32.dll")]

@@ -80,13 +80,14 @@ public sealed class PeerConnector : IDisposable
 
         var tcp = new TcpClient();
         PeerConnection? connection = null;
+        SslStream? ssl = null;
 
         try
         {
             await tcp.ConnectAsync(endpoint, deadline.Token).ConfigureAwait(false);
             ConfigureSocket(tcp);
 
-            var ssl = new SslStream(
+            ssl = new SslStream(
                 tcp.GetStream(),
                 leaveInnerStreamOpen: false,
                 PinnedValidator.CreateCallback(expected));
@@ -109,6 +110,7 @@ public sealed class PeerConnector : IDisposable
             }
 
             connection = new PeerConnection(ssl, tcp, expected);
+            ssl = null; // 流所有权已交给连接，失败清理时不得再 Dispose。
             var outcome = await connection.HandshakeAsync(_localHello, deadline.Token).ConfigureAwait(false);
             if (outcome != ConnectOutcome.Connected)
             {
@@ -126,6 +128,7 @@ public sealed class PeerConnector : IDisposable
             }
             else
             {
+                ssl?.Dispose();
                 tcp.Dispose();
             }
 
@@ -150,11 +153,12 @@ public sealed class PeerConnector : IDisposable
         }
 
         PeerConnection? connection = null;
+        SslStream? ssl = null;
 
         try
         {
             ConfigureSocket(tcp);
-            var ssl = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false);
+            ssl = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false);
 
             // 握手超时：对端连上却不发 TLS 数据时会永久占住 accept 调用方，所以必须自己限时。
             using var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -180,8 +184,10 @@ public sealed class PeerConnector : IDisposable
 
             var peerId = DeviceIdentity.DeriveDeviceId(remote);
             connection = new PeerConnection(ssl, tcp, peerId);
+            ssl = null; // 流所有权已交给连接，失败清理时不得再 Dispose。
 
-            var outcome = await connection.HandshakeAsync(_localHello, ct).ConfigureAwait(false);
+            // Hello 也必须限时：对端完成 TLS 后不发 Hello 会永久卡住串行 accept 循环。
+            var outcome = await connection.HandshakeAsync(_localHello, handshakeCts.Token).ConfigureAwait(false);
             if (outcome != ConnectOutcome.Connected)
             {
                 await connection.DisposeAsync().ConfigureAwait(false);
@@ -198,6 +204,7 @@ public sealed class PeerConnector : IDisposable
             }
             else
             {
+                ssl?.Dispose();
                 tcp.Dispose();
             }
 

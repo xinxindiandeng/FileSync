@@ -15,6 +15,9 @@ public sealed class ActivityViewModel : PageViewModel
     private FilterOption _selectedFolder = new("all", "全部文件夹");
     private string _statusText = string.Empty;
 
+    /// <summary>上一轮过滤结果的 seq，用来判断是否真的需要重建列表。</summary>
+    private long[] _lastSeqs = [];
+
     public ActivityViewModel(SyncClient client) : base(client)
     {
         _selectedLevel = LevelOptions[0];
@@ -94,10 +97,16 @@ public sealed class ActivityViewModel : PageViewModel
     {
         var filtered = snapshot.Events.Where(e =>
             (SelectedLevel.Key == "all" || e.Level == SelectedLevel.Key) &&
-            (SelectedFolder.Key == "all" || e.Folder == SelectedFolder.Key));
+            (SelectedFolder.Key == "all" || e.Folder == SelectedFolder.Key)).ToArray();
 
-        OverviewViewModel.Replace(Events, filtered.Select(e => new EventItemViewModel(e)));
-        OnPropertyChanged(nameof(IsEmpty));
+        // 结果没变就不重建：每秒推送重建整表会把时间线滚动位置弹回顶部。
+        var seqs = filtered.Select(e => e.Seq).ToArray();
+        if (!seqs.SequenceEqual(_lastSeqs))
+        {
+            _lastSeqs = seqs;
+            OverviewViewModel.Replace(Events, filtered.Select(e => new EventItemViewModel(e)));
+            OnPropertyChanged(nameof(IsEmpty));
+        }
     }
 
     /// <summary>导出诊断包。成功只显示路径，不自动打开资源管理器（P4：可逆）。</summary>

@@ -3,26 +3,74 @@
 
     <!--
         设计令牌集中定义。
-        页面只引用类名（card / muted / primary），不直接写颜色，
-        后续换主题时只需改这一处。
+        页面只引用类名（card / muted / primary），不直接写颜色。
+        浅色/深色两套令牌放在 ThemeDictionaries 里，切换主题时所有
+        DynamicResource 引用自动换值，视图不用改。
     -->
     <Styles.Resources>
-        <SolidColorBrush x:Key="PageBrush" Color="#F5F6F8" />
-        <SolidColorBrush x:Key="SurfaceBrush" Color="#FFFFFF" />
-        <SolidColorBrush x:Key="SidebarBrush" Color="#0F172A" />
-        <SolidColorBrush x:Key="BorderBrushSoft" Color="#E5E7EB" />
-        <SolidColorBrush x:Key="TextPrimaryBrush" Color="#111827" />
-        <SolidColorBrush x:Key="TextMutedBrush" Color="#6B7280" />
-        <SolidColorBrush x:Key="PrimaryBrush" Color="#2563EB" />
-        <SolidColorBrush x:Key="PrimaryHoverBrush" Color="#1D4ED8" />
-        <SolidColorBrush x:Key="DangerBrush" Color="#DC2626" />
-        <!-- 侧栏是深色面，需要独立的一组前景色；不加这组，视图就会直接写 #FFFFFF（门禁 check-ui-tokens 会红）。 -->
-        <SolidColorBrush x:Key="SidebarTextBrush" Color="#FFFFFF" />
-        <SolidColorBrush x:Key="SidebarMutedBrush" Color="#94A3B8" />
-        <SolidColorBrush x:Key="SidebarSubtleBrush" Color="#64748B" />
-        <!-- 服务状态灯：绿=在线、琥珀=离线。 -->
-        <SolidColorBrush x:Key="StateOkBrush" Color="#22C55E" />
-        <SolidColorBrush x:Key="StateWarnBrush" Color="#F59E0B" />
+        <ResourceDictionary>
+            <ResourceDictionary.ThemeDictionaries>
+                <ResourceDictionary x:Key="Light">
+                    <SolidColorBrush x:Key="PageBrush" Color="#F5F6F8" />
+                    <SolidColorBrush x:Key="SurfaceBrush" Color="#FFFFFF" />
+                    <SolidColorBrush x:Key="SidebarBrush" Color="#0F172A" />
+                    <SolidColorBrush x:Key="BorderBrushSoft" Color="#E5E7EB" />
+                    <SolidColorBrush x:Key="TextPrimaryBrush" Color="#111827" />
+                    <SolidColorBrush x:Key="TextMutedBrush" Color="#6B7280" />
+                    <SolidColorBrush x:Key="PrimaryBrush" Color="#2563EB" />
+                    <SolidColorBrush x:Key="PrimaryHoverBrush" Color="#1D4ED8" />
+                    <SolidColorBrush x:Key="OnPrimaryBrush" Color="#FFFFFF" />
+                    <SolidColorBrush x:Key="DangerBrush" Color="#DC2626" />
+                    <SolidColorBrush x:Key="DangerBorderBrush" Color="#FECACA" />
+                    <SolidColorBrush x:Key="BannerBrush" Color="#EFF6FF" />
+                    <SolidColorBrush x:Key="BannerBorderBrush" Color="#BFDBFE" />
+                    <SolidColorBrush x:Key="ChipBrush" Color="#F3F4F6" />
+                    <SolidColorBrush x:Key="HoverBrush" Color="#F3F4F6" />
+                    <SolidColorBrush x:Key="ProgressTrackBrush" Color="#E5E7EB" />
+                    <!-- 侧栏是深色面，需要独立的一组前景色；不加这组，视图就会直接写 #FFFFFF（门禁 check-ui-tokens 会红）。 -->
+                    <SolidColorBrush x:Key="SidebarTextBrush" Color="#FFFFFF" />
+                    <SolidColorBrush x:Key="SidebarItemBrush" Color="#CBD5E1" />
+                    <SolidColorBrush x:Key="SidebarHoverBrush" Color="#1E293B" />
+                    <SolidColorBrush x:Key="SidebarMutedBrush" Color="#94A3B8" />
+                    <SolidColorBrush x:Key="SidebarSubtleBrush" Color="#64748B" />
+                    <!-- 服务状态灯：绿=在线、琥珀=离线。 -->
+                    <SolidColorBrush x:Key="StateOkBrush" Color="#22C55E" />
+                    <SolidColorBrush x:Key="StateWarnBrush" Color="#F59E0B" />
+                    <!-- 差异视图行底色：绿=新增、红=删除。 -->
+                    <SolidColorBrush x:Key="DiffAddBgBrush" Color="#DCFCE7" />
+                    <SolidColorBrush x:Key="DiffDelBgBrush" Color="#FEE2E2" />
+                </ResourceDictionary>
+
+                <ResourceDictionary x:Key="Dark">
+                    <SolidColorBrush x:Key="PageBrush" Color="#0B1220" />
+                    <SolidColorBrush x:Key="SurfaceBrush" Color="#111827" />
+                    <SolidColorBrush x:Key="SidebarBrush" Color="#080E1A" />
+                    <SolidColorBrush x:Key="BorderBrushSoft" Color="#1F2937" />
+                    <!-- 正文用接近纯白：13px 中文字形在深色面上按 #E5E7EB 渲染会显得发灰、像次要文字。 -->
+                    <SolidColorBrush x:Key="TextPrimaryBrush" Color="#F9FAFB" />
+                    <SolidColorBrush x:Key="TextMutedBrush" Color="#9CA3AF" />
+                    <SolidColorBrush x:Key="PrimaryBrush" Color="#3B82F6" />
+                    <SolidColorBrush x:Key="PrimaryHoverBrush" Color="#60A5FA" />
+                    <SolidColorBrush x:Key="OnPrimaryBrush" Color="#FFFFFF" />
+                    <SolidColorBrush x:Key="DangerBrush" Color="#F87171" />
+                    <SolidColorBrush x:Key="DangerBorderBrush" Color="#7F1D1D" />
+                    <SolidColorBrush x:Key="BannerBrush" Color="#172554" />
+                    <SolidColorBrush x:Key="BannerBorderBrush" Color="#1E3A8A" />
+                    <SolidColorBrush x:Key="ChipBrush" Color="#1F2937" />
+                    <SolidColorBrush x:Key="HoverBrush" Color="#1F2937" />
+                    <SolidColorBrush x:Key="ProgressTrackBrush" Color="#1F2937" />
+                    <SolidColorBrush x:Key="SidebarTextBrush" Color="#FFFFFF" />
+                    <SolidColorBrush x:Key="SidebarItemBrush" Color="#CBD5E1" />
+                    <SolidColorBrush x:Key="SidebarHoverBrush" Color="#1E293B" />
+                    <SolidColorBrush x:Key="SidebarMutedBrush" Color="#94A3B8" />
+                    <SolidColorBrush x:Key="SidebarSubtleBrush" Color="#64748B" />
+                    <SolidColorBrush x:Key="StateOkBrush" Color="#22C55E" />
+                    <SolidColorBrush x:Key="StateWarnBrush" Color="#F59E0B" />
+                    <SolidColorBrush x:Key="DiffAddBgBrush" Color="#0B2E1A" />
+                    <SolidColorBrush x:Key="DiffDelBgBrush" Color="#3A1717" />
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
+        </ResourceDictionary>
     </Styles.Resources>
 
     <!-- 窗口基线与字体 -->
@@ -68,8 +116,8 @@
         <Setter Property="Padding" Value="16" />
     </Style>
     <Style Selector="Border.banner">
-        <Setter Property="Background" Value="#EFF6FF" />
-        <Setter Property="BorderBrush" Value="#BFDBFE" />
+        <Setter Property="Background" Value="{DynamicResource BannerBrush}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource BannerBorderBrush}" />
         <Setter Property="BorderThickness" Value="1" />
         <Setter Property="CornerRadius" Value="8" />
         <Setter Property="Padding" Value="12,8" />
@@ -92,15 +140,27 @@
         <Setter Property="Padding" Value="5,0" />
     </Style>
     <Style Selector="Border.chip">
-        <Setter Property="Background" Value="#F3F4F6" />
+        <Setter Property="Background" Value="{DynamicResource ChipBrush}" />
         <Setter Property="CornerRadius" Value="6" />
         <Setter Property="Padding" Value="8,3" />
+    </Style>
+
+    <!-- 差异视图的行：底色表达增删，前缀由 ViewModel 给出。 -->
+    <Style Selector="Border.diffrow">
+        <Setter Property="Padding" Value="6,1" />
+        <Setter Property="CornerRadius" Value="3" />
+    </Style>
+    <Style Selector="Border.diffrow.diffAdd">
+        <Setter Property="Background" Value="{DynamicResource DiffAddBgBrush}" />
+    </Style>
+    <Style Selector="Border.diffrow.diffDel">
+        <Setter Property="Background" Value="{DynamicResource DiffDelBgBrush}" />
     </Style>
 
     <!-- 侧栏导航按钮 -->
     <Style Selector="Button.nav">
         <Setter Property="Background" Value="Transparent" />
-        <Setter Property="Foreground" Value="#CBD5E1" />
+        <Setter Property="Foreground" Value="{DynamicResource SidebarItemBrush}" />
         <Setter Property="BorderThickness" Value="0" />
         <Setter Property="CornerRadius" Value="8" />
         <Setter Property="Padding" Value="12,10" />
@@ -109,8 +169,8 @@
         <Setter Property="FontSize" Value="14" />
     </Style>
     <Style Selector="Button.nav:pointerover">
-        <Setter Property="Background" Value="#1E293B" />
-        <Setter Property="Foreground" Value="#FFFFFF" />
+        <Setter Property="Background" Value="{DynamicResource SidebarHoverBrush}" />
+        <Setter Property="Foreground" Value="{DynamicResource SidebarTextBrush}" />
     </Style>
     <!--
         FluentTheme 的按钮模板在 hover/pressed 时会直接给 ContentPresenter 设前景色，
@@ -118,22 +178,22 @@
         这里打穿模板层再声明一次。
     -->
     <Style Selector="Button.nav:pointerover /template/ ContentPresenter, Button.nav:pressed /template/ ContentPresenter">
-        <Setter Property="Background" Value="#1E293B" />
-        <Setter Property="Foreground" Value="#FFFFFF" />
+        <Setter Property="Background" Value="{DynamicResource SidebarHoverBrush}" />
+        <Setter Property="Foreground" Value="{DynamicResource SidebarTextBrush}" />
     </Style>
     <Style Selector="Button.nav.active:pointerover /template/ ContentPresenter">
         <Setter Property="Background" Value="{DynamicResource PrimaryBrush}" />
-        <Setter Property="Foreground" Value="#FFFFFF" />
+        <Setter Property="Foreground" Value="{DynamicResource OnPrimaryBrush}" />
     </Style>
     <Style Selector="Button.nav.active">
         <Setter Property="Background" Value="{DynamicResource PrimaryBrush}" />
-        <Setter Property="Foreground" Value="#FFFFFF" />
+        <Setter Property="Foreground" Value="{DynamicResource OnPrimaryBrush}" />
     </Style>
 
     <!-- 操作按钮 -->
     <Style Selector="Button.primary">
         <Setter Property="Background" Value="{DynamicResource PrimaryBrush}" />
-        <Setter Property="Foreground" Value="#FFFFFF" />
+        <Setter Property="Foreground" Value="{DynamicResource OnPrimaryBrush}" />
         <Setter Property="BorderThickness" Value="0" />
         <Setter Property="CornerRadius" Value="8" />
         <Setter Property="Padding" Value="14,8" />
@@ -150,12 +210,12 @@
         <Setter Property="Padding" Value="12,7" />
     </Style>
     <Style Selector="Button.ghost:pointerover">
-        <Setter Property="Background" Value="#F3F4F6" />
+        <Setter Property="Background" Value="{DynamicResource HoverBrush}" />
     </Style>
     <Style Selector="Button.danger">
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
-        <Setter Property="BorderBrush" Value="#FECACA" />
+        <Setter Property="BorderBrush" Value="{DynamicResource DangerBorderBrush}" />
         <Setter Property="BorderThickness" Value="1" />
         <Setter Property="CornerRadius" Value="8" />
         <Setter Property="Padding" Value="10,6" />
@@ -179,7 +239,7 @@
     <Style Selector="ProgressBar">
         <Setter Property="Height" Value="6" />
         <Setter Property="Foreground" Value="{DynamicResource PrimaryBrush}" />
-        <Setter Property="Background" Value="#E5E7EB" />
+        <Setter Property="Background" Value="{DynamicResource ProgressTrackBrush}" />
         <Setter Property="CornerRadius" Value="3" />
     </Style>
 </Styles>

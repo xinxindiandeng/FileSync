@@ -50,6 +50,21 @@ public sealed class SyncClient : IAsyncDisposable
         _ = _ipc.RunAsync(_cts.Token);
     }
 
+    /// <summary>手动重试：跳过剩余退避立刻重连（后台退避最长 30 s）。</summary>
+    public void Reconnect() => _ipc.Wake();
+
+    /// <summary>
+    /// 把刚提交成功的补丁写回本地快照。
+    /// daemon 不持久化外观/托盘类设置（HOST-M03），不回写的话下一拍推送会把开关弹回旧值。
+    /// </summary>
+    public void ApplySettingsPatch(SettingsPatchDto patch)
+    {
+        _store.PatchSettings(patch);
+
+        // 补丁也可能改变外观（主题），立即通知一次，界面不用等下一拍推送。
+        Post(() => Changed?.Invoke());
+    }
+
     /// <summary>读取当前快照。</summary>
     public AppSnapshot Snapshot() => _store.Snapshot();
 
@@ -79,6 +94,46 @@ public sealed class SyncClient : IAsyncDisposable
             IpcProtocol.Methods.FoldersGet,
             Param(new FolderRefDto(folderId), IpcJsonContext.Default.FolderRefDto),
             IpcJsonContext.Default.FolderDetailDto,
+            ct);
+
+    /// <summary>列出文件夹下的文件（服务端递归，最多 500 行）。</summary>
+    public Task<FileListResultDto> GetFilesAsync(string folderId, CancellationToken ct) =>
+        _ipc.RequestAsync(
+            IpcProtocol.Methods.FilesList,
+            Param(new FolderRefDto(folderId), IpcJsonContext.Default.FolderRefDto),
+            IpcJsonContext.Default.FileListResultDto,
+            ct);
+
+    /// <summary>文本预览（服务端 256 KB 上限；二进制返回 Binary=true，不带文本）。</summary>
+    public Task<FilePreviewDto> PreviewFileAsync(string folderId, string relativePath, CancellationToken ct) =>
+        _ipc.RequestAsync(
+            IpcProtocol.Methods.FilesPreview,
+            Param(new FileReadDto(folderId, relativePath), IpcJsonContext.Default.FileReadDto),
+            IpcJsonContext.Default.FilePreviewDto,
+            ct);
+
+    /// <summary>与最近一份历史版本比较。</summary>
+    public Task<FileCompareDto> CompareFileAsync(string folderId, string relativePath, CancellationToken ct) =>
+        _ipc.RequestAsync(
+            IpcProtocol.Methods.FilesCompare,
+            Param(new FileReadDto(folderId, relativePath), IpcJsonContext.Default.FileReadDto),
+            IpcJsonContext.Default.FileCompareDto,
+            ct);
+
+    /// <summary>远端设备的目录树（对端 --serve 暴露的那一份索引）。</summary>
+    public Task<RemoteTreeDto> GetRemoteTreeAsync(string deviceId, CancellationToken ct) =>
+        _ipc.RequestAsync(
+            IpcProtocol.Methods.FilesRemoteList,
+            Param(new RemoteDeviceRefDto(deviceId), IpcJsonContext.Default.RemoteDeviceRefDto),
+            IpcJsonContext.Default.RemoteTreeDto,
+            ct);
+
+    /// <summary>远端文本预览（只读；不做历史版本比较）。</summary>
+    public Task<FilePreviewDto> PreviewRemoteFileAsync(string deviceId, string relativePath, CancellationToken ct) =>
+        _ipc.RequestAsync(
+            IpcProtocol.Methods.FilesRemotePreview,
+            Param(new RemoteReadDto(deviceId, relativePath), IpcJsonContext.Default.RemoteReadDto),
+            IpcJsonContext.Default.FilePreviewDto,
             ct);
 
     /// <summary>查询活动事件。</summary>
@@ -118,6 +173,22 @@ public sealed class SyncClient : IAsyncDisposable
         _ipc.RequestAsync(
             IpcProtocol.Methods.PeersRemove,
             Param(new PeerRemoveDto(deviceId), IpcJsonContext.Default.PeerRemoveDto),
+            IpcJsonContext.Default.CommandResultDto,
+            ct);
+
+    /// <summary>添加同步文件夹（路径来自系统选择器或拖拽）。</summary>
+    public Task<CommandResultDto> AddFolderAsync(string path, CancellationToken ct) =>
+        _ipc.RequestAsync(
+            IpcProtocol.Methods.FoldersAdd,
+            Param(new FolderAddDto(path), IpcJsonContext.Default.FolderAddDto),
+            IpcJsonContext.Default.CommandResultDto,
+            ct);
+
+    /// <summary>移除同步文件夹。磁盘文件由 daemon 保证不动。</summary>
+    public Task<CommandResultDto> RemoveFolderAsync(string folderId, CancellationToken ct) =>
+        _ipc.RequestAsync(
+            IpcProtocol.Methods.FoldersRemove,
+            Param(new FolderRefDto(folderId), IpcJsonContext.Default.FolderRefDto),
             IpcJsonContext.Default.CommandResultDto,
             ct);
 
@@ -236,6 +307,7 @@ public sealed class SyncClient : IAsyncDisposable
         IpcProtocol.Events.Status,
         IpcProtocol.Events.FolderProgress,
         IpcProtocol.Events.FolderState,
+        IpcProtocol.Events.FolderRemoved,
         IpcProtocol.Events.ConflictsChanged,
         IpcProtocol.Events.PeerState,
         IpcProtocol.Events.EventNew,

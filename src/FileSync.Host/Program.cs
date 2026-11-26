@@ -259,7 +259,7 @@ try
     if (args.Length > 0 && !IsDaemonInvocation(args))
     {
         ConsoleOut.Line("用法：FileSync.Host [--version | --selftest [--inject-failure=N]]");
-        ConsoleOut.Line("      FileSync.Host [--config <配置路径>] [--db <索引库路径>]   # 启动 daemon");
+        ConsoleOut.Line("      FileSync.Host [--config <配置路径>] [--db <索引库路径>] [--parent-pid <pid>]   # 启动 daemon");
         ConsoleOut.Line("      FileSync.Host --scan <目录> [--db <索引库路径>] [--folder <文件夹id>] [--config <配置路径>] [--json]");
         ConsoleOut.Line("      FileSync.Host --scan-all [--db] [--config] [--json]");
         ConsoleOut.Line("      FileSync.Host --folders [--db] [--config] [--json]");
@@ -282,7 +282,8 @@ try
         for (var i = 0; i < argv.Length; i++)
         {
             var arg = argv[i];
-            if (arg is "--config" or "--db")
+            // --parent-pid 是 UI 拉起 daemon 时必带的参数：不认它会让 UI 永远连不上（见下）。
+            if (arg is "--config" or "--db" or "--parent-pid")
             {
                 if (i + 1 >= argv.Length)
                 {
@@ -293,7 +294,9 @@ try
                 continue;
             }
 
-            if (arg.StartsWith("--config=", StringComparison.Ordinal) || arg.StartsWith("--db=", StringComparison.Ordinal))
+            if (arg.StartsWith("--config=", StringComparison.Ordinal)
+                || arg.StartsWith("--db=", StringComparison.Ordinal)
+                || arg.StartsWith("--parent-pid=", StringComparison.Ordinal))
             {
                 continue;
             }
@@ -325,6 +328,13 @@ try
 
     using var cts = new CancellationTokenSource();
     ConsoleOut.OnCancel(cts.Cancel);
+
+    // 孤儿守护（daemon 模式）：UI 拉起时带的 --parent-pid 在这里生效。
+    // 之前只有 --serve 分支处理它，daemon 模式既会把它当未知参数退出，也没有守护。
+    if (int.TryParse(ArgValue(args, "--parent-pid"), out var daemonParentPid))
+    {
+        _ = WatchParentAsync(daemonParentPid, cts);
+    }
 
     // 单实例互斥：UI 每次启动都会尝试拉起 daemon，
     // 已有实例时新进程应立刻退出，而不是再开一组管道实例。

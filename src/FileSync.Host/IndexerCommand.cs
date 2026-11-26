@@ -394,7 +394,8 @@ internal static class IndexerCommand
     /// 从路径派生稳定的文件夹 id。用叶子名而不是哈希：人能看懂，也方便 `--folder` 覆盖。
     /// 冲突（两个不同路径同名叶子）由调用方显式给 `--folder` 解决，不在这里猜。
     /// </summary>
-    private static string DeriveFolderId(string fullPath)
+    /// <summary>从路径派生稳定 id。daemon 的 folders.add 复用同一规则，两边 id 不漂移。</summary>
+    internal static string DeriveFolderId(string fullPath)
     {
         var trimmed = fullPath.TrimEnd('\\', '/');
         var leaf = Path.GetFileName(trimmed);

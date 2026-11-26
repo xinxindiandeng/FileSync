@@ -3,7 +3,6 @@
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         xmlns:vm="using:FileSync.Ui.Core.ViewModels"
-        xmlns:arc="https://github.com/AIDotNet/TKCode.Arc"
         mc:Ignorable="d"
         d:DesignWidth="1180" d:DesignHeight="760"
         x:Class="FileSync.Ui.Views.ShellWindow"
@@ -31,6 +30,9 @@
                     <Button Classes="nav" Classes.active="{Binding IsFoldersActive}"
                             Command="{Binding NavigateCommand}" CommandParameter="folders"
                             Content="文件夹" />
+                    <Button Classes="nav" Classes.active="{Binding IsFilesActive}"
+                            Command="{Binding NavigateCommand}" CommandParameter="files"
+                            Content="文件" />
                     <Button Classes="nav" Classes.active="{Binding IsConflictsActive}"
                             Command="{Binding NavigateCommand}" CommandParameter="conflicts">
                         <Grid ColumnDefinitions="*,Auto">
@@ -103,8 +105,8 @@
                         <TextBlock TextWrapping="Wrap" Classes="muted"
                                    Text="界面无法连接本机同步服务。启动服务后会自动重连，已加载的数据会保留。" />
                         <StackPanel Orientation="Horizontal" Spacing="10" Margin="0,6,0,0">
-                            <arc:Button Content="启动同步服务" Classes="primary"
-                                        Command="{Binding StartServiceCommand}" />
+                            <Button Content="启动同步服务" Classes="primary"
+                                    Command="{Binding StartServiceCommand}" />
                             <Button Content="重试连接" Classes="ghost" Command="{Binding RetryCommand}" />
                         </StackPanel>
                         <TextBlock Text="{Binding LastConnectedText}" Classes="muted" FontSize="12" />

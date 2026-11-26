@@ -22,25 +22,34 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
     {
         while (!ct.IsCancellationRequested)
         {
-            // CurrentUserOnly 等价于"按当前用户设置 ACL"，避免其他用户连接（§19.1）。
-            var pipe = new NamedPipeServerStream(
-                IpcProtocol.PipeName,
-                PipeDirection.InOut,
-                MaxInstances,
-                PipeTransmissionMode.Byte,
-                PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+            NamedPipeServerStream? pipe = null;
 
             try
             {
+                // CurrentUserOnly 等价于"按当前用户设置 ACL"，避免其他用户连接（§19.1）。
+                // 构造必须在 try 内：实例耗尽时 Windows 直接抛 IOException，
+                // 落在外面会冲出 RunAsync 让守护进程退出。
+                pipe = new NamedPipeServerStream(
+                    IpcProtocol.PipeName,
+                    PipeDirection.InOut,
+                    MaxInstances,
+                    PipeTransmissionMode.Byte,
+                    PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+
                 await pipe.WaitForConnectionAsync(ct).ConfigureAwait(false);
 
                 // 每个连接独立会话；不 await，让接受循环继续接下一个。
                 var session = new Session(pipe, data, requestShutdown);
                 _ = session.RunAsync(ct);
+                pipe = null; // 所有权已交给会话，catch 不得再 Dispose。
             }
             catch (OperationCanceledException)
             {
-                await pipe.DisposeAsync().ConfigureAwait(false);
+                if (pipe is not null)
+                {
+                    await pipe.DisposeAsync().ConfigureAwait(false);
+                }
+
                 break;
             }
             catch (Exception ex)
@@ -54,7 +63,11 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
                         [new LogField("exception", ex.GetType().Name)],
                         ex);
                 }
-                await pipe.DisposeAsync().ConfigureAwait(false);
+
+                if (pipe is not null)
+                {
+                    await pipe.DisposeAsync().ConfigureAwait(false);
+                }
 
                 // 实例耗尽/管道名冲突等是持续状态：不退避会变成忙等刷日志。
                 if (ct.IsCancellationRequested)
@@ -78,6 +91,9 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
         private readonly object _outboxGate = new();
         private readonly SemaphoreSlim _outboxSignal = new(0, int.MaxValue);
         private volatile bool _subscribed;
+
+        /// <summary>上一拍推送过进度的文件夹 id。用于对比出被移除的文件夹（folder.removed）。</summary>
+        private HashSet<string> _pushedFolderIds = [];
 
         public async Task RunAsync(CancellationToken serverToken)
         {
@@ -227,6 +243,18 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
                         IpcJsonContext.Default.FolderDetailDto);
                 }
 
+                case IpcProtocol.Methods.FoldersAdd:
+                {
+                    var body = Read(request, IpcJsonContext.Default.FolderAddDto)
+                               ?? throw new IpcFaultException("FS-5001", "参数缺失");
+                    return D(await data.AddFolderAsync(body, ct).ConfigureAwait(false),
+                        IpcJsonContext.Default.CommandResultDto);
+                }
+
+                case IpcProtocol.Methods.FoldersRemove:
+                    return D(await data.RemoveFolderAsync(FolderRef(request), ct).ConfigureAwait(false),
+                        IpcJsonContext.Default.CommandResultDto);
+
                 case IpcProtocol.Methods.FoldersFailures:
                 {
                     var body = FolderRef(request);
@@ -245,6 +273,42 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
                 case IpcProtocol.Methods.FoldersRescan:
                     return D(await data.RescanAsync(FolderRef(request).Id, ct).ConfigureAwait(false),
                         IpcJsonContext.Default.CommandResultDto);
+
+                case IpcProtocol.Methods.FilesList:
+                    return D(await data.FilesAsync(FolderRef(request).Id, ct).ConfigureAwait(false),
+                        IpcJsonContext.Default.FileListResultDto);
+
+                case IpcProtocol.Methods.FilesPreview:
+                {
+                    var body = Read(request, IpcJsonContext.Default.FileReadDto)
+                               ?? throw new IpcFaultException("FS-5001", "参数缺失");
+                    return D(await data.PreviewFileAsync(body, ct).ConfigureAwait(false),
+                        IpcJsonContext.Default.FilePreviewDto);
+                }
+
+                case IpcProtocol.Methods.FilesCompare:
+                {
+                    var body = Read(request, IpcJsonContext.Default.FileReadDto)
+                               ?? throw new IpcFaultException("FS-5001", "参数缺失");
+                    return D(await data.CompareFileAsync(body, ct).ConfigureAwait(false),
+                        IpcJsonContext.Default.FileCompareDto);
+                }
+
+                case IpcProtocol.Methods.FilesRemoteList:
+                {
+                    var body = Read(request, IpcJsonContext.Default.RemoteDeviceRefDto)
+                               ?? throw new IpcFaultException("FS-5001", "参数缺失");
+                    return D(await data.RemoteTreeAsync(body, ct).ConfigureAwait(false),
+                        IpcJsonContext.Default.RemoteTreeDto);
+                }
+
+                case IpcProtocol.Methods.FilesRemotePreview:
+                {
+                    var body = Read(request, IpcJsonContext.Default.RemoteReadDto)
+                               ?? throw new IpcFaultException("FS-5001", "参数缺失");
+                    return D(await data.RemotePreviewAsync(body, ct).ConfigureAwait(false),
+                        IpcJsonContext.Default.FilePreviewDto);
+                }
 
                 case IpcProtocol.Methods.ConflictsList:
                     return D(await data.ConflictsAsync(ct).ConfigureAwait(false),
@@ -369,6 +433,17 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
                             EnqueuePush(IpcProtocol.Events.FolderProgress, data.NextSeq(),
                                 D(folder, IpcJsonContext.Default.FolderDto));
                         }
+
+                        // 进度推送是"存在即推"，文件夹被移除后只会从推送里消失；
+                        // UI 侧字典没有删除语义，必须显式补一条 folder.removed。
+                        var currentIds = snapshot.Folders.Select(f => f.Id).ToHashSet();
+                        foreach (var removed in _pushedFolderIds.Where(id => !currentIds.Contains(id)).ToArray())
+                        {
+                            EnqueuePush(IpcProtocol.Events.FolderRemoved, data.NextSeq(),
+                                D(new FolderRefDto(removed), IpcJsonContext.Default.FolderRefDto));
+                        }
+
+                        _pushedFolderIds = currentIds;
 
                         if (tick.ConflictsChanged)
                         {

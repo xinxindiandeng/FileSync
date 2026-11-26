@@ -1,0 +1,349 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using FileSync.Core;
+using FileSync.Engine;
+using FileSync.Ipc;
+using FileSync.Protocol;
+using FileSync.Protocol.Wire;
+using FileSync.Transport;
+
+namespace FileSync.Host;
+
+/// <summary>
+/// 远端浏览（文件页的"远程"一侧）：拨号到已配对设备的 <c>--serve</c>，
+/// 收一份索引做目录树，按块取文本做预览。**不落库、不写磁盘** —— 远端是只读视图，
+/// 真正同步仍走 <c>--pull</c> 那条已经有冲突裁决/版本库的链路。
+///
+/// 协议复用现有对端通道（TLS 固定指纹 + Index 帧 + BlockRequest），所以对端不需要任何新命令。
+/// </summary>
+internal static class RemoteBrowser
+{
+    /// <summary>目录树最多回多少条：够浏览，又不至于把几十万条索引塞进一帧 IPC。</summary>
+    private const int ListLimit = 2000;
+
+    /// <summary>预览读取上限，与本地预览一致（256 KB）。</summary>
+    private const int PreviewMaxBytes = 256 * 1024;
+
+    private static readonly TimeSpan IndexTimeout = TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    /// 解析 <c>host[:port]</c>（也接受 <c>[ipv6]:port</c>）。端口缺省 22000。
+    /// 非法输入返回 null，由调用方转成一条可展示的失败。
+    /// </summary>
+    internal static (string Host, int Port)? ParseAddress(string? address)
+    {
+        var text = address?.Trim();
+        if (string.IsNullOrEmpty(text))
+        {
+            return null;
+        }
+
+        var port = PeerConnector.DefaultPort;
+        string host;
+
+        if (text.StartsWith('['))
+        {
+            var end = text.IndexOf(']');
+            if (end < 0)
+            {
+                return null;
+            }
+
+            host = text[1..end];
+            var rest = text[(end + 1)..];
+            if (rest.Length > 0)
+            {
+                if (!rest.StartsWith(':') || !TryPort(rest[1..], out port))
+                {
+                    return null;
+                }
+            }
+        }
+        else
+        {
+            var first = text.IndexOf(':');
+            var last = text.LastIndexOf(':');
+            if (first >= 0 && first == last)
+            {
+                host = text[..first];
+                if (!TryPort(text[(first + 1)..], out port))
+                {
+                    return null;
+                }
+            }
+            else
+            {
+                // 多个冒号 = 裸 IPv6 字面量，没有端口。
+                host = text;
+            }
+        }
+
+        return string.IsNullOrWhiteSpace(host) ? null : (host, port);
+    }
+
+    private static bool TryPort(string text, out int port) =>
+        int.TryParse(text, out port) && port is > 0 and <= 65535;
+
+    public static async Task<(Session? Session, string? Error)> OpenAsync(
+        PeerSection peer,
+        AppConfig config,
+        string? configPath,
+        CancellationToken ct)
+    {
+        var parsed = ParseAddress(peer.Address);
+        if (parsed is null)
+        {
+            return (null, "设备没有可用地址（到「设备」页填写 host[:port]）");
+        }
+
+        if (!DeviceId.TryParse(peer.DeviceId, out var expected))
+        {
+            return (null, $"设备 ID 不合法：{peer.DeviceId}");
+        }
+
+        var endpoint = await ResolveAsync(parsed.Value.Host, parsed.Value.Port, ct).ConfigureAwait(false);
+        if (endpoint is null)
+        {
+            return (null, $"无法解析地址：{peer.Address}");
+        }
+
+        var identity = DeviceIdentity.LoadOrCreate(PeerCommand.IdentityPath(configPath));
+        var connector = new PeerConnector(
+            identity,
+            CapabilitySet.Parse(["cdc-v1", "versions"]),
+            new IPEndPoint(IPAddress.Loopback, 0),
+            config.Device.Name);
+
+        var dial = await connector.DialAsync(endpoint, expected, ct).ConfigureAwait(false);
+        if (!dial.IsConnected)
+        {
+            connector.Dispose();
+            identity.Dispose();
+            return (null, $"连接失败：{dial.Outcome}");
+        }
+
+        var connection = dial.Connection!;
+        var pipeline = new BlockPipeline(connection, credits: 16, timeout: TimeSpan.FromSeconds(30));
+        var session = new Session(identity, connector, connection, pipeline);
+
+        try
+        {
+            var error = await session.LoadIndexAsync(ct).ConfigureAwait(false);
+            if (error is not null)
+            {
+                await session.DisposeAsync().ConfigureAwait(false);
+                return (null, error);
+            }
+
+            return (session, null);
+        }
+        catch
+        {
+            await session.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private static async Task<IPEndPoint?> ResolveAsync(string host, int port, CancellationToken ct)
+    {
+        if (IPAddress.TryParse(host, out var address))
+        {
+            return new IPEndPoint(address, port);
+        }
+
+        var addresses = await Dns.GetHostAddressesAsync(host, ct).ConfigureAwait(false);
+        return addresses.Length == 0 ? null : new IPEndPoint(addresses[0], port);
+    }
+
+    internal sealed class Session : IAsyncDisposable
+    {
+        private readonly DeviceIdentity _identity;
+        private readonly PeerConnector _connector;
+        private readonly PeerConnection _connection;
+        private readonly BlockPipeline _pipeline;
+
+        public Session(
+            DeviceIdentity identity,
+            PeerConnector connector,
+            PeerConnection connection,
+            BlockPipeline pipeline)
+        {
+            _identity = identity;
+            _connector = connector;
+            _connection = connection;
+            _pipeline = pipeline;
+        }
+
+        /// <summary>对端索引里的文件夹 ID；为空表示还没收到索引。</summary>
+        public string? Folder { get; private set; }
+
+        public IReadOnlyList<RemoteFile> Files { get; private set; } = [];
+
+        public IReadOnlyList<RemoteDir> Directories { get; private set; } = [];
+
+        /// <summary>收索引。返回 null 表示成功，否则是可展示的失败原因。</summary>
+        public async Task<string?> LoadIndexAsync(CancellationToken ct)
+        {
+            var inbox = new IndexInbox();
+            _ = _connection.RunReceiveLoopAsync(
+                (type, flags, payload) =>
+                {
+                    switch (type)
+                    {
+                        case FrameType.Response:
+                            _pipeline.OnFrame(type, flags, payload);
+                            break;
+                        case FrameType.Index:
+                            inbox.Accept(IndexMessage.Parser.ParseFrom(payload.Span));
+                            break;
+                        case FrameType.Ping:
+                            var ping = Ping.Parser.ParseFrom(payload.Span);
+                            _ = _connection.SendAsync(new Ping { Nonce = ping.Nonce }, CancellationToken.None);
+                            break;
+                        default:
+                            break;
+                    }
+
+                    return ValueTask.CompletedTask;
+                },
+                ct);
+
+            IndexMessage[] batches;
+            try
+            {
+                batches = await inbox.Completion.Task.WaitAsync(IndexTimeout, ct).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                // 空文件夹与"对端根本不在 --serve"在协议上都表现为"没有索引帧"，无法区分。
+                return "对端没有推送索引（文件夹为空，或对端未运行 --serve）";
+            }
+
+            Folder = batches.Length == 0
+                ? string.Empty
+                : batches.FirstOrDefault(b => b.Folder.Length > 0)?.Folder ?? string.Empty;
+
+            var files = IndexInbox.ToRemote(batches, out var directories, out _, out _);
+            Files = files;
+            Directories = directories;
+            return null;
+        }
+
+        public RemoteTreeDto ToTree()
+        {
+            var items = new List<RemoteTreeItemDto>(Math.Min(ListLimit, Directories.Count + Files.Count));
+            var truncated = false;
+
+            foreach (var dir in Directories)
+            {
+                if (items.Count >= ListLimit)
+                {
+                    truncated = true;
+                    break;
+                }
+
+                items.Add(new RemoteTreeItemDto(dir.Path, true, 0, FromTicks(dir.MtimeUtcTicks)));
+            }
+
+            if (!truncated)
+            {
+                foreach (var file in Files)
+                {
+                    if (file.Entry.Deleted)
+                    {
+                        continue;
+                    }
+
+                    if (items.Count >= ListLimit)
+                    {
+                        truncated = true;
+                        break;
+                    }
+
+                    items.Add(new RemoteTreeItemDto(file.Path, false, file.Size, FromTicks(file.MtimeUtcTicks)));
+                }
+            }
+
+            return new RemoteTreeDto(true, null, Folder ?? string.Empty, [.. items], truncated);
+        }
+
+        /// <summary>按块的顺序取前缀，最多 <see cref="PreviewMaxBytes"/>；含 NUL 判二进制。</summary>
+        public async ValueTask<FilePreviewDto> PreviewAsync(string relativePath, CancellationToken ct)
+        {
+            var rel = (relativePath ?? string.Empty).Replace('\\', '/').TrimStart('/');
+            var file = Files.FirstOrDefault(f =>
+                !f.Entry.Deleted && string.Equals(f.Path, rel, StringComparison.OrdinalIgnoreCase));
+            if (file is null)
+            {
+                return new FilePreviewDto(rel, 0, DateTimeOffset.MinValue, null, false, false,
+                    "远端索引里没有这个文件（刷新后重试）");
+            }
+
+            var modified = FromTicks(file.MtimeUtcTicks);
+            var buffer = new MemoryStream();
+
+            for (var i = 0; i < file.Blocks.Count && buffer.Length < PreviewMaxBytes; i++)
+            {
+                var result = await _pipeline.RequestAsync(
+                    new BlockRequest
+                    {
+                        Folder = Folder ?? string.Empty,
+                        Path = file.Path,
+                        BlockIdx = i,
+                        Hash = Google.Protobuf.ByteString.CopyFrom(PeerCommand.ToArray(file.Blocks[i].Hash)),
+                    },
+                    ct).ConfigureAwait(false);
+
+                if (!result.IsOk)
+                {
+                    buffer.Dispose();
+                    return new FilePreviewDto(rel, file.Size, modified, null, false, false,
+                        $"取块失败：{result.Status}");
+                }
+
+                var payload = result.Payload!;
+                try
+                {
+                    buffer.Write(payload.Data.Span);
+                }
+                finally
+                {
+                    payload.Dispose();
+                }
+            }
+
+            var bytes = buffer.ToArray();
+            buffer.Dispose();
+
+            var truncated = file.Size > bytes.Length;
+            if (bytes.Length > PreviewMaxBytes)
+            {
+                bytes = bytes[..PreviewMaxBytes];
+                truncated = true;
+            }
+
+            var binary = bytes.AsSpan(0, Math.Min(bytes.Length, 8 * 1024)).IndexOf((byte)0) >= 0;
+            var text = binary ? null : Encoding.UTF8.GetString(bytes);
+            if (text is not null && text.Length > 0 && text[0] == '\uFEFF')
+            {
+                text = text[1..];
+            }
+
+            return new FilePreviewDto(rel, file.Size, modified, text, binary, truncated, null);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            _pipeline.Dispose();
+            await _connection.DisposeAsync().ConfigureAwait(false);
+            _connector.Dispose();
+            _identity.Dispose();
+        }
+
+        private static DateTimeOffset FromTicks(long ticks) =>
+            ticks <= 0 || ticks > DateTime.MaxValue.Ticks
+                ? DateTimeOffset.MinValue
+                : new DateTimeOffset(new DateTime(ticks, DateTimeKind.Utc));
+    }
+}

@@ -34,6 +34,12 @@ public sealed class IpcClient : IAsyncDisposable
     private int _nextId;
     private volatile bool _connected;
 
+    /// <summary>连接循环单飞标志：Start/重试被重复调用时不允许起第二条循环。</summary>
+    private int _running;
+
+    /// <summary>当前退避等待的取消源，手动重试用它跳过剩余等待。</summary>
+    private CancellationTokenSource? _retryDelay;
+
     /// <summary>握手成功。</summary>
     public event Action? Connected;
 
@@ -61,54 +67,92 @@ public sealed class IpcClient : IAsyncDisposable
     /// </summary>
     public async Task RunAsync(CancellationToken ct)
     {
+        // 单飞：UI 的"启动服务/重试连接"按钮都会再调一次 Start。
+        // 两条循环同时存在会互相覆盖 _pipe，表现为连接反复抖动、永远停在"正在连接"。
+        if (Interlocked.Exchange(ref _running, 1) == 1)
+        {
+            return;
+        }
+
         var attempt = 0;
 
-        while (!ct.IsCancellationRequested)
+        try
         {
-            try
+            while (!ct.IsCancellationRequested)
             {
-                await ConnectAsync(ct).ConfigureAwait(false);
-                attempt = 0;
-                _connected = true;
-                Connected?.Invoke();
-
-                await ReadLoopAsync(ct).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (IpcIncompatibleException ex)
-            {
-                _connected = false;
-                Incompatible?.Invoke(ex.Message);
-            }
-            catch (Exception)
-            {
-                _connected = false;
-            }
-            finally
-            {
-                Cleanup();
-                if (!ct.IsCancellationRequested)
+                try
                 {
-                    Disconnected?.Invoke();
+                    await ConnectAsync(ct).ConfigureAwait(false);
+                    attempt = 0;
+                    _connected = true;
+                    Connected?.Invoke();
+
+                    await ReadLoopAsync(ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (IpcIncompatibleException ex)
+                {
+                    _connected = false;
+                    Incompatible?.Invoke(ex.Message);
+                }
+                catch (Exception)
+                {
+                    _connected = false;
+                }
+                finally
+                {
+                    Cleanup();
+                    if (!ct.IsCancellationRequested)
+                    {
+                        Disconnected?.Invoke();
+                    }
+                }
+
+                if (ct.IsCancellationRequested)
+                {
+                    break;
+                }
+
+                using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                _retryDelay = delayCts;
+                try
+                {
+                    await Task.Delay(BackoffPolicy.NextDelay(attempt++), delayCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    // 手动重试：跳过剩余退避，马上进入下一轮。
+                    attempt = 0;
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                finally
+                {
+                    _retryDelay = null;
                 }
             }
+        }
+        finally
+        {
+            Volatile.Write(ref _running, 0);
+        }
+    }
 
-            if (ct.IsCancellationRequested)
-            {
-                break;
-            }
-
-            try
-            {
-                await Task.Delay(BackoffPolicy.NextDelay(attempt++), ct).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
+    /// <summary>手动重试：打断当前退避等待，立即重新连接（"重试连接"按钮）。</summary>
+    public void Wake()
+    {
+        try
+        {
+            _retryDelay?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // 退避刚结束、取消源已被释放：下一轮本来就会开始，无需处理。
         }
     }
 

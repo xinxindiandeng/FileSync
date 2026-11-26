@@ -185,6 +185,60 @@ public sealed class FolderStore
         }
     }
 
+    /// <summary>
+    /// 删除一个文件夹及其全部索引数据（目录树、块、journal、冲突、失败项、对端进度）。
+    /// 只清索引，**不碰磁盘文件**——"移除同步"不该被解释成"删数据"。
+    /// 孤儿块/路径缓存按"不在 entry 里"全局清，一次顺手带走历史遗留。
+    /// </summary>
+    public async ValueTask<bool> DeleteAsync(string id, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(id);
+
+        await _store.WriteGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            using var transaction = _store.BeginImmediate();
+            var connection = transaction.Connection!;
+
+            using var entries = connection.CreateCommand();
+            entries.Transaction = transaction;
+            entries.CommandText = "DELETE FROM entry WHERE folder_id = $id";
+            entries.Parameters.AddWithValue("$id", id);
+            entries.ExecuteNonQuery();
+
+            // ponytail: 每条 DELETE 单独发命令——多语句批里参数绑定不可靠，不值得赌。
+            // path_cache 在 V7 已删除（见 IndexStore.V7Schema），不在清理清单里。
+            string[] cleanupStatements =
+            [
+                "DELETE FROM block WHERE entry_id NOT IN (SELECT id FROM entry)",
+                "DELETE FROM journal WHERE folder_id = $id",
+                "DELETE FROM conflict WHERE folder_id = $id",
+                "DELETE FROM file_failure WHERE folder_id = $id",
+                "DELETE FROM peer_folder_state WHERE folder_id = $id",
+                "DELETE FROM folder WHERE id = $id",
+            ];
+            foreach (var statement in cleanupStatements)
+            {
+                using var command = connection.CreateCommand();
+                command.Transaction = transaction;
+                command.CommandText = statement;
+                command.Parameters.AddWithValue("$id", id);
+                command.ExecuteNonQuery();
+            }
+
+            transaction.Commit();
+            return true;
+        }
+        catch (SqliteException ex)
+        {
+            throw new StorageException($"删除文件夹索引失败：{PathGuard.SanitizeForLog(id)}", ex);
+        }
+        finally
+        {
+            _store.WriteGate.Release();
+        }
+    }
+
     private const string SelectFolder =
         "SELECT id, label, local_path, type, block_policy, index_id, paused, root_entry_id FROM folder";
 

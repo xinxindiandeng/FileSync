@@ -140,7 +140,22 @@ public sealed class TransferExecutor
         {
             ct.ThrowIfCancellationRequested();
 
-            var outcome = await TransferFileAsync(plan.FolderId, planned, ct).ConfigureAwait(false);
+            TransferOutcome outcome;
+            try
+            {
+                outcome = await TransferFileAsync(plan.FolderId, planned, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // 用户取消必须中止整轮。
+                throw;
+            }
+            catch (Exception ex)
+            {
+                // 单条失败不中断整轮（本方法承诺）：未归类的 I/O 异常也只落到这一条文件上。
+                outcome = Fail(planned.Item, 0, BlockFetchStatus.PeerError, ex.Message, path: planned.Item.Path);
+            }
+
             outcomes.Add(outcome);
 
             if (outcome.Committed)

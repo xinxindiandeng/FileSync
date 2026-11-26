@@ -57,6 +57,9 @@ public sealed class StateStore
                 case IpcProtocol.Events.FolderState:
                     ApplyFolder(envelope.Payload);
                     break;
+                case IpcProtocol.Events.FolderRemoved:
+                    ApplyFolderRemoved(envelope.Payload);
+                    break;
                 case IpcProtocol.Events.ConflictsChanged:
                     ApplyConflicts(envelope.Payload);
                     break;
@@ -115,6 +118,38 @@ public sealed class StateStore
         }
     }
 
+    /// <summary>
+    /// 把 UI 刚提交的补丁合并进本地快照。
+    /// daemon 对语言/主题/托盘等 UI 自有设置只回执不落盘，合并后界面才不会每秒被弹回默认值。
+    /// </summary>
+    public void PatchSettings(SettingsPatchDto patch)
+    {
+        lock (_gate)
+        {
+            if (_settings is null)
+            {
+                return;
+            }
+
+            _settings = _settings with
+            {
+                AutoStart = patch.AutoStart ?? _settings.AutoStart,
+                CloseToTray = patch.CloseToTray ?? _settings.CloseToTray,
+                Language = patch.Language ?? _settings.Language,
+                Theme = patch.Theme ?? _settings.Theme,
+                Accent = patch.Accent ?? _settings.Accent,
+                Motion = patch.Motion ?? _settings.Motion,
+                ListenPort = patch.ListenPort ?? _settings.ListenPort,
+                LimitUpKbps = patch.LimitUpKbps ?? _settings.LimitUpKbps,
+                LimitDownKbps = patch.LimitDownKbps ?? _settings.LimitDownKbps,
+                // daemon 对空索引路径视为"不修改"，这里保持同一语义。
+                IndexPath = string.IsNullOrWhiteSpace(patch.IndexPath) ? _settings.IndexPath : patch.IndexPath,
+                LogLevel = patch.LogLevel ?? _settings.LogLevel,
+                ConcurrentConnections = patch.ConcurrentConnections ?? _settings.ConcurrentConnections,
+            };
+        }
+    }
+
     /// <summary>生成不可变快照。排序规则固定，避免每次刷新顺序抖动。</summary>
     public AppSnapshot Snapshot()
     {
@@ -147,6 +182,16 @@ public sealed class StateStore
         if (dto is not null)
         {
             _folders[dto.Id] = dto;
+        }
+    }
+
+    /// <summary>folder.removed 只带 id：进度推送是"存在即推"，缺席不带信息，删除必须显式说。</summary>
+    private void ApplyFolderRemoved(System.Text.Json.JsonElement? payload)
+    {
+        var dto = Read<FolderRefDto>(payload, IpcJsonContext.Default.FolderRefDto);
+        if (dto is not null)
+        {
+            _folders.Remove(dto.Id);
         }
     }
 

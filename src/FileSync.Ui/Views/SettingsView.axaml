@@ -3,7 +3,6 @@
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
              xmlns:vm="using:FileSync.Ui.Core.ViewModels"
-             xmlns:arc="https://github.com/AIDotNet/TKCode.Arc"
              mc:Ignorable="d"
              d:DesignWidth="900" d:DesignHeight="640"
              x:Class="FileSync.Ui.Views.SettingsView"
@@ -15,8 +14,8 @@
             <Border Classes="banner" IsVisible="{Binding RestartRequired}">
                 <Grid ColumnDefinitions="*,Auto">
                     <TextBlock Text="部分设置需要重启同步服务后生效。" VerticalAlignment="Center" />
-                    <arc:Button Grid.Column="1" Content="重启服务" Classes="primary"
-                                Command="{Binding RestartCommand}" />
+                    <Button Grid.Column="1" Content="重启服务" Classes="primary"
+                            Command="{Binding RestartCommand}" />
                 </Grid>
             </Border>
 
@@ -100,7 +99,8 @@
                             <TextBlock Text="索引文件路径" />
                             <TextBlock Text="修改后需要重启服务" Classes="label" />
                         </StackPanel>
-                        <TextBox Grid.Column="1" Text="{Binding IndexPath, Mode=TwoWay}" Width="320" />
+                        <!-- 逐字符提交会给 daemon 刷一串无效写；失焦才提交。 -->
+                        <TextBox Grid.Column="1" Text="{Binding IndexPath, Mode=TwoWay, UpdateSourceTrigger=LostFocus}" Width="320" />
                     </Grid>
                     <Grid ColumnDefinitions="*,Auto">
                         <TextBlock Text="日志级别" VerticalAlignment="Center" />

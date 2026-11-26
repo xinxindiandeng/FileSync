@@ -1,6 +1,7 @@
 using FileSync.Ipc;
 using FileSync.Ui.Core.Connection;
 using FileSync.Ui.Core.Mvvm;
+using FileSync.Ui.Core.State;
 
 namespace FileSync.Ui.Core.ViewModels;
 
@@ -15,6 +16,9 @@ public sealed class SettingsViewModel : PageViewModel
     private string _statusText = string.Empty;
     private bool _restartRequired;
     private string _version = "—";
+
+    /// <summary>上一次灌进控件的设置。值没变就不重灌，否则每拍推送都会打断正在编辑的输入框。</summary>
+    private SettingsDto? _appliedSettings;
 
     public SettingsViewModel(SyncClient client) : base(client)
     {
@@ -91,17 +95,20 @@ public sealed class SettingsViewModel : PageViewModel
     public override void Refresh()
     {
         var settings = Client.Snapshot().Settings;
-        if (settings is null)
+        if (settings is null || settings == _appliedSettings)
         {
             return;
         }
+
+        _appliedSettings = settings;
 
         // 抑制回写：加载设置不能触发一轮新的"保存"。
         _suppress = true;
         try
         {
             Language = Pick(LanguageOptions, settings.Language);
-            Theme = Pick(ThemeOptions, settings.Theme);
+            // 本地保存过的主题优先：daemon 每次握手都回"跟随系统"，不能把用户选择覆盖掉。
+            Theme = Pick(ThemeOptions, AppearanceStore.Theme ?? settings.Theme);
             Accent = Pick(AccentOptions, settings.Accent);
             Motion = Pick(MotionOptions, settings.Motion);
             AutoStart = settings.AutoStart;
@@ -144,6 +151,20 @@ public sealed class SettingsViewModel : PageViewModel
             var result = await Client.UpdateSettingsAsync(patch, CancellationToken.None);
             RestartRequired = result.RestartRequired;
             StatusText = result.Message ?? (result.Ok ? "已保存" : "保存失败");
+
+            if (result.Ok)
+            {
+                // daemon 不回显 UI 自有设置，本地合并一次，开关才不会下一秒弹回去。
+                Client.ApplySettingsPatch(patch);
+                AppearanceStore.SaveTheme(patch.Theme ?? Theme.Key);
+                _appliedSettings = Client.Snapshot().Settings;
+            }
+            else
+            {
+                // 失败按设计回滚控件到服务端值（§6.6 验收 3：不允许 UI 与 daemon 不一致）。
+                _appliedSettings = null;
+                Refresh();
+            }
         }
         catch (Exception ex)
         {
@@ -170,14 +191,28 @@ public sealed class SettingsViewModel : PageViewModel
 
     private async Task RestartAsync()
     {
+        StatusText = "正在重启同步服务…";
         try
         {
-            // 演示版用空补丁触发服务端重启确认；真实产品走 service.restart。
-            var result = await Client.UpdateSettingsAsync(
-                new SettingsPatchDto(null, null, null, null, null, null, null, null, null, null, null, null),
-                CancellationToken.None);
-            RestartRequired = result.RestartRequired;
-            StatusText = "已请求重启同步服务";
+            await Client.ShutdownDaemonAsync(CancellationToken.None);
+
+            // 等旧进程真正退出：单实例互斥体没释放就拉起新进程，新进程会以"已在运行"直接退出。
+            for (var i = 0; i < 30 && Client.IsConnected; i++)
+            {
+                await Task.Delay(100);
+            }
+
+            await Task.Delay(200);
+
+            if (DaemonLauncher.TryStart(out var message))
+            {
+                RestartRequired = false;
+                StatusText = "服务正在重启，界面会自动重连…";
+            }
+            else
+            {
+                StatusText = message;
+            }
         }
         catch (Exception ex)
         {

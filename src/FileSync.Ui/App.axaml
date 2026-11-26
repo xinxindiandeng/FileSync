@@ -2,8 +2,7 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:vm="using:FileSync.Ui.Core.ViewModels"
              xmlns:views="using:FileSync.Ui.Views"
-             x:Class="FileSync.Ui.App"
-             RequestedThemeVariant="Light">
+             x:Class="FileSync.Ui.App">
 
     <!-- 全局样式集中在 Styles.axaml，避免每个 View 各写一份颜色。 -->
     <Application.Styles>
@@ -22,6 +21,9 @@
         </DataTemplate>
         <DataTemplate DataType="{x:Type vm:FoldersViewModel}">
             <views:FoldersView />
+        </DataTemplate>
+        <DataTemplate DataType="{x:Type vm:FilesViewModel}">
+            <views:FilesView />
         </DataTemplate>
         <DataTemplate DataType="{x:Type vm:ConflictsViewModel}">
             <views:ConflictsView />

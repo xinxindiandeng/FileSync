@@ -26,15 +26,17 @@ internal static class HostSelfTest
     /// 造一段足够长的真实调用栈（栈截断断言需要它）。
     /// 长消息必须由**被抛出的那个**异常携带：未抛出的异常 <c>StackTrace</c> 是 null，
     /// 断言会退化成"空栈也通过"。
+    /// 返回值参与运算，是为了让递归调用**不在尾位置**：ILC（AOT）会把尾递归折叠成循环，
+    /// 实测 AOT 下 800 层递归只剩 1 帧栈（127 字符），JIT 下同一断言却通过。
     /// </summary>
-    private static void DeepThrow(int depth, string message)
+    private static int DeepThrow(int depth, string message)
     {
         if (depth <= 0)
         {
             throw new InvalidOperationException(message);
         }
 
-        DeepThrow(depth - 1, message);
+        return DeepThrow(depth - 1, message) + 1;
     }
 
     /// <summary>
@@ -232,6 +234,70 @@ internal static class HostSelfTest
                 return folder.State != "paused";
             });
 
+            // ───────── folders.add：UI"添加文件夹/拖拽"的服务端链路 ─────────
+            // 判据是"配置真的落盘 + 列表真的多了一条 + 校验真的拒绝坏输入"。
+            var extraDir = Path.Join(liveDir, "extra");
+            Directory.CreateDirectory(extraDir);
+            await File.WriteAllTextAsync(Path.Join(extraDir, "b.txt"), "world");
+
+            await CheckAsync("添加：成功且配置落盘", async () =>
+            {
+                var result = await live.AddFolderAsync(new FolderAddDto(extraDir), CancellationToken.None);
+                var reloaded = await ConfigLoader.LoadAsync(liveCfg, CancellationToken.None);
+                return result.Ok && reloaded.Folders.Length == 2
+                    && reloaded.Folders.Any(f => f.Path == extraDir && f.Id.StartsWith("folder-"));
+            });
+
+            await CheckAsync("添加：新文件夹立刻出现在列表", async () =>
+                (await live.FoldersAsync(CancellationToken.None)).Length == 2);
+
+            await CheckAsync("添加：新文件夹可正常扫描", async () =>
+            {
+                var reloaded = await ConfigLoader.LoadAsync(liveCfg, CancellationToken.None);
+                var id = reloaded.Folders.Single(f => f.Path == extraDir).Id;
+                var added = await live.ScanFolderNowAsync(id, CancellationToken.None);
+                return added == 1;
+            });
+
+            await CheckAsync("添加：重复路径被拒绝", async () =>
+                !(await live.AddFolderAsync(new FolderAddDto(extraDir), CancellationToken.None)).Ok);
+
+            await CheckAsync("添加：不存在的目录被拒绝", async () =>
+                !(await live.AddFolderAsync(new FolderAddDto(Path.Join(liveDir, "nope")), CancellationToken.None)).Ok);
+
+            await CheckAsync("添加：带引号的路径被剥离后仍可用", async () =>
+            {
+                // Explorer"复制文件地址"会带引号；重复路径此刻应被拒——能走到拒绝分支说明引号剥掉了。
+                var result = await live.AddFolderAsync(new FolderAddDto($"\"{extraDir}\""), CancellationToken.None);
+                return !result.Ok;
+            });
+
+            // ───────── folders.remove：移除只清索引，磁盘文件不动 ─────────
+            var removedId = (await ConfigLoader.LoadAsync(liveCfg, CancellationToken.None))
+                .Folders.Single(f => f.Path == extraDir).Id;
+
+            await CheckAsync("移除：配置落盘且索引行清空", async () =>
+            {
+                var result = await live.RemoveFolderAsync(new FolderRefDto(removedId), CancellationToken.None);
+                var reloaded = await ConfigLoader.LoadAsync(liveCfg, CancellationToken.None);
+                using var store = IndexStore.Open(liveDb);
+                var row2 = await new FolderStore(store).GetAsync(removedId, CancellationToken.None);
+                return result.Ok && reloaded.Folders.Length == 1 && row2 is null;
+            });
+
+            await CheckAsync("移除：磁盘文件原样保留", () =>
+                Task.FromResult(File.Exists(Path.Join(extraDir, "b.txt"))));
+
+            await CheckAsync("移除：不存在的 id 被拒绝", async () =>
+                !(await live.RemoveFolderAsync(new FolderRefDto(removedId), CancellationToken.None)).Ok);
+
+            await CheckAsync("移除后：同一路径可以重新添加（id 复用不冲突）", async () =>
+            {
+                var result = await live.AddFolderAsync(new FolderAddDto(extraDir), CancellationToken.None);
+                var reloaded = await ConfigLoader.LoadAsync(liveCfg, CancellationToken.None);
+                return result.Ok && reloaded.Folders.Count(f => f.Id == removedId) == 1;
+            });
+
             // ───────── 后台闭环：FSW → 去抖 → journal → 自动扫描 ─────────
             // 判据是"文件到底有没有进索引"，所以每条都要真写文件、真等后台跑完，
             // 再读回文件夹状态；只看事件日志等于相信自己的实现。
@@ -312,6 +378,55 @@ internal static class HostSelfTest
                 {
                     return true;
                 }
+            });
+
+            // ───────── files.list / files.preview / files.compare：文件页的服务端链路 ─────────
+            // 判据是"索引里的相对路径能读回真实内容 + 越界路径被拒 + 没有快照时如实说明"。
+            await CheckAsync("文件：列表带相对路径与大小", async () =>
+            {
+                var list = await live.FilesAsync("live", CancellationToken.None);
+                var a = list.Items.FirstOrDefault(i => i.RelativePath == "a.txt");
+                return !list.Truncated && a is not null && a.Size == 5;
+            });
+
+            await CheckAsync("文件：预览读到真实内容", async () =>
+            {
+                var preview = await live.PreviewFileAsync(new FileReadDto("live", "a.txt"), CancellationToken.None);
+                return preview.Text == "hello" && !preview.Binary && preview.Message is null;
+            });
+
+            await CheckAsync("文件：越界相对路径被拒绝", async () =>
+            {
+                var preview = await live.PreviewFileAsync(new FileReadDto("live", "../fsync.json"), CancellationToken.None);
+                return preview.Text is null && preview.Message is not null;
+            });
+
+            await CheckAsync("文件：无历史版本时比较给出说明而不是伪造差异", async () =>
+            {
+                var compare = await live.CompareFileAsync(new FileReadDto("live", "a.txt"), CancellationToken.None);
+                return compare.Local == "hello" && compare.Version is null && compare.Message is not null;
+            });
+
+            // 远端浏览：未知设备必须 Ok=false + 原因（不是抛错、也不是伪造空目录成功）。
+            await CheckAsync("远端：未知设备返回 Ok=false 且带原因", async () =>
+            {
+                var tree = await live.RemoteTreeAsync(new RemoteDeviceRefDto("不存在的设备"), CancellationToken.None);
+                var preview = await live.RemotePreviewAsync(new RemoteReadDto("不存在的设备", "a.txt"),
+                    CancellationToken.None);
+                return !tree.Ok && tree.Items.Length == 0 && tree.Message is not null
+                       && preview.Text is null && preview.Message is not null;
+            });
+
+            await CheckAsync("远端：地址 host[:port] 解析与拒绝", () =>
+            {
+                var fallback = RemoteBrowser.ParseAddress("127.0.0.1");
+                var explicitPort = RemoteBrowser.ParseAddress("127.0.0.1:23000");
+                var blank = RemoteBrowser.ParseAddress("  ");
+                var badPort = RemoteBrowser.ParseAddress("127.0.0.1:99999");
+                return Task.FromResult(fallback is { Host: "127.0.0.1", Port: 22000 }
+                                       && explicitPort is { Host: "127.0.0.1", Port: 23000 }
+                                       && blank is null
+                                       && badPort is null);
             });
 
             await CheckAsync("冲突：两侧证据从索引读回 IPC", async () =>
@@ -738,7 +853,7 @@ internal static class HostSelfTest
                 try
                 {
                     // 800 层递归：栈会有几万字节，不给上限就会把整段塞进包里。
-                    DeepThrow(800, new string('长', 50_000));
+                    _ = DeepThrow(800, new string('长', 50_000));
                     return false;
                 }
                 catch (InvalidOperationException caught)

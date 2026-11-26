@@ -3,6 +3,8 @@ using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
 using Avalonia.Platform;
+using Avalonia.Styling;
+using FileSync.Ui.Core.State;
 using FileSync.Ui.Core.ViewModels;
 using FileSync.Ui.Views;
 
@@ -27,7 +29,8 @@ public partial class App : Application
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
             _shell = new ShellViewModel();
-            var window = new ShellWindow { DataContext = _shell };
+            var shell = _shell;
+            var window = new ShellWindow { DataContext = shell };
             desktop.MainWindow = window;
 
             // 托盘常驻：关窗口只是隐藏，同步继续（§13.2 不变量 3）。
@@ -35,20 +38,35 @@ public partial class App : Application
 
             // 先启动连接循环，再尝试拉起演示 daemon。
             // 如果 daemon 已经在运行，Host 的单实例互斥会让新进程立即退出。
-            _shell.Start();
-            _shell.TryStartDaemon();
+            shell.Start();
+            shell.TryStartDaemon();
+
+            // 主题由设置驱动：设置页改一次，Changed 回调立刻换肤。
+            shell.Client.Changed += ApplyTheme;
+            ApplyTheme();
 
             desktop.Exit += async (_, _) =>
             {
+                shell.Client.Changed -= ApplyTheme;
                 _tray?.Dispose();
-                if (_shell is not null)
-                {
-                    await _shell.DisposeAsync();
-                }
+                await shell.DisposeAsync();
             };
         }
 
         base.OnFrameworkInitializationCompleted();
+    }
+
+    /// <summary>把设置里的主题应用到整个应用（Changed 已切回 UI 线程）。</summary>
+    private void ApplyTheme()
+    {
+        // 本地文件优先：daemon 不持久化外观设置，每次握手都会把这些字段回成默认值。
+        var theme = AppearanceStore.Theme ?? _shell?.Client.Snapshot().Settings?.Theme;
+        RequestedThemeVariant = theme switch
+        {
+            "dark" => ThemeVariant.Dark,
+            "light" => ThemeVariant.Light,
+            _ => ThemeVariant.Default,
+        };
     }
 
     private void SetupTray(IClassicDesktopStyleApplicationLifetime desktop, Window window)

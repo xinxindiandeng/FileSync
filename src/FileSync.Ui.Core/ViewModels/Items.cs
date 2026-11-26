@@ -1,4 +1,5 @@
 using FileSync.Ipc;
+using FileSync.Ui.Core.Diffs;
 using FileSync.Ui.Core.Formatting;
 using FileSync.Ui.Core.Mvvm;
 
@@ -67,9 +68,11 @@ public sealed class ConflictItemViewModel : ObservableObject
         IfUnchanged = dto.IfUnchanged;
 
         // 命令挂在卡片上，XAML 不需要 RelativeSource 去父级找命令。
-        KeepLocalCommand = new AsyncRelayCommand(() => resolve?.Invoke(this, "local") ?? Task.CompletedTask);
-        KeepRemoteCommand = new AsyncRelayCommand(() => resolve?.Invoke(this, "remote") ?? Task.CompletedTask);
-        KeepBothCommand = new AsyncRelayCommand(() => resolve?.Invoke(this, "both") ?? Task.CompletedTask);
+        // 裁决期间三个按钮一起禁用：AsyncRelayCommand 只防同一个按钮连点，
+        // 用户仍可能先点"保留本地"再点"保留远端"。
+        KeepLocalCommand = new AsyncRelayCommand(() => resolve?.Invoke(this, "local") ?? Task.CompletedTask, () => !IsResolving);
+        KeepRemoteCommand = new AsyncRelayCommand(() => resolve?.Invoke(this, "remote") ?? Task.CompletedTask, () => !IsResolving);
+        KeepBothCommand = new AsyncRelayCommand(() => resolve?.Invoke(this, "both") ?? Task.CompletedTask, () => !IsResolving);
     }
 
     public string Id { get; }
@@ -106,15 +109,37 @@ public sealed class ConflictItemViewModel : ObservableObject
 
     public bool HasError => !string.IsNullOrEmpty(ErrorText);
 
+    /// <summary>裁决提交中：卡内三个按钮全部禁用，防重复提交。</summary>
+    public bool IsResolving
+    {
+        get => _resolving;
+        private set
+        {
+            if (!SetProperty(ref _resolving, value))
+            {
+                return;
+            }
+
+            KeepLocalCommand.RaiseCanExecuteChanged();
+            KeepRemoteCommand.RaiseCanExecuteChanged();
+            KeepBothCommand.RaiseCanExecuteChanged();
+        }
+    }
+
+    private bool _resolving;
+
     /// <summary>记录一次失败原因。</summary>
     public void SetError(string text) => ErrorText = text;
+
+    /// <summary>由父 ViewModel 标记提交中/结束。</summary>
+    public void SetResolving(bool value) => IsResolving = value;
 
     private static string Short(string hash) =>
         hash.Length <= 12 ? hash : $"{hash[..7]}…{hash[^4..]}";
 }
 
 /// <summary>设备行。</summary>
-public sealed class PeerItemViewModel
+public sealed class PeerItemViewModel : ObservableObject
 {
     public PeerItemViewModel(PeerDto dto, Func<PeerItemViewModel, Task>? remove = null)
     {
@@ -128,6 +153,8 @@ public sealed class PeerItemViewModel
         Protocol = dto.Protocol;
         LastHandshakeText = Formatters.Relative(dto.LastHandshake, DateTimeOffset.Now);
         RemoveCommand = new AsyncRelayCommand(() => remove?.Invoke(this) ?? Task.CompletedTask);
+        PromptRemoveCommand = new RelayCommand(() => IsRemovePending = true);
+        CancelRemoveCommand = new RelayCommand(() => IsRemovePending = false);
     }
 
     public string DeviceId { get; }
@@ -140,6 +167,26 @@ public sealed class PeerItemViewModel
     public string Protocol { get; }
     public string LastHandshakeText { get; }
     public AsyncRelayCommand RemoveCommand { get; }
+
+    /// <summary>移除设备会把它从所有文件夹的同步范围移除，必须先二次确认（§6.4）。</summary>
+    public RelayCommand PromptRemoveCommand { get; }
+    public RelayCommand CancelRemoveCommand { get; }
+
+    private bool _isRemovePending;
+
+    public bool IsRemovePending
+    {
+        get => _isRemovePending;
+        private set
+        {
+            if (SetProperty(ref _isRemovePending, value))
+            {
+                OnPropertyChanged(nameof(IsIdle));
+            }
+        }
+    }
+
+    public bool IsIdle => !IsRemovePending;
 }
 
 /// <summary>活动时间线的一条。</summary>
@@ -182,6 +229,187 @@ public sealed class FailureItemViewModel(FailureDto dto)
         "skipped" => "已跳过",
         _ => "待重试",
     };
+}
+
+/// <summary>
+/// 文件页左侧的一个"位置"：本地同步文件夹，或已配对设备的远端目录。
+/// 两者共用一套列表，靠 <see cref="IsRemote"/> 区分行为（远端只读、只能手动刷新）。
+/// </summary>
+public sealed class LocationItemViewModel(string id, string name, string detail, bool isRemote)
+{
+    /// <summary>文件夹 ID 或设备 ID（喂给 IPC）。</summary>
+    public string Id { get; } = id;
+    public string Name { get; } = name;
+    public string Detail { get; } = detail;
+    public bool IsRemote { get; } = isRemote;
+    public bool IsLocal => !IsRemote;
+    public string KindText => IsRemote ? "远程" : "本地";
+
+    /// <summary>重建列表时用它判断"还是同一个位置"；本地与远端的 ID 空间不同，必须带前缀。</summary>
+    public string Key => (IsRemote ? "peer:" : "folder:") + Id;
+}
+
+/// <summary>目录树里的一个节点。目录可展开，文件可选中预览。</summary>
+public sealed class FileNodeViewModel : ObservableObject
+{
+    public FileNodeViewModel(string relativePath, bool isDirectory, long size, DateTimeOffset modifiedAt)
+    {
+        RelativePath = relativePath;
+        IsDirectory = isDirectory;
+        Name = relativePath[(relativePath.LastIndexOf('/') + 1)..];
+        SizeText = isDirectory ? string.Empty : Formatters.Bytes(size);
+        ModifiedText = isDirectory || modifiedAt == DateTimeOffset.MinValue
+            ? string.Empty
+            : Formatters.Relative(modifiedAt, DateTimeOffset.Now);
+        Language = isDirectory || Path.GetExtension(relativePath) is not { Length: > 1 } ext
+            ? "text"
+            : ext[1..].ToLowerInvariant();
+    }
+
+    public string RelativePath { get; }
+    public string Name { get; }
+    public bool IsDirectory { get; }
+    public bool IsFile => !IsDirectory;
+    public string SizeText { get; }
+    public string ModifiedText { get; }
+    public string Language { get; }
+
+    /// <summary>平铺索引 → 树时一次建成，浏览期间不再变，所以用 List 而不是 ObservableCollection。</summary>
+    public List<FileNodeViewModel> Children { get; } = [];
+
+    private bool _isExpanded;
+
+    public bool IsExpanded
+    {
+        get => _isExpanded;
+        set => SetProperty(ref _isExpanded, value);
+    }
+}
+
+/// <summary>树构建器的输入一行：本地与远端的文件列表共用这一种形状。</summary>
+public readonly record struct FileTreeEntry(
+    string RelativePath,
+    bool IsDirectory,
+    long Size,
+    DateTimeOffset ModifiedAt);
+
+/// <summary>
+/// 把"相对路径列表"摊成目录树。本地列表只有文件（目录要在这里合成），
+/// 远端索引两者都给；重复条目按路径去重，目录排在文件前面、同级按名字排序。
+/// </summary>
+public static class FileTree
+{
+    /// <summary>节点上限：挡住"十万个文件拼一棵树"把 UI 线程拖死。</summary>
+    public const int MaxNodes = 5000;
+
+    public static (IReadOnlyList<FileNodeViewModel> Roots, bool Truncated) Build(
+        IEnumerable<FileTreeEntry> entries,
+        int maxNodes = MaxNodes)
+    {
+        var roots = new List<FileNodeViewModel>();
+        var byPath = new Dictionary<string, FileNodeViewModel>(StringComparer.Ordinal);
+        var count = 0;
+        var truncated = false;
+
+        foreach (var entry in entries)
+        {
+            var path = Normalize(entry.RelativePath);
+            if (path.Length == 0)
+            {
+                continue;
+            }
+
+            if (EnsureNode(path, entry.IsDirectory, entry.Size, entry.ModifiedAt,
+                    roots, byPath, ref count, maxNodes, ref truncated) is null)
+            {
+                break;
+            }
+        }
+
+        Sort(roots);
+        return (roots, truncated);
+    }
+
+    private static FileNodeViewModel? EnsureNode(
+        string path,
+        bool isDirectory,
+        long size,
+        DateTimeOffset modifiedAt,
+        List<FileNodeViewModel> roots,
+        Dictionary<string, FileNodeViewModel> byPath,
+        ref int count,
+        int maxNodes,
+        ref bool truncated)
+    {
+        if (byPath.TryGetValue(path, out var existing))
+        {
+            return existing;
+        }
+
+        if (count >= maxNodes)
+        {
+            truncated = true;
+            return null;
+        }
+
+        var node = new FileNodeViewModel(path, isDirectory, size, modifiedAt);
+        byPath[path] = node;
+        count++;
+
+        var slash = path.LastIndexOf('/');
+        if (slash < 0)
+        {
+            roots.Add(node);
+            return node;
+        }
+
+        // 本地文件列表里没有目录条目：父目录在这里合成。
+        var parent = EnsureNode(
+            path[..slash], true, 0, DateTimeOffset.MinValue,
+            roots, byPath, ref count, maxNodes, ref truncated);
+        if (parent is null)
+        {
+            return null;
+        }
+
+        parent.Children.Add(node);
+        return node;
+    }
+
+    private static void Sort(List<FileNodeViewModel> nodes)
+    {
+        nodes.Sort(static (a, b) => a.IsDirectory != b.IsDirectory
+            ? a.IsDirectory ? -1 : 1
+            : string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
+
+        foreach (var node in nodes)
+        {
+            if (node.Children.Count > 0)
+            {
+                Sort(node.Children);
+            }
+        }
+    }
+
+    private static string Normalize(string? relativePath) =>
+        string.IsNullOrWhiteSpace(relativePath)
+            ? string.Empty
+            : relativePath.Replace('\\', '/').Trim().Trim('/');
+}
+
+/// <summary>差异视图的一行：前缀由 Kind 决定，颜色由视图的 class 决定。</summary>
+public sealed class DiffLineViewModel(DiffLine line)
+{
+    public string Marker { get; } = line.Kind switch
+    {
+        DiffKind.Added => "+",
+        DiffKind.Removed => "−",
+        _ => " ",
+    };
+
+    public string Text { get; } = line.Text;
+    public bool IsAdded { get; } = line.Kind == DiffKind.Added;
+    public bool IsRemoved { get; } = line.Kind == DiffKind.Removed;
 }
 
 /// <summary>设置页的分类项。</summary>

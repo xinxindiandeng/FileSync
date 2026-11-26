@@ -166,6 +166,12 @@ internal static class PeerCommand
                 var accepted = await connector.AcceptAsync(isTrusted: null, ct).ConfigureAwait(false);
                 if (!accepted.IsConnected)
                 {
+                    // 取消是正常关闭路径，不当成"接受失败"打印或空等。
+                    if (ct.IsCancellationRequested)
+                    {
+                        break;
+                    }
+
                     ConsoleOut.Error($"接受连接失败：{accepted.Outcome}");
 
                     // 单个坏客户端不能打掉常驻服务；500ms 退避防止对端疯狂重连把这里变成忙循环。
@@ -1347,7 +1353,7 @@ internal static class PeerCommand
     /// 理由是同一台机器上跑两个"设备"（门禁用例、演示）时必须有两份身份 ——
     /// 共用一份会让两个进程的 <c>DeviceId</c> 相同，版本向量的键就退化成"我和我自己"。
     /// </summary>
-    private static string IdentityPath(string? configPath)
+    internal static string IdentityPath(string? configPath)
     {
         var directory = string.IsNullOrWhiteSpace(configPath)
             ? ConfigLoader.DefaultDirectory

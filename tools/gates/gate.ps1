@@ -130,6 +130,7 @@ function Test-Banned([string]$root) {
         'FileSync.Storage/FailureStore.cs'           = @('.Wait()')
         'FileSync.Storage/IndexStore.Ids.cs'         = @('.Wait()')
         'FileSync.Ui.Core/Mvvm/RelayCommand.cs'      = @('async void')                     # ICommand 契约就是 void
+        'FileSync.Ui/Views/FoldersView.axaml.cs'     = @('async void', 'GetFiles(')        # UI 事件契约就是 void；TryGetFiles 是 Avalonia 12 的拖拽取文件 API（非 Directory.GetFiles）
         'FileSync.Transport/TokenBucket.cs'          = @('Thread.Sleep')
     }
     foreach ($file in (Get-SourceCs $root)) {

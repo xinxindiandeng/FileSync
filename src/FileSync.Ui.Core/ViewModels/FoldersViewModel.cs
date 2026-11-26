@@ -14,6 +14,8 @@ public sealed class FoldersViewModel : PageViewModel
     private CancellationTokenSource? _selectionCts;
     private string _failureSummary = "选择一个文件夹查看失败项";
     private string _statusText = string.Empty;
+    private string _detailStats = string.Empty;
+    private bool _removePending;
 
     /// <summary>最近一次真正触发失败项加载的文件夹 id；区分"换了文件夹"与"每秒推送换了对象"。</summary>
     private string? _detailFolderId;
@@ -28,6 +30,9 @@ public sealed class FoldersViewModel : PageViewModel
         RescanCommand = new AsyncRelayCommand(() => RunAsync(f => Client.RescanAsync(f.Id, CancellationToken.None)), () => Selected is not null);
         RetryCommand = new AsyncRelayCommand(() => RunAsync(f => Client.RescanAsync(f.Id, CancellationToken.None)), () => Selected is not null);
         BackCommand = new RelayCommand(() => Selected = null);
+        RemoveCommand = new RelayCommand(() => RemovePending = true);
+        ConfirmRemoveCommand = new AsyncRelayCommand(ConfirmRemoveAsync);
+        CancelRemoveCommand = new RelayCommand(() => RemovePending = false);
     }
 
     public override string Key => "folders";
@@ -41,6 +46,55 @@ public sealed class FoldersViewModel : PageViewModel
     public AsyncRelayCommand RescanCommand { get; }
     public AsyncRelayCommand RetryCommand { get; }
     public RelayCommand BackCommand { get; }
+    public RelayCommand RemoveCommand { get; }
+    public AsyncRelayCommand ConfirmRemoveCommand { get; }
+    public RelayCommand CancelRemoveCommand { get; }
+
+    /// <summary>移除二次确认。与设备页同一交互：先亮出后果，再等用户点头。</summary>
+    public bool RemovePending { get => _removePending; private set => SetProperty(ref _removePending, value); }
+    public bool IsIdleActionsVisible => !RemovePending;
+
+    /// <summary>确认移除。成功即回列表；磁盘文件由 daemon 保证不动。</summary>
+    private async Task ConfirmRemoveAsync()
+    {
+        if (Selected is null)
+        {
+            return;
+        }
+
+        var folder = Selected;
+        try
+        {
+            var result = await Client.RemoveFolderAsync(folder.Id, CancellationToken.None);
+            StatusText = result.Message ?? (result.Ok ? "文件夹已移除" : "没有移除成功");
+            if (result.Ok)
+            {
+                RemovePending = false;
+                Selected = null;
+            }
+        }
+        catch (Exception ex)
+        {
+            StatusText = $"移除失败：{ex.Message}";
+        }
+    }
+
+    /// <summary>
+    /// 添加同步文件夹。调用方（选择器按钮 / 拖拽）已拿到真实路径；
+    /// 服务端做存在性与重复校验，这里只负责转达结果。
+    /// </summary>
+    public async Task AddFolderAsync(string path)
+    {
+        try
+        {
+            var result = await Client.AddFolderAsync(path, CancellationToken.None);
+            StatusText = result.Message ?? (result.Ok ? "文件夹已添加" : "没有添加成功");
+        }
+        catch (Exception ex)
+        {
+            StatusText = $"添加失败：{ex.Message}";
+        }
+    }
 
     /// <summary>选中文件夹。null 表示回到列表。</summary>
     public FolderItemViewModel? Selected
@@ -63,6 +117,7 @@ public sealed class FoldersViewModel : PageViewModel
             OnPropertyChanged(nameof(DetailRate));
             OnPropertyChanged(nameof(DetailFailures));
             OnPropertyChanged(nameof(DetailLastSync));
+            OnPropertyChanged(nameof(DetailStats));
             RaiseCommands();
 
             // 刷新期间 ListBox 会因集合重建写回 null，再把同一文件夹选回来。
@@ -71,6 +126,10 @@ public sealed class FoldersViewModel : PageViewModel
             {
                 return;
             }
+
+            // 换了选中项就作废未确认的移除，避免把"确认"点到别的文件夹上。
+            // 必须放在刷新早退之后：Refresh 每秒都会回写 Selected，提前放这里会把待确认状态清掉。
+            RemovePending = false;
 
             if (value is null)
             {
@@ -104,6 +163,9 @@ public sealed class FoldersViewModel : PageViewModel
     public string FailureSummary { get => _failureSummary; private set => SetProperty(ref _failureSummary, value); }
     public string StatusText { get => _statusText; private set => SetProperty(ref _statusText, value); }
 
+    /// <summary>服务端给出的待重试/已隔离/已跳过条数（folders.get）。</summary>
+    public string DetailStats { get => _detailStats; private set => SetProperty(ref _detailStats, value); }
+
     public override void Refresh()
     {
         // 尽量保持当前选中项，避免每秒推送把详情页弹回列表。
@@ -134,6 +196,7 @@ public sealed class FoldersViewModel : PageViewModel
             _selectionCts = null;
             Failures.Clear();
             FailureSummary = "选择一个文件夹查看失败项";
+            DetailStats = string.Empty;
             return;
         }
 
@@ -153,6 +216,13 @@ public sealed class FoldersViewModel : PageViewModel
             FailureSummary = Failures.Count == 0
                 ? "该文件夹没有失败项"
                 : $"{Failures.Count} 个失败项";
+
+            // 详情头部的分档统计（folders.get）；失败项列表已先渲染，这里失败只影响统计文字。
+            var detail = await Client.GetFolderAsync(folder.Id, cts.Token);
+            if (!cts.IsCancellationRequested)
+            {
+                DetailStats = $"待重试 {detail.Unreadable} · 已隔离 {detail.Quarantined} · 已跳过 {detail.Skipped}";
+            }
         }
         catch (OperationCanceledException)
         {

@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using FileSync.Ipc;
 using FileSync.Ui.Core.Connection;
 using FileSync.Ui.Core.Mvvm;
 
@@ -62,9 +63,20 @@ public sealed class PeersViewModel : PageViewModel
 
     public override void Refresh()
     {
-        OverviewViewModel.Replace(Peers, Client.Snapshot().Peers.Select(p => new PeerItemViewModel(p, RemoveAsync)));
+        var peers = Client.Snapshot().Peers;
+
+        // 每秒推送重建整表会抹掉"确认移除"的二次确认状态，内容没变就不动。
+        if (peers.SequenceEqual(_last))
+        {
+            return;
+        }
+
+        _last = [.. peers];
+        OverviewViewModel.Replace(Peers, peers.Select(p => new PeerItemViewModel(p, RemoveAsync)));
         OnPropertyChanged(nameof(IsEmpty));
     }
+
+    private PeerDto[] _last = [];
 
     /// <summary>边界校验：设备 id 与指纹必填。这是信任边界，必须挡在这里。</summary>
     private bool CanAdd() =>

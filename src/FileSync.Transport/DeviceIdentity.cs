@@ -67,6 +67,14 @@ public sealed class DeviceIdentity : IDisposable
             CertificateLifetime);
 
         Save(path, fresh);
+
+        // 并发首启时对方可能已先落盘：以磁盘实际文件为准，避免同一设备出现两个 ID。
+        if (TryLoad(path, out var persisted))
+        {
+            fresh.Dispose();
+            return new DeviceIdentity(persisted, wasRecreated: true);
+        }
+
         return new DeviceIdentity(fresh, wasRecreated: true);
     }
 
@@ -225,6 +233,6 @@ internal static partial class Dpapi
         int flags,
         out DataBlob dataOut);
 
-    [LibraryImport("kernel32.dll")]
+    [LibraryImport("kernel32.dll", SetLastError = true)]
     private static partial IntPtr LocalFree(IntPtr handle);
 }

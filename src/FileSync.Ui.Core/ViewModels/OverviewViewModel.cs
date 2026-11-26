@@ -1,6 +1,8 @@
 using System.Collections.ObjectModel;
+using FileSync.Ipc;
 using FileSync.Ui.Core.Connection;
 using FileSync.Ui.Core.Formatting;
+using FileSync.Ui.Core.Mvvm;
 using FileSync.Ui.Core.State;
 using FileSync.Ui.Core.ViewModels;
 
@@ -17,6 +19,18 @@ public sealed class OverviewViewModel(SyncClient client) : PageViewModel(client)
 
     public ObservableCollection<FolderItemViewModel> Folders { get; } = [];
     public ObservableCollection<EventItemViewModel> RecentEvents { get; } = [];
+
+    /// <summary>请求外壳切换页面（"查看全部"）。</summary>
+    public event Action<string>? NavigateRequested;
+
+    private RelayCommand? _showActivityCommand;
+
+    /// <summary>懒建命令：字段初始值设定项里不能引用事件。</summary>
+    public RelayCommand ShowActivityCommand => _showActivityCommand ??= new(() => NavigateRequested?.Invoke("activity"));
+
+    /// <summary>上一轮内容，用来避免每秒推送都重建集合（重建会把滚动条弹回顶部）。</summary>
+    private FolderDto[] _lastFolders = [];
+    private long[] _lastEvents = [];
 
     private string _pendingText = "—";
     private string _rateText = "—";
@@ -64,8 +78,22 @@ public sealed class OverviewViewModel(SyncClient client) : PageViewModel(client)
             ? $"上次连接：{Formatters.Relative(at, DateTimeOffset.Now)}"
             : "尚未连接";
 
-        Replace(Folders, snapshot.Folders.Select(f => new FolderItemViewModel(f)));
-        Replace(RecentEvents, snapshot.Events.Take(8).Select(e => new EventItemViewModel(e)));
+        // 内容（值相等）没变就不重建集合，避免滚动位置每秒跳回顶部。
+        var folders = snapshot.Folders;
+        if (!folders.SequenceEqual(_lastFolders))
+        {
+            _lastFolders = [.. folders];
+            Replace(Folders, folders.Select(f => new FolderItemViewModel(f)));
+        }
+
+        var recent = snapshot.Events.Take(8).ToArray();
+        var recentSeqs = recent.Select(e => e.Seq).ToArray();
+        if (!recentSeqs.SequenceEqual(_lastEvents))
+        {
+            _lastEvents = recentSeqs;
+            Replace(RecentEvents, recent.Select(e => new EventItemViewModel(e)));
+        }
+
         OnPropertyChanged(nameof(IsEmpty));
     }
 

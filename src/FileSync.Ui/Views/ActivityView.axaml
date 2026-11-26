@@ -3,7 +3,6 @@
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
              xmlns:vm="using:FileSync.Ui.Core.ViewModels"
-             xmlns:arc="https://github.com/AIDotNet/TKCode.Arc"
              mc:Ignorable="d"
              d:DesignWidth="900" d:DesignHeight="640"
              x:Class="FileSync.Ui.Views.ActivityView"
@@ -20,8 +19,8 @@
                           SelectedItem="{Binding SelectedFolder, Mode=TwoWay}"
                           VerticalAlignment="Center" MinWidth="180" />
             </StackPanel>
-            <arc:Button Grid.Column="1" Content="导出诊断包" Classes="primary"
-                        Command="{Binding ExportCommand}" VerticalAlignment="Center" />
+            <Button Grid.Column="1" Content="导出诊断包" Classes="primary"
+                    Command="{Binding ExportCommand}" VerticalAlignment="Center" />
         </Grid>
 
         <TextBlock Grid.Row="1" Text="{Binding StatusText}" Classes="muted" />

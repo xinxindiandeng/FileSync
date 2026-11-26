@@ -3,7 +3,6 @@
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
              xmlns:vm="using:FileSync.Ui.Core.ViewModels"
-             xmlns:arc="https://github.com/AIDotNet/TKCode.Arc"
              mc:Ignorable="d"
              d:DesignWidth="900" d:DesignHeight="640"
              x:Class="FileSync.Ui.Views.PeersView"
@@ -40,7 +39,7 @@
                     </StackPanel>
                 </Grid>
                 <StackPanel Orientation="Horizontal" Spacing="8">
-                    <arc:Button Content="确认添加" Classes="primary" Command="{Binding AddCommand}" />
+                    <Button Content="确认添加" Classes="primary" Command="{Binding AddCommand}" />
                     <TextBlock Text="{Binding StatusText}" Classes="muted" VerticalAlignment="Center" />
                 </StackPanel>
             </StackPanel>
@@ -69,8 +68,18 @@
                                         <TextBlock Text="{Binding LastHandshakeText}" Classes="label" />
                                     </StackPanel>
                                 </StackPanel>
-                                <Button Grid.Column="1" Content="移除" Classes="danger"
-                                        Command="{Binding RemoveCommand}" VerticalAlignment="Center" />
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6"
+                                            VerticalAlignment="Center">
+                                    <Button Content="移除" Classes="danger"
+                                            Command="{Binding PromptRemoveCommand}"
+                                            IsVisible="{Binding IsIdle}" />
+                                    <Button Content="确认移除" Classes="danger"
+                                            Command="{Binding RemoveCommand}"
+                                            IsVisible="{Binding IsRemovePending}" />
+                                    <Button Content="取消" Classes="ghost"
+                                            Command="{Binding CancelRemoveCommand}"
+                                            IsVisible="{Binding IsRemovePending}" />
+                                </StackPanel>
                             </Grid>
                         </Border>
                     </DataTemplate>

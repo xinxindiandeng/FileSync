@@ -26,6 +26,7 @@ public sealed class ShellViewModel : ObservableObject, IAsyncDisposable
 
         Overview = new OverviewViewModel(Client);
         Folders = new FoldersViewModel(Client);
+        Files = new FilesViewModel(Client);
         Conflicts = new ConflictsViewModel(Client);
         Peers = new PeersViewModel(Client);
         Activity = new ActivityViewModel(Client);
@@ -35,6 +36,7 @@ public sealed class ShellViewModel : ObservableObject, IAsyncDisposable
         {
             (PageViewModel)Overview,
             Folders,
+            Files,
             Conflicts,
             Peers,
             Activity,
@@ -47,9 +49,12 @@ public sealed class ShellViewModel : ObservableObject, IAsyncDisposable
         StartServiceCommand = new AsyncRelayCommand(StartServiceAsync);
         RetryCommand = new RelayCommand(() =>
         {
-            BannerText = "正在重试连接…";
-            Client.Start(_cts.Token);
+            BannerText = "正在重新连接…";
+            Client.Reconnect();
         });
+
+        // 概览页"查看全部"只是导航，页面不需要知道外壳结构。
+        Overview.NavigateRequested += Navigate;
 
         Client.Changed += OnSnapshotChanged;
         Client.StateChanged += OnStateChanged;
@@ -60,6 +65,7 @@ public sealed class ShellViewModel : ObservableObject, IAsyncDisposable
 
     public OverviewViewModel Overview { get; }
     public FoldersViewModel Folders { get; }
+    public FilesViewModel Files { get; }
     public ConflictsViewModel Conflicts { get; }
     public PeersViewModel Peers { get; }
     public ActivityViewModel Activity { get; }
@@ -84,6 +90,7 @@ public sealed class ShellViewModel : ObservableObject, IAsyncDisposable
             OnPropertyChanged(nameof(CurrentTitle));
             OnPropertyChanged(nameof(IsOverviewActive));
             OnPropertyChanged(nameof(IsFoldersActive));
+            OnPropertyChanged(nameof(IsFilesActive));
             OnPropertyChanged(nameof(IsConflictsActive));
             OnPropertyChanged(nameof(IsPeersActive));
             OnPropertyChanged(nameof(IsActivityActive));
@@ -94,10 +101,11 @@ public sealed class ShellViewModel : ObservableObject, IAsyncDisposable
     public string CurrentPageKey => CurrentPage.Key;
     public string CurrentTitle => CurrentPage.Title;
 
-    // 侧栏高亮。用六个布尔值换掉 XAML 里的比较转换器：
+    // 侧栏高亮。用布尔值换掉 XAML 里的比较转换器：
     // 属性名本身就能表达意图，编译绑定也能在构建期检查。
     public bool IsOverviewActive => CurrentPageKey == "overview";
     public bool IsFoldersActive => CurrentPageKey == "folders";
+    public bool IsFilesActive => CurrentPageKey == "files";
     public bool IsConflictsActive => CurrentPageKey == "conflicts";
     public bool IsPeersActive => CurrentPageKey == "peers";
     public bool IsActivityActive => CurrentPageKey == "activity";

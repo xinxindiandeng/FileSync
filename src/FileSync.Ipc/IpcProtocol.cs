@@ -25,10 +25,17 @@ public static class IpcProtocol
         public const string StatusGet = "status.get";
         public const string FoldersList = "folders.list";
         public const string FoldersGet = "folders.get";
+        public const string FoldersAdd = "folders.add";
+        public const string FoldersRemove = "folders.remove";
         public const string FoldersFailures = "folders.failures";
         public const string FoldersPause = "folders.pause";
         public const string FoldersResume = "folders.resume";
         public const string FoldersRescan = "folders.rescan";
+        public const string FilesList = "files.list";
+        public const string FilesPreview = "files.preview";
+        public const string FilesCompare = "files.compare";
+        public const string FilesRemoteList = "files.remote.list";
+        public const string FilesRemotePreview = "files.remote.preview";
         public const string ConflictsList = "conflicts.list";
         public const string ConflictsExplain = "conflicts.explain";
         public const string ConflictsResolve = "conflicts.resolve";
@@ -49,6 +56,7 @@ public static class IpcProtocol
         public const string Status = "status";
         public const string FolderProgress = "folder.progress";
         public const string FolderState = "folder.state";
+        public const string FolderRemoved = "folder.removed";
         public const string ConflictsChanged = "conflicts.changed";
         public const string PeerState = "peer.state";
         public const string EventNew = "event.new";
@@ -58,6 +66,9 @@ public static class IpcProtocol
     public static class Caps
     {
         public const string FoldersFailures = "folders.failures";
+        public const string FoldersManage = "folders.manage";
+        public const string FilesRead = "files.read";
+        public const string FilesRemote = "files.remote";
         public const string ConflictsResolve = "conflicts.resolve";
         public const string PeersManage = "peers.manage";
         public const string SettingsUpdate = "settings.update";
@@ -69,6 +80,9 @@ public static class IpcProtocol
     public static readonly string[] AllCaps =
     [
         Caps.FoldersFailures,
+        Caps.FoldersManage,
+        Caps.FilesRead,
+        Caps.FilesRemote,
         Caps.ConflictsResolve,
         Caps.PeersManage,
         Caps.SettingsUpdate,

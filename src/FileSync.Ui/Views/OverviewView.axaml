@@ -82,7 +82,11 @@
             <!-- 最近活动 -->
             <Border Classes="card">
                 <StackPanel Spacing="8">
-                    <TextBlock Text="最近活动" Classes="h2" />
+                    <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock Text="最近活动" Classes="h2" />
+                        <Button Grid.Column="1" Content="查看全部" Classes="ghost"
+                                Command="{Binding ShowActivityCommand}" />
+                    </Grid>
                     <ItemsControl ItemsSource="{Binding RecentEvents}">
                         <ItemsControl.ItemTemplate>
                             <DataTemplate x:DataType="vm:EventItemViewModel">

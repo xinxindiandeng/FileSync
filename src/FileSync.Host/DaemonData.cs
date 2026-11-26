@@ -1,3 +1,4 @@
+using System.Text;
 using FileSync.Core;
 using FileSync.Core.Diagnostics;
 using FileSync.Engine;
@@ -192,6 +193,175 @@ public sealed class DaemonData : IAsyncDisposable
         }
     }
 
+    /// <summary>文件页一次最多 500 行：够看，又不至于把整棵树塞进一帧 IPC。</summary>
+    private const int FileListLimit = 500;
+
+    /// <summary>预览/比较的读取上限；超出只标记截断，不把几十 MB 内容塞进 IPC 帧。</summary>
+    private const int PreviewMaxBytes = 256 * 1024;
+
+    public async ValueTask<FileListResultDto> FilesAsync(string id, CancellationToken ct)
+    {
+        var folder = FindFolder(id);
+        await _dbGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            // 多取一条只为判断"是否还有更多"，不额外查一次 count。
+            var rows = await _store.ListFilesAsync(folder.Id, FileListLimit + 1, ct).ConfigureAwait(false);
+            var truncated = rows.Count > FileListLimit;
+            var items = rows
+                .Take(FileListLimit)
+                .Select(r => new FileItemDto(r.RelativePath, r.Size, FromTicks(r.MtimeUtc)))
+                .ToArray();
+            return new FileListResultDto(items, truncated);
+        }
+        finally
+        {
+            _dbGate.Release();
+        }
+    }
+
+    public ValueTask<FilePreviewDto> PreviewFileAsync(FileReadDto request, CancellationToken ct) =>
+        ReadPreviewAsync(FindFolder(request.FolderId), request.RelativePath, ct);
+
+    /// <summary>
+    /// 远端目录树：按需拨号到已配对设备的 --serve，读一份索引就关。
+    /// 设备不存在/不可达都是 Ok=false + 原因，而不是抛出 —— 浏览失败是常态。
+    /// </summary>
+    public async ValueTask<RemoteTreeDto> RemoteTreeAsync(RemoteDeviceRefDto request, CancellationToken ct)
+    {
+        var peer = FindPeer(request.DeviceId);
+        if (peer is null)
+        {
+            return new RemoteTreeDto(false, "设备不存在（先到「设备」页添加）", string.Empty, [], false);
+        }
+
+        var (session, error) = await RemoteBrowser
+            .OpenAsync(peer, _config, _configPath, ct)
+            .ConfigureAwait(false);
+        if (session is null)
+        {
+            return new RemoteTreeDto(false, error, string.Empty, [], false);
+        }
+
+        await using (session)
+        {
+            return session.ToTree();
+        }
+    }
+
+    /// <summary>远端文本预览：远端只读，不落库、不做历史版本比较。</summary>
+    public async ValueTask<FilePreviewDto> RemotePreviewAsync(RemoteReadDto request, CancellationToken ct)
+    {
+        var rel = request.RelativePath ?? string.Empty;
+        var peer = FindPeer(request.DeviceId);
+        if (peer is null)
+        {
+            return new FilePreviewDto(rel, 0, DateTimeOffset.MinValue, null, false, false,
+                "设备不存在（先到「设备」页添加）");
+        }
+
+        var (session, error) = await RemoteBrowser
+            .OpenAsync(peer, _config, _configPath, ct)
+            .ConfigureAwait(false);
+        if (session is null)
+        {
+            return new FilePreviewDto(rel, 0, DateTimeOffset.MinValue, null, false, false, error);
+        }
+
+        await using (session)
+        {
+            return await session.PreviewAsync(rel, ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// 与最近一份历史版本比较。版本库按"被覆盖的旧内容"生成快照，
+    /// 所以没有快照就说明这个文件还没被同步覆盖过 —— 此时如实说明，而不是拿自己跟自己比。
+    /// </summary>
+    public async ValueTask<FileCompareDto> CompareFileAsync(FileReadDto request, CancellationToken ct)
+    {
+        var folder = FindFolder(request.FolderId);
+        var local = await ReadPreviewAsync(folder, request.RelativePath, ct).ConfigureAwait(false);
+        if (local.Message is not null)
+        {
+            return new FileCompareDto(request.RelativePath, null, null, null, false, false, local.Message);
+        }
+
+        if (local.Binary)
+        {
+            return new FileCompareDto(request.RelativePath, null, null, null, true, false,
+                "二进制文件不做文本比较");
+        }
+
+        var versions = await new Versioner(folder.Path)
+            .ListAsync(folder.Id, request.RelativePath, ct)
+            .ConfigureAwait(false);
+        if (versions.Count == 0)
+        {
+            return new FileCompareDto(request.RelativePath, local.Text, null, null, false, false,
+                "没有历史版本（文件还没被同步覆盖过），暂无可比较的另一侧");
+        }
+
+        var latest = versions[0];
+        var old = await ReadTextAsync(latest.FullPath, ct).ConfigureAwait(false);
+        return new FileCompareDto(
+            request.RelativePath,
+            local.Text,
+            old.Text,
+            latest.CreatedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"),
+            old.Binary,
+            local.Truncated || old.Truncated,
+            old.Message);
+    }
+
+    private static async ValueTask<FilePreviewDto> ReadPreviewAsync(
+        FolderSection folder,
+        string relativePath,
+        CancellationToken ct)
+    {
+        var rel = (relativePath ?? string.Empty).Replace('\\', '/');
+        if (PathGuard.Check(rel) != PathCheck.Ok)
+        {
+            return new FilePreviewDto(rel, 0, DateTimeOffset.MinValue, null, false, false, "相对路径不合法");
+        }
+
+        var read = await ReadTextAsync(PathGuard.Join(folder.Path, rel), ct).ConfigureAwait(false);
+        return new FilePreviewDto(rel, read.Size, read.MtimeUtc, read.Text, read.Binary, read.Truncated, read.Message);
+    }
+
+    /// <summary>
+    /// 最多读 <see cref="PreviewMaxBytes"/>；含 NUL 就当二进制（不猜编码、不塞乱码）。
+    /// 打开时带 ReadWrite/Delete 共享，避免和正在跑的全量扫描抢文件。
+    /// </summary>
+    private static async ValueTask<(string? Text, bool Binary, bool Truncated, long Size,
+        DateTimeOffset MtimeUtc, string? Message)> ReadTextAsync(string fullPath, CancellationToken ct)
+    {
+        try
+        {
+            await using var stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete, 81920, useAsync: true);
+            var size = stream.Length;
+            var count = (int)Math.Min(size, PreviewMaxBytes);
+            var buffer = new byte[count];
+            await stream.ReadExactlyAsync(buffer, ct).ConfigureAwait(false);
+
+            var binary = buffer.AsSpan(0, Math.Min(count, 8 * 1024)).IndexOf((byte)0) >= 0;
+            var text = binary ? null : Encoding.UTF8.GetString(buffer);
+            if (text is not null && text.Length > 0 && text[0] == '\uFEFF')
+            {
+                text = text[1..];
+            }
+
+            return (text, binary, size > count, size,
+                new DateTimeOffset(File.GetLastWriteTimeUtc(fullPath), TimeSpan.Zero), null);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException
+            or System.Security.SecurityException or ArgumentException)
+        {
+            return (null, false, false, 0, DateTimeOffset.MinValue, $"读取失败：{ex.GetType().Name}");
+        }
+    }
+
     /// <summary>暂停只影响调度：配置与索引各写一次，UI 立刻能看到，重启后仍然生效。</summary>
     public async ValueTask<CommandResultDto> PauseAsync(string id, CancellationToken ct)
     {
@@ -231,8 +401,9 @@ public sealed class DaemonData : IAsyncDisposable
                 var added = await ScanFolderNowAsync(folder.Id, CancellationToken.None).ConfigureAwait(false);
                 AddEvent("info", folder.Label, $"扫描完成，新增或更新 {added} 个条目");
             }
-            catch (Exception ex) when (ex is StorageException or IOException or UnauthorizedAccessException)
+            catch (Exception ex)
             {
+                // 后台任务的异常不能变成"无人观察的 Task 异常"，否则扫描会静默消失。
                 AddEvent("error", folder.Label, $"扫描失败：{ex.Message}", "FS-1001");
             }
             finally
@@ -366,8 +537,7 @@ public sealed class DaemonData : IAsyncDisposable
     }
 
     public PeerDto[] Peers()
-    {
-        var config = _config;
+    {        var config = _config;
         return config.Peers
             .OrderBy(p => p.Name, StringComparer.Ordinal)
             .Select(p => new PeerDto(
@@ -405,6 +575,106 @@ public sealed class DaemonData : IAsyncDisposable
 
         AddEvent("info", "peers", $"已添加设备 {request.DeviceId}，等待首次握手");
         return new CommandResultDto(true, "设备已添加");
+    }
+
+    /// <summary>
+    /// 添加同步根。路径必须真实存在且未重复；成功后立刻开始监视与首次扫描，
+    /// 不需要重启 daemon（与 ResumeAsync 同一条运行时接线）。
+    /// </summary>
+    public async ValueTask<CommandResultDto> AddFolderAsync(FolderAddDto request, CancellationToken ct)
+    {
+        // Explorer 的"复制文件地址"带引号，拖拽路径不带；统一剥掉再校验。
+        var raw = request.Path?.Trim().Trim('"') ?? string.Empty;
+        if (raw.Length == 0)
+        {
+            return new CommandResultDto(false, "路径不能为空");
+        }
+
+        string fullPath;
+        try
+        {
+            fullPath = Path.GetFullPath(raw);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException
+            or System.Security.SecurityException or IOException)
+        {
+            return new CommandResultDto(false, $"路径无效：{PathGuard.SanitizeForLog(raw)}");
+        }
+
+        if (!Directory.Exists(fullPath))
+        {
+            return new CommandResultDto(false, $"目录不存在：{PathGuard.SanitizeForLog(fullPath)}");
+        }
+
+        var duplicate = _config.Folders.FirstOrDefault(f =>
+            string.Equals(NormalizePath(f.Path), fullPath, StringComparison.OrdinalIgnoreCase));
+        if (duplicate is not null)
+        {
+            return new CommandResultDto(false, $"该目录已在同步列表中（{Label(duplicate)}）");
+        }
+
+        // id 跨次运行稳定（与 CLI --scan 同一派生规则）；同名叶子目录冲突时加序号。
+        var baseId = IndexerCommand.DeriveFolderId(fullPath);
+        var id = baseId;
+        for (var n = 2; _config.Folders.Any(f => f.Id == id); n++)
+        {
+            id = $"{baseId}-{n}";
+        }
+
+        var section = new FolderSection { Id = id, Path = fullPath };
+        await UpdateConfigAsync(cfg => cfg with { Folders = [.. cfg.Folders, section] }, ct).ConfigureAwait(false);
+
+        StartWatch(section, CurrentBackgroundToken());
+        RequestScan(section.Id);
+        AddEvent("info", Label(section), $"已添加同步文件夹：{fullPath}");
+        return new CommandResultDto(true, "文件夹已添加");
+    }
+
+    /// <summary>配置里的路径都是构造时校验过的绝对路径；这里兜底非法项，比较时不抛异常。</summary>
+    private static string NormalizePath(string path)
+    {
+        try
+        {
+            return Path.GetFullPath(path);
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException
+            or NotSupportedException or System.Security.SecurityException)
+        {
+            return path;
+        }
+    }
+
+    /// <summary>
+    /// 移除同步根：停止监视、配置落盘、索引清空。**磁盘文件一律不动**，
+    /// 回执文案里明确告知，避免"移除 = 删数据"的误解。
+    /// </summary>
+    public async ValueTask<CommandResultDto> RemoveFolderAsync(FolderRefDto request, CancellationToken ct)
+    {
+        var folder = _config.Folders.FirstOrDefault(f => f.Id == request.Id);
+        if (folder is null)
+        {
+            return new CommandResultDto(false, "文件夹不存在");
+        }
+
+        StopWatch(folder.Id);
+        await UpdateConfigAsync(
+            cfg => cfg with { Folders = cfg.Folders.Where(f => f.Id != folder.Id).ToArray() },
+            ct).ConfigureAwait(false);
+
+        // 索引清理独立于配置：失败只留可再清理的孤儿行，不回滚"不再同步"这个用户意图。
+        try
+        {
+            using var store = IndexStore.Open(_dbPath);
+            store.Migrate();
+            await new FolderStore(store).DeleteAsync(folder.Id, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            AddEvent("warn", Label(folder), $"索引清理失败（配置已移除）：{ex.Message}", "FS-1001");
+        }
+
+        AddEvent("warning", Label(folder), $"已移除同步文件夹：{folder.Path}（磁盘文件未动）");
+        return new CommandResultDto(true, "文件夹已移除（磁盘上的文件保留）");
     }
 
     public async ValueTask<CommandResultDto> RemovePeerAsync(PeerRemoveDto request, CancellationToken ct)
@@ -1063,6 +1333,9 @@ public sealed class DaemonData : IAsyncDisposable
         var folder = _config.Folders.FirstOrDefault(f => f.Id == id);
         return folder ?? throw new IpcFaultException("FS-4004", $"文件夹不存在：{id}");
     }
+
+    private PeerSection? FindPeer(string deviceId) =>
+        _config.Peers.FirstOrDefault(p => string.Equals(p.DeviceId, deviceId, StringComparison.Ordinal));
 
     private static string Label(FolderSection folder) =>
         string.IsNullOrWhiteSpace(folder.Label)

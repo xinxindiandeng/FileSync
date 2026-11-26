@@ -133,6 +133,9 @@ public sealed record DiagnosticsResultDto(string Path, long SizeBytes);
 /// <summary>只带文件夹 id 的写操作参数。</summary>
 public sealed record FolderRefDto(string Id);
 
+/// <summary>添加同步文件夹参数。Path 是本机绝对路径（可来自选择器或拖拽）。</summary>
+public sealed record FolderAddDto(string Path);
+
 /// <summary>冲突裁决参数。</summary>
 public sealed record ConflictResolveDto(string Id, string Keep, string IfUnchanged);
 
@@ -147,6 +150,59 @@ public sealed record EventQueryDto(long? Since, string? Level, string? FolderId,
 
 /// <summary>订阅参数。Since 用于断线补发。</summary>
 public sealed record SubscribeDto(string[] Topics, long Since);
+
+/// <summary>文件页的一行：相对路径 + 大小 + 修改时间。</summary>
+public sealed record FileItemDto(string RelativePath, long Size, DateTimeOffset ModifiedAt);
+
+/// <summary>文件列表结果。Truncated 表示大文件夹只返回了前 N 个。</summary>
+public sealed record FileListResultDto(FileItemDto[] Items, bool Truncated);
+
+/// <summary>按"文件夹 + 相对路径"读取一个文件（预览与比较共用）。</summary>
+public sealed record FileReadDto(string FolderId, string RelativePath);
+
+/// <summary>文本预览。Binary 为真时 Text 为 null（不猜编码、不塞乱码）。</summary>
+public sealed record FilePreviewDto(
+    string RelativePath,
+    long Size,
+    DateTimeOffset ModifiedAt,
+    string? Text,
+    bool Binary,
+    bool Truncated,
+    string? Message);
+
+/// <summary>远端浏览：按设备 ID 读取该设备 --serve 暴露的那一份索引。</summary>
+public sealed record RemoteDeviceRefDto(string DeviceId);
+
+/// <summary>远端预览：设备 ID + 对端索引里的相对路径。</summary>
+public sealed record RemoteReadDto(string DeviceId, string RelativePath);
+
+/// <summary>远端目录树的一条。IsDirectory 为真时 Size 无意义。</summary>
+public sealed record RemoteTreeItemDto(
+    string RelativePath,
+    bool IsDirectory,
+    long Size,
+    DateTimeOffset ModifiedAt);
+
+/// <summary>
+/// 远端目录树。Ok=false 时 Message 说明原因（设备不存在、地址不可用、连接失败…），
+/// 不抛异常 —— "对端不可达"是浏览的常态，不是故障。
+/// </summary>
+public sealed record RemoteTreeDto(
+    bool Ok,
+    string? Message,
+    string Folder,
+    RemoteTreeItemDto[] Items,
+    bool Truncated);
+
+/// <summary>与最近一份历史版本快照比较。VersionLabel 是快照时间（本地可读）。</summary>
+public sealed record FileCompareDto(
+    string RelativePath,
+    string? Local,
+    string? Version,
+    string? VersionLabel,
+    bool Binary,
+    bool Truncated,
+    string? Message);
 
 /// <summary>
 /// 设置补丁。只有非 null 字段会被应用，避免"整对象覆盖"带来的竞态。
