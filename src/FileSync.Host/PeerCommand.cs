@@ -25,12 +25,21 @@ namespace FileSync.Host;
 /// "daemon 只能有一个实例"是两件事；gate 脚本要能同时起两个进程互相拉，
 /// 也要能在同一台开发机上跑十遍。
 ///
-/// 身份的信任模型没有放松：<c>--pull</c> 必须给出对端指纹（<c>--peer-id</c>），
-/// TLS 回调里做完整 32 字节比对。<c>--serve</c> 在 TLS 层接受任意对端证书，但
-/// **授权不靠 TLS**：连上之后按 <c>SharePolicy</c> 判定，不授权就回 <c>Close{403}</c>
-/// 并让对端立刻知道原因；而"共享了却没有任何设备可授权"（例如一台都没配对）会在
-/// **启动时直接拒绝**，所以不存在"serve 在跑却对所有人放行"的窗口。
-/// 默认只绑回环（<c>127.0.0.1</c>）仍然保留，但它是纵深防御的一层，不再是唯一的一层。
+/// 身份的信任模型在两侧都是"钉指纹"，只是钉的东西不同：<c>--pull</c> 必须给出对端指纹
+/// （<c>--peer-id</c>）并在 TLS 回调里做完整 32 字节比对；<c>--serve</c> 用
+/// <c>PeerAdmission</c> 把 TLS 回调收窄到 <c>peers</c> 里的设备 —— **未配对设备连握手都完不成**。
+///
+/// 三层各管一件事，顺序不能反：
+/// 1. **准入**（TLS 回调）：你是我们家的设备吗？不是 → 握手失败，一个应用字节都发不进来。
+/// 2. **授权**（<c>SharePolicy.Decide</c>）：你能看这个目录吗？不能 → <c>Close{403, reason}</c>。
+///    走到这一层说明设备已配对，所以**有资格拿到一个明确的原因**。
+/// 3. **出口**（应答块前再判一次）：索引没发、块却给了，是最难发现的一类回归。
+///
+/// 只有 2 时，任何能连上端口的人都能握手并读到"你不在白名单里"—— 攻击面是整个网络，
+/// 拒绝原因本身还成了可枚举的探测面。只有 1 时，已配对但未授权的设备只能看到一个
+/// 没有原因的握手失败，会把"你没权限"误判成网络故障。两层都要。
+///
+/// 默认只绑回环（<c>127.0.0.1</c>）保留，但它是纵深防御的最后一道，不再承担主要保护。
 /// </summary>
 internal static class PeerCommand
 {
@@ -59,7 +68,10 @@ internal static class PeerCommand
     private static long CpuMs() => (long)Process.GetCurrentProcess().TotalProcessorTime.TotalMilliseconds;
 
 
-    /// <summary>退出码：0 成功；2 参数；3 路径不存在；4 存储；5 配置；6 连接失败；7 协议/超时。</summary>
+    /// <summary>
+    /// 退出码：0 成功；2 参数；3 路径不存在；4 存储；5 配置；6 连接失败；
+    /// 7 协议/超时；8 对端明确拒绝（收到 <c>Close</c>，例如 403 无共享权限）。
+    /// </summary>
     public static async Task<int> ServeAsync(PeerServeRequest request, CancellationToken ct)
     {
         var (db, config, code) = await TryOpenStoreAsync(request.DbPath, request.ConfigPath).ConfigureAwait(false);
@@ -136,6 +148,20 @@ internal static class PeerCommand
                 ConsoleOut.Line($"共享：只读；允许 {share.With.Length} 台设备（已配对/白名单）");
             }
 
+            // ── 准入层（TLS 回调） ──
+            // 与下面的共享闸回答的是两个不同问题：这里答"你是谁"，那里答"你能看什么"。
+            // 只做共享闸时，任何能连上端口的人都能握手、并且收到一条"你不在白名单里"，
+            // 等于把攻击面放宽到整个网络、还顺手把拒绝原因做成了可探测面。
+            var admission = PeerAdmission.FromConfig(
+                [.. config.Peers.Select(p => p.DeviceId)],
+                share.AllowUnpaired);
+
+            ConsoleOut.Line($"接入：{admission.Describe()}");
+
+            // 放宽时传 null（不校验证书来源）—— 与 allowUnpaired 是同一个开关，
+            // 不再有"配置说放开、TLS 却还在拒"这种两处不一致。
+            Func<DeviceId, bool>? isTrusted = admission.OpenToAnyone ? null : (id => admission.Accepts(id));
+
             ConsoleOut.Line($"构建索引快照：{folder.Id} → {folder.LocalPath}（首次会按需计算块哈希）");
             var started = DateTimeOffset.Now;
             var progress = new SnapshotProgressPrinter();
@@ -208,15 +234,17 @@ internal static class PeerCommand
 
             while (!ct.IsCancellationRequested)
             {
-                // isTrusted: null 是**有意的选择**，不是遗漏：
-                // TLS 层放行任何证书，是为了还能把话说清楚 —— 拒绝时回一条
-                // Close{403, reason}，对端立刻知道"是权限问题"；在 TLS 回调里拒绝只会得到
-                // 一个握手失败，对端既没有原因也没有日志，人只会怀疑网络。
+                // 准入在 TLS 回调里判定（isTrusted）：未配对设备的握手直接失败，
+                // 一个字节的应用数据都发不进来。
                 //
-                // 授权因此完全落在下面的共享闸上（唯一判定点 SharePolicy.Decide），
-                // 而"没有任何设备可授权"的状态已经在启动时被拒绝 —— 不存在
-                // "serve 在跑、却对所有人放行"的窗口。
-                var accepted = await connector.AcceptAsync(isTrusted: null, ct).ConfigureAwait(false);
+                // 为什么不能只靠下面那道共享闸：那样任何能连上端口的人都能完成握手，
+                // 并拿到一条"你不在白名单里"——攻击面是整个网络，而拒绝原因本身
+                // 还成了一个可枚举的探测面。两层都要，顺序也不能反：
+                // 先证明"你是我们家的设备"，再判定"你能看这个目录"。
+                //
+                // 已配对但没被授权的设备仍然**能握手**，下面回 Close{403, reason} ——
+                // 那是另一层的事，且必须说清原因（握手失败给不出原因）。
+                var accepted = await connector.AcceptAsync(isTrusted, ct).ConfigureAwait(false);
                 if (!accepted.IsConnected)
                 {
                     // 取消是正常关闭路径，不当成"接受失败"打印或空等。
@@ -225,7 +253,20 @@ internal static class PeerCommand
                         break;
                     }
 
-                    ConsoleOut.Error($"接受连接失败：{accepted.Outcome}");
+                    if (accepted.RejectedPeer is { } refused)
+                    {
+                        // 未配对设备：连握手都没让它完成。这句话必须写出来 ——
+                        // 否则日志只剩 "IdentityMismatch"，与网络故障无从区分，人就会去查网线。
+                        var text = refused.ToBase32();
+                        var shortId = text.Length >= 16 ? text[..16] : text;
+                        ConsoleOut.Error(
+                            $"拒绝未配对设备：{shortId}…（不在 peers 里；要长期放行请先配对，" +
+                            "要临时放开用 --allow-unpaired 或 share.allowUnpaired=true）");
+                    }
+                    else
+                    {
+                        ConsoleOut.Error($"接受连接失败：{accepted.Outcome}");
+                    }
 
                     // 单个坏客户端不能打掉常驻服务；500ms 退避防止对端疯狂重连把这里变成忙循环。
                     await Task.Delay(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false);
@@ -403,6 +444,26 @@ internal static class PeerCommand
             var dial = await connector.DialAsync(endpoint, peerId, ct).ConfigureAwait(false);
             if (!dial.IsConnected)
             {
+                if (dial.Outcome == ConnectOutcome.IdentityMismatch)
+                {
+                    ConsoleOut.Error("连接失败：IdentityMismatch（对端指纹与 --peer-id 不符）");
+                    return 6;
+                }
+
+                if (dial.Outcome == ConnectOutcome.ProtocolMismatch)
+                {
+                    // 这一条有两个来源，必须都写出来，否则排查方向一定跑偏：
+                    // 1) 真的协议版本不兼容；
+                    // 2) 对端在 TLS 之后立刻断掉 —— TLS 1.3 下服务端拒绝客户端证书时，
+                    //    客户端往往已经认为握手"完成"了（证书校验结果晚一步到达），
+                    //    于是本机看到的是 Hello 阶段失败，而不是 IdentityMismatch。
+                    //    "未配对"这个原因因此**在客户端侧不可分辨**，只能在服务端日志里看。
+                    ConsoleOut.Error(
+                        "连接失败：ProtocolMismatch（协议版本不兼容，或对端在握手后立即断开 —— " +
+                        "未配对时对端会在证书校验处直接拒绝本机，具体原因看对端日志）");
+                    return 6;
+                }
+
                 ConsoleOut.Error($"连接失败：{dial.Outcome}");
                 return 6;
             }
@@ -421,6 +482,11 @@ internal static class PeerCommand
                 bucket: bucket,
                 log: HostDiagnostics.Log);
             var inbox = new IndexInbox();
+
+            // 对端可能在发索引之前就回一条 Close{403, reason}（已配对，但没被授权看这个目录）。
+            // 必须等它：否则只能等满 IndexTimeout，然后打一句"对端没有推送索引"——
+            // 把"你没权限"说成"对端没开服务"，排查方向会整个跑偏。
+            var refusal = new TaskCompletionSource<Close>(TaskCreationOptions.RunContinuationsAsynchronously);
 
             var loop = connection.RunReceiveLoopAsync(
                 (type, flags, payload) =>
@@ -443,6 +509,11 @@ internal static class PeerCommand
                             _ = connection.SendAsync(new Ping { Nonce = ping.Nonce }, CancellationToken.None);
                             break;
 
+                        case FrameType.Close:
+                            // 解析失败不是致命问题：拒绝这件事已经成立，理由取不到也要说"被拒了"。
+                            refusal.TrySetResult(TryParseClose(payload.Span));
+                            break;
+
                         default:
                             break;
                     }
@@ -454,7 +525,20 @@ internal static class PeerCommand
             IndexMessage[] batches;
             try
             {
-                batches = await inbox.Completion.Task.WaitAsync(IndexTimeout, ct).ConfigureAwait(false);
+                var winner = await Task.WhenAny(inbox.Completion.Task, refusal.Task)
+                    .WaitAsync(IndexTimeout, ct).ConfigureAwait(false);
+
+                if (winner == refusal.Task)
+                {
+                    var closed = await refusal.Task.ConfigureAwait(false);
+                    // 403 是对方明确说的话，必须原样转达：它区分"没共享这个目录" /
+                    // "本机不在白名单" / "对端还没授权任何设备"。统一说成"连接失败"
+                    // 等于把三种修法混成一种。
+                    ConsoleOut.Error($"对端拒绝（Close {closed.Code}）：{closed.Reason}");
+                    return 8;
+                }
+
+                batches = await inbox.Completion.Task.ConfigureAwait(false);
             }
             catch (TimeoutException)
             {
@@ -1443,6 +1527,22 @@ internal static class PeerCommand
             : address;
 
     private static bool TryParsePeer(string text, out DeviceId id) => DeviceId.TryParse(text, out id);
+
+    /// <summary>
+    /// 解析对端回的 <c>Close</c>。解析失败也照样算"被拒了"——拒绝这件事已经成立，
+    /// 不该因为理由取不到就退化成"超时"。返回一条 Code=0 的占位并说清情况。
+    /// </summary>
+    private static Close TryParseClose(ReadOnlySpan<byte> payload)
+    {
+        try
+        {
+            return Close.Parser.ParseFrom(payload);
+        }
+        catch (InvalidProtocolBufferException)
+        {
+            return new Close { Code = 0, Reason = "对端拒绝，但拒绝原因无法解析" };
+        }
+    }
 
     /// <summary>
     /// 设备私钥/证书的落盘位置：**跟着配置文件走**，而不是全局固定一个。

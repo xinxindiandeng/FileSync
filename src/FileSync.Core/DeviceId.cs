@@ -25,6 +25,22 @@ public readonly record struct DeviceId(ulong W0, ulong W1, ulong W2, ulong W3)
     /// </summary>
     public ulong Short => W0;
 
+    /// <summary>
+    /// 只是"短 id 形态"：配置里允许手写 16 位十六进制，<see cref="Authority.TryParseDevice"/>
+    /// 把它解析成 <c>new DeviceId(短id, 0, 0, 0)</c>。真实指纹的后三个字同时为 0
+    /// 的概率是 2^-192，可以忽略，所以用这个形态做判别是安全的。
+    /// </summary>
+    public bool IsShortForm => W1 == 0 && W2 == 0 && W3 == 0;
+
+    /// <summary>
+    /// 这个 id 是否指向同一台设备。**唯一的比较入口** —— 共享白名单与连接准入都走这里。
+    ///
+    /// 完整 id 要求四个字全等（不因为"Short 已经够长"就退化成只比 64 位）；
+    /// 短 id 只能比 <see cref="Short"/>，因为拿它去比完整 DeviceId 永远不相等，
+    /// 表现是"配置里明明写了这个设备，实际全拒"—— 一种没有任何报错的静默失败。
+    /// </summary>
+    public bool Matches(DeviceId candidate) => IsShortForm ? Short == candidate.Short : this == candidate;
+
     /// <summary>从 32 字节指纹构造。长度不对属于编程错误，不是输入错误（E1-01 不适用）。</summary>
     public static DeviceId FromFingerprint(ReadOnlySpan<byte> sha256)
     {

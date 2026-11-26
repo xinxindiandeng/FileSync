@@ -21,8 +21,17 @@ public enum ConnectOutcome
     Cancelled,
 }
 
-/// <summary>连接结果：失败时 <see cref="Connection"/> 为 null，<see cref="Outcome"/> 说明原因。</summary>
-public readonly record struct ConnectResult(ConnectOutcome Outcome, PeerConnection? Connection)
+/// <summary>
+/// 连接结果：失败时 <see cref="Connection"/> 为 null，<see cref="Outcome"/> 说明原因。
+///
+/// <see cref="RejectedPeer"/> 只在接受侧有意义：TLS 回调**明确**拒掉了某个身份时填上它。
+/// 为 null 表示"没走到身份判定就失败了"（超时、对端不给证书、协议不符）。有值才能把拒绝
+/// 写清是谁 —— 否则日志只剩一句"接受连接失败：IdentityMismatch"，与网络故障无从区分。
+/// </summary>
+public readonly record struct ConnectResult(
+    ConnectOutcome Outcome,
+    PeerConnection? Connection,
+    DeviceId? RejectedPeer = null)
 {
     public bool IsConnected => Connection is not null;
 }
@@ -139,6 +148,9 @@ public sealed class PeerConnector : IDisposable
     /// <summary>
     /// 接受一条入站连接。<paramref name="isTrusted"/> 为 null 表示任意对端证书都接受，
     /// 由调用方在拿到 <see cref="PeerConnection.PeerId"/> 后自行决定去留；传入谓词则在 TLS 回调内拒绝。
+    ///
+    /// **产品代码不应再传 null**：那等于让未配对设备完成握手。传谓词后，被拒的对端身份会
+    /// 出现在 <see cref="ConnectResult.RejectedPeer"/> 里，供调用方写进日志。
     /// </summary>
     public async ValueTask<ConnectResult> AcceptAsync(Func<DeviceId, bool>? isTrusted, CancellationToken ct)
     {
@@ -154,6 +166,9 @@ public sealed class PeerConnector : IDisposable
 
         PeerConnection? connection = null;
         SslStream? ssl = null;
+
+        // 回调里拒掉的是谁：只在"判定为不信任"时赋值，供失败路径写日志。
+        DeviceId? rejected = null;
 
         try
         {
@@ -171,8 +186,28 @@ public sealed class PeerConnector : IDisposable
                     ClientCertificateRequired = true,
                     EnabledSslProtocols = SslProtocols.Tls13,
                     RemoteCertificateValidationCallback = (_, certificate, _, _) =>
-                        certificate is X509Certificate2 cert
-                        && (isTrusted is null || isTrusted(DeviceIdentity.DeriveDeviceId(cert))),
+                    {
+                        if (certificate is not X509Certificate2 cert)
+                        {
+                            return false;
+                        }
+
+                        if (isTrusted is null)
+                        {
+                            return true;
+                        }
+
+                        var candidate = DeviceIdentity.DeriveDeviceId(cert);
+                        if (isTrusted(candidate))
+                        {
+                            return true;
+                        }
+
+                        // 这里返回 false = 握手失败，对端拿不到任何应用层理由。
+                        // 记住是谁，调用方才能在日志里写出来（否则只剩 IdentityMismatch）。
+                        rejected = candidate;
+                        return false;
+                    },
                 },
                 handshakeCts.Token).ConfigureAwait(false);
 
@@ -208,13 +243,14 @@ public sealed class PeerConnector : IDisposable
                 tcp.Dispose();
             }
 
-            return Fail(MapFailure(ex, ct.IsCancellationRequested));
+            return Fail(MapFailure(ex, ct.IsCancellationRequested), rejected);
         }
     }
 
     public void Dispose() => _listener.Stop();
 
-    private static ConnectResult Fail(ConnectOutcome outcome) => new(outcome, null);
+    private static ConnectResult Fail(ConnectOutcome outcome, DeviceId? rejected = null) =>
+        new(outcome, null, rejected);
 
     /// <summary>
     /// 套接字选项。默认值在这条链路上都不合适：

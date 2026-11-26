@@ -253,6 +253,10 @@ var untrustedAcceptResult = await untrustedAccept;
 Check("非白名单 → 拨号侧未建立连接", !untrustedDial.IsConnected);
 Check("非白名单 → 接受侧 IdentityMismatch", untrustedAcceptResult.Outcome == ConnectOutcome.IdentityMismatch);
 
+// 拒绝要能说出"拒的是谁"：否则服务端日志只剩一句 IdentityMismatch，与网络故障无从区分。
+Check("非白名单 → 接受侧记下被拒身份（RejectedPeer）",
+    untrustedAcceptResult.RejectedPeer is { } refusedPeer && refusedPeer == identityB.Id);
+
 // Hello 协议版本不兼容：看到 99 的一方必须拒绝。
 var oddHello = new Hello { DeviceName = "odd", ClientName = "fsync", ClientVersion = "0.0.1", ProtoVersion = 99 };
 oddHello.Capabilities.Add("cdc-v1");

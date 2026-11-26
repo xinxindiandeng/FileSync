@@ -721,6 +721,38 @@ Check("共享：对端能分清「白名单外」与「还没有授权任何设�
     && noPeerDenied.ReasonText.Contains("授权", StringComparison.Ordinal)
     && noPeerDenied.LocalReasonText.Contains("未配对", StringComparison.Ordinal));
 
+// ───────── 连接准入（TLS 层：未配对设备连握手都完不成）─────────
+// 准入与授权是两层：准入答"你是谁"（TLS 回调），授权答"你能看什么"（帧层 403）。
+// 这组断言守的正是这个分工 —— 少一层不是"少个 if"，而是把攻击面或可用性整个换掉。
+var otherText = otherDevice.Short.ToString("x16");
+var fullA = new DeviceId(0x1234_5678_9ABC_DEF0UL, 2, 3, 4);
+var fullASameShort = new DeviceId(0x1234_5678_9ABC_DEF0UL, 9, 9, 9);
+
+Check("准入：已配对设备通过（短 id 与完整 Base32 两种写法都认）",
+    PeerAdmission.FromConfig([peerText], openToAnyone: false).Accepts(peerDevice)
+    && PeerAdmission.FromConfig([fullA.ToBase32()], openToAnyone: false).Accepts(fullA));
+
+Check("准入：未配对设备在握手层就被拒（不是连上之后才回 403）",
+    !PeerAdmission.FromConfig([peerText], openToAnyone: false).Accepts(otherDevice));
+
+Check("准入：空 peers + 未放宽 = 谁都不准入（没有「空集合就放行」这条路）",
+    !PeerAdmission.Closed.Accepts(peerDevice)
+    && !PeerAdmission.FromConfig(null, openToAnyone: false).Accepts(peerDevice));
+
+Check("准入：显式 allowUnpaired 才放开 TLS 校验",
+    PeerAdmission.FromConfig([], openToAnyone: true).OpenToAnyone
+    && PeerAdmission.FromConfig([], openToAnyone: true).Accepts(otherDevice)
+    && !PeerAdmission.FromConfig([], openToAnyone: false).Accepts(otherDevice));
+
+Check("准入：完整 id 不比 Short —— 前 64 位相同、其余不同不算同一台设备",
+    !fullA.Matches(fullASameShort)
+    && !PeerAdmission.FromConfig([fullA.ToBase32()], openToAnyone: false).Accepts(fullASameShort));
+
+Check("准入与授权是两层：已配对但不在白名单 → 能握手（拿得到 403），读不到",
+    PeerAdmission.FromConfig([peerText, otherText], openToAnyone: false).Accepts(otherDevice)
+    && !SharePolicy.Resolve(ShareAccess.Read, [peerDevice], [peerDevice, otherDevice])
+        .Decide(otherDevice).Allowed);
+
 // ───────── 方向模式（与权威策略是两条轴）─────────
 // 三次解析都真的执行，避免 && 短路让 out 变量未赋值。
 var parsedSr = FolderModes.TryParse("sendReceive", out var sr);

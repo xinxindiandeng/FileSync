@@ -115,8 +115,11 @@ try
 
     // 真网络通路（离线命令，与互斥体无关）：
     //   被拉方：fsyncd --serve [--folder <id>|--path <目录>] [--port 22000] [--bind 127.0.0.1] [--id-file f] [--once]
-    //                    [--allow-unpaired]（临时发布/门禁：显式允许未配对设备读取）
+    //                    [--allow-unpaired]（临时发布/门禁：显式允许未配对设备读取，
+    //                                       这一档同时放开 TLS 准入与共享闸）
     //   拉取方：fsyncd --pull <主机> --peer-id <Base32> --into <目录> [--port] [--folder] [--limit-kbps] [--json]
+    //           退出码 8 = 对端明确拒绝（收到 Close，例如 403 无共享权限），
+    //           与 7（协议/超时）分开：前者是"对方说了不行"，后者是"对方没说话"。
     if (args.Contains("--serve"))
     {
         var portText = ArgValue(args, "--port");

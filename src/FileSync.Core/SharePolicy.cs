@@ -214,10 +214,10 @@ public readonly record struct SharePolicy(ShareAccess Access, ImmutableArray<Dev
 
         foreach (var device in With)
         {
-            // 只比 Short（W0）：白名单从配置文本解析出来的只有第一个字，
-            // 拿完整 4 字 DeviceId 比会永远不相等 —— 这种"白名单看起来配了、实际全拒"
-            // 的失败是静默的，所以比较点写在这里而不是散在各处。
-            if (device.Short == requester.Short)
+            // 比较规则住在 DeviceId.Matches 一处：完整 id 四字全等，短 id 只比 Short。
+            // 这条规则现在被共享白名单与连接准入（PeerAdmission）共用 —— 两处各写一份，
+            // 迟早出现"TLS 放行了、白名单却认不出同一个人"这种自相矛盾。
+            if (device.Matches(requester))
             {
                 return ShareDecision.Allow(Access, requester);
             }
