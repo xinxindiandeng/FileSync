@@ -87,7 +87,7 @@ internal static class HostSelfTest
     }
 
     /// <summary>期望覆盖的检查项数量；少于此数说明自检骨架被删过。</summary>
-    public const int MinimumChecks = 78;
+    public const int MinimumChecks = 83;
 
     public static async Task<bool> RunAsync(int injectFailure = 0)
     {
@@ -513,6 +513,179 @@ internal static class HostSelfTest
                 var folders = await live.FoldersAsync(CancellationToken.None);
                 return result.Ok
                     && folders.Single(f => f.Id == "live").Share == "none";
+            });
+
+            // ───────── 配置热重载：撤销权限不能等重启 ─────────
+            // 判据全部落在"改完配置后**同一个 ServeAccess 实例**的看法变了"：
+            // 若哪天有人把准入/共享又算回启动时的局部变量，这几条会立刻红。
+            if (!Authority.TryParseDevice("1111222233334444", out var peerA)
+                || !Authority.TryParseDevice("aaaabbbbccccdddd", out var peerB))
+            {
+                // 夹具 id 都解析不出来，说明 DeviceId 的解析规则变了 —— 整个自检没有意义。
+                return false;
+            }
+
+            async Task<(ServeAccess Access, string CfgPath)> BuildReloadAccessAsync(
+                string dir,
+                params PeerSection[] peers)
+            {
+                var tree = Path.Join(dir, "tree");
+                Directory.CreateDirectory(tree);
+                var cfgPath = Path.Join(dir, "fsync.json");
+
+                var seed = await ConfigLoader.LoadAsync(cfgPath, CancellationToken.None);
+                var config = seed with
+                {
+                    Peers = peers,
+                    Folders =
+                    [
+                        new FolderSection
+                        {
+                            Id = "r",
+                            Label = "热重载",
+                            Path = tree,
+                            Share = new ShareSection { Access = "read" },
+                        },
+                    ],
+                };
+
+                await ConfigLoader.SaveAsync(config, cfgPath, CancellationToken.None);
+                return (ServeAccess.Create(config, cfgPath, "r", allowUnpaired: false), cfgPath);
+            }
+
+            await CheckAsync("热重载：从 peers 删掉设备后，下一次准入即被拒（不用重启）", async () =>
+            {
+                var dir = Path.Join(liveDir, "reload-peers");
+                var (access, cfgPath) = await BuildReloadAccessAsync(
+                    dir,
+                    new PeerSection { DeviceId = "1111222233334444", Name = "笔记本" });
+
+                // 前提：配对状态下属实能进 —— 否则下面的"变红"可能只是从来没绿过。
+                if (!access.Accepts(peerA))
+                {
+                    return false;
+                }
+
+                var stripped = await ConfigLoader.LoadAsync(cfgPath, CancellationToken.None);
+                await ConfigLoader.SaveAsync(stripped with { Peers = [] }, cfgPath, CancellationToken.None);
+
+                return !access.Accepts(peerA)
+                    && access.Blocked.Contains("没有任何设备", StringComparison.Ordinal);
+            });
+
+            await CheckAsync("热重载：收窄 share.with 后同一设备立刻变 403，改回又放行", async () =>
+            {
+                var dir = Path.Join(liveDir, "reload-with");
+                var (access, cfgPath) = await BuildReloadAccessAsync(
+                    dir,
+                    new PeerSection { DeviceId = "1111222233334444", Name = "笔记本" },
+                    new PeerSection { DeviceId = "aaaabbbbccccdddd", Name = "台式机" });
+
+                if (!access.Share.Decide(peerA).Allowed || !access.Share.Decide(peerB).Allowed)
+                {
+                    return false;
+                }
+
+                var onlyB = await ConfigLoader.LoadAsync(cfgPath, CancellationToken.None);
+                await ConfigLoader.SaveAsync(
+                    onlyB with
+                    {
+                        Folders =
+                        [
+                            onlyB.Folders[0] with
+                            {
+                                Share = new ShareSection { Access = "read", With = ["aaaabbbbccccdddd"] },
+                            },
+                        ],
+                    },
+                    cfgPath,
+                    CancellationToken.None);
+
+                // 刷新发生在**握手判定**（Accepts）里，而不是读 Share 时 —— 真实链路上
+                // 每个连接必然先过握手，所以这里各调一次就是在模拟"下一个连接到来"。
+                access.Accepts(peerA);
+                var narrowed = access.Share.Decide(peerA);
+                // 收窄不等于"关掉"：还留在白名单里的设备必须仍然能读，
+                // 否则这条断言会被"整个共享被关掉"这种错误实现蒙过去。
+                var stillAllowed = access.Share.Decide(peerB).Allowed;
+
+                var widened = await ConfigLoader.LoadAsync(cfgPath, CancellationToken.None);
+                await ConfigLoader.SaveAsync(
+                    widened with
+                    {
+                        Folders = [widened.Folders[0] with { Share = new ShareSection { Access = "read" } }],
+                    },
+                    cfgPath,
+                    CancellationToken.None);
+
+                access.Accepts(peerA);
+                return !narrowed.Allowed
+                    && narrowed.Reason == ShareDenyReason.NotInWhitelist
+                    && stillAllowed
+                    && access.Share.Decide(peerA).Allowed;
+            });
+
+            // fail-closed：改坏的配置**不等于**"维持原权限"。否则"改坏了"和"改成了"
+            // 从外部看一模一样，而用户以为自己的撤销已经生效。
+            await CheckAsync("热重载：配置写坏时暂停服务，修好后自动恢复", async () =>
+            {
+                var dir = Path.Join(liveDir, "reload-broken");
+                var (access, cfgPath) = await BuildReloadAccessAsync(
+                    dir,
+                    new PeerSection { DeviceId = "1111222233334444", Name = "笔记本" });
+
+                if (!access.Accepts(peerA))
+                {
+                    return false;
+                }
+
+                // 原文留着：写坏之后要能"原样写回"来验证自动恢复。
+                var original = await File.ReadAllTextAsync(cfgPath, CancellationToken.None);
+
+                await File.WriteAllTextAsync(cfgPath, "{ \"peers\": [ 坏掉的", CancellationToken.None);
+                var paused = !access.Accepts(peerA)
+                    && access.Blocked.Contains("无法解析", StringComparison.Ordinal);
+
+                await File.WriteAllTextAsync(cfgPath, original, CancellationToken.None);
+                return paused && access.Accepts(peerA) && access.Blocked.Length == 0;
+            });
+
+            // 路径被改：索引快照是按旧路径建的，换路径继续发等于把 A 的索引套在 B 上。
+            await CheckAsync("热重载：同步根路径被改 → 暂停并说明需重启", async () =>
+            {
+                var dir = Path.Join(liveDir, "reload-path");
+                var (access, cfgPath) = await BuildReloadAccessAsync(
+                    dir,
+                    new PeerSection { DeviceId = "1111222233334444", Name = "笔记本" });
+
+                var moved = await ConfigLoader.LoadAsync(cfgPath, CancellationToken.None);
+                await ConfigLoader.SaveAsync(
+                    moved with
+                    {
+                        Folders =
+                        [
+                            moved.Folders[0] with { Path = Path.Join(dir, "tree-moved") },
+                        ],
+                    },
+                    cfgPath,
+                    CancellationToken.None);
+
+                return !access.Accepts(peerA)
+                    && access.Blocked.Contains("需重启", StringComparison.Ordinal);
+            });
+
+            await CheckAsync("热重载：同步根被从配置里移除 → 暂停（而不是继续按旧配置服务）", async () =>
+            {
+                var dir = Path.Join(liveDir, "reload-removed");
+                var (access, cfgPath) = await BuildReloadAccessAsync(
+                    dir,
+                    new PeerSection { DeviceId = "1111222233334444", Name = "笔记本" });
+
+                var removed = await ConfigLoader.LoadAsync(cfgPath, CancellationToken.None);
+                await ConfigLoader.SaveAsync(removed with { Folders = [] }, cfgPath, CancellationToken.None);
+
+                return !access.Accepts(peerA)
+                    && access.Blocked.Contains("已从配置里移除", StringComparison.Ordinal);
             });
 
             // ───────── folders.add：UI"添加文件夹/拖拽"的服务端链路 ─────────

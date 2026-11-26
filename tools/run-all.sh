@@ -93,10 +93,10 @@ SELF_LOG="$ROOT/out/test-host-selftest.log"
 dotnet "src/FileSync.Host/bin/Debug/net11.0/FileSync.Host.dll" --selftest > "$SELF_LOG" 2>&1
 self_code=$?
 self_pass="$(grep -c '^PASS' "$SELF_LOG" || true)"
-if [ "$self_code" -eq 0 ] && [ "$self_pass" -ge 78 ]; then
+if [ "$self_code" -eq 0 ] && [ "$self_pass" -ge 83 ]; then
   ok "daemon --selftest：$self_pass 项通过"
 else
-  bad "daemon --selftest：exit=$self_code PASS=$self_pass（下限 78）" "$(grep '^FAIL' "$SELF_LOG" | head -2 | tr '\n' ' ')"
+  bad "daemon --selftest：exit=$self_code PASS=$self_pass（下限 83）" "$(grep '^FAIL' "$SELF_LOG" | head -2 | tr '\n' ' ')"
 fi
 
 # 静态门禁（依赖边/禁用 API/UI 令牌/异常冻结清单等 10 项）已收敛到 gate.ps1；

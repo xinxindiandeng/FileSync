@@ -287,6 +287,10 @@ Shot(new Window { Width = 1100, Height = 700, Content = new FilesView { DataCont
 Accent("violet", ThemeVariant.Dark);
 Theme(ThemeVariant.Dark);
 filesVm.SelectForTests(filesVm.Locations[1]);
+// 左侧写的是「不共享」，卡片也必须是「不共享」：截图里两处自相矛盾比没有截图更糟 ——
+// 评审看到的是"界面显示不一致"，而不是"这是夹具没对齐"。深色这张因此覆盖的是
+// 「不共享」状态（徽标 + 卡片 + 白名单区收起），只读状态由浅色那张覆盖。
+filesVm.SelectedShare = filesVm.ShareOptions[1];
 Shot(new Window { Width = 1100, Height = 700, Content = new FilesView { DataContext = filesVm } },
     "page-files-detail-dark-violet");
 Theme(ThemeVariant.Light);

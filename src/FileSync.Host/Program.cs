@@ -117,6 +117,7 @@ try
     //   被拉方：fsyncd --serve [--folder <id>|--path <目录>] [--port 22000] [--bind 127.0.0.1] [--id-file f] [--once]
     //                    [--allow-unpaired]（临时发布/门禁：显式允许未配对设备读取，
     //                                       这一档同时放开 TLS 准入与共享闸）
+    //                    [--allow-public]（--bind 非回环 + 上述开关并存时的第二把锁）
     //   拉取方：fsyncd --pull <主机> --peer-id <Base32> --into <目录> [--port] [--folder] [--limit-kbps] [--json]
     //           退出码 8 = 对端明确拒绝（收到 Close，例如 403 无共享权限），
     //           与 7（协议/超时）分开：前者是"对方说了不行"，后者是"对方没说话"。
@@ -147,7 +148,10 @@ try
                 args.Contains("--once"),
 
                 // 显式放宽设备限制。默认关闭；只有临时发布与门禁脚本会打开。
-                args.Contains("--allow-unpaired")),
+                args.Contains("--allow-unpaired"),
+
+                // 公网 + 未配对放行必须再加一把锁，见 PeerServeRequest.AllowPublic。
+                args.Contains("--allow-public")),
             ct);
     }
 
@@ -275,6 +279,8 @@ try
         ConsoleOut.Line("      FileSync.Host --failures [--folder <id>] [--db] [--config] [--json]");
         ConsoleOut.Line("      FileSync.Host --repair [--folder <id>] [--rel <相对路径>] [--db] [--config] [--json]");
         ConsoleOut.Line("      FileSync.Host --serve [--folder <id>|--path <目录>] [--port <端口>] [--bind <地址>] [--id-file <路径>] [--once]");
+        ConsoleOut.Line("                          [--allow-unpaired]（临时发布：允许未配对设备读取）");
+        ConsoleOut.Line("                          [--allow-public]（--bind 非回环 + 允许未配对时必须显式加）");
         ConsoleOut.Line("      FileSync.Host --pull <主机> --peer-id <Base32> --into <目录> [--port] [--folder <id>] [--limit-kbps N] [--allow-deletes] [--json]");
         ConsoleOut.Line("      FileSync.Host --delete <相对路径> [--folder <id>|--path <目录>] [--db] [--config] [--json]");
         ConsoleOut.Line("      FileSync.Host --resolve-conflict <id> --choice local|remote|both [--db] [--config] [--json]");

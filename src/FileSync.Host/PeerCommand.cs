@@ -109,7 +109,12 @@ internal static class PeerCommand
             // 共享轴（第三条正交的轴）：谁能看见这个目录。
             // access=none 在启动时就拒绝，而不是等到对端连上来才沉默 —— 后者会表现成
             // 对面"对端没有推送索引"，排查方向会跑到网络上去。
-            var share = ResolveShare(config, folder.Id, request.AllowUnpaired);
+            //
+            // 这里拿的是一份**可变持有者**而不是两个局部变量：改动要在下一个连接时生效，
+            // 所以后面所有判定都走 access.Share / access.Accepts 现场取值，
+            // 绝不能把 share 存进局部变量跨连接复用（那样又回到"撤销权限要重启"）。
+            var access = ServeAccess.Create(config, request.ConfigPath, folder.Id, request.AllowUnpaired);
+            var share = access.Share;
             if (!share.IsShared)
             {
                 ConsoleOut.Error(
@@ -141,7 +146,7 @@ internal static class PeerCommand
             {
                 // 这一行必须显眼：它是"谁都能读"的唯一合法来源，且是配置/命令行显式写的。
                 ConsoleOut.Line(
-                    "共享：只读；**对未配对设备开放**（share.allowUnpaired=true 或 --allow-unpaired 显式开启）");
+                    "共享：只读；「对未配对设备开放」（share.allowUnpaired=true 或 --allow-unpaired 显式开启）");
             }
             else
             {
@@ -152,15 +157,40 @@ internal static class PeerCommand
             // 与下面的共享闸回答的是两个不同问题：这里答"你是谁"，那里答"你能看什么"。
             // 只做共享闸时，任何能连上端口的人都能握手、并且收到一条"你不在白名单里"，
             // 等于把攻击面放宽到整个网络、还顺手把拒绝原因做成了可探测面。
-            var admission = PeerAdmission.FromConfig(
-                [.. config.Peers.Select(p => p.DeviceId)],
-                share.AllowUnpaired);
+            ConsoleOut.Line($"接入：{access.Admission.Describe()}");
 
-            ConsoleOut.Line($"接入：{admission.Describe()}");
+            // 判据始终是 access.Accepts（而不是在这里把 OpenToAnyone 展开成 null）：
+            // 它在每次握手时读取最新配置，所以"把设备删掉/打开 allowUnpaired"下一个连接即生效。
+            // 传 null 会绕过这层刷新，等于又回到"改了要重启"。
+            Func<DeviceId, bool> isTrusted = access.Accepts;
 
-            // 放宽时传 null（不校验证书来源）—— 与 allowUnpaired 是同一个开关，
-            // 不再有"配置说放开、TLS 却还在拒"这种两处不一致。
-            Func<DeviceId, bool>? isTrusted = admission.OpenToAnyone ? null : (id => admission.Accepts(id));
+            // 公网 + 未配对放行 = 任何能连上端口的人都能读。这两个开关单独都还能解释，
+            // 叠在一起就是"把只读目录挂到网上"，必须再要一次显式确认。
+            if (!TryParseBind(request.Bind, out var listenAddress, out var bindError))
+            {
+                ConsoleOut.Error(bindError!);
+                return 2;
+            }
+
+            if (!IPAddress.IsLoopback(listenAddress))
+            {
+                if (access.OpenToAnyone && !request.AllowPublic)
+                {
+                    ConsoleOut.Error(
+                        $"--bind {listenAddress} 且允许未配对设备：等于把「任何能连上这个端口的人都能读」发布到网络上，已拒绝启动");
+                    ConsoleOut.Error("修法（三选一）：");
+                    ConsoleOut.Error("  1) 只在本机用：去掉 --bind（默认 127.0.0.1）");
+                    ConsoleOut.Error("  2) 正常共享：去掉 --allow-unpaired（或配置里的 share.allowUnpaired），先配对再连");
+                    ConsoleOut.Error("  3) 确实要在网络上临时发布：再加 --allow-public（表示你知道任何人都能读）");
+                    return 2;
+                }
+
+                ConsoleOut.Line(
+                    $"监听：{listenAddress}（非回环）—— 能连上这个端口的设备仍需通过配对校验，未配对设备连握手都会失败");
+            }
+
+            // 一句话说清"改配置要不要重启"：这是最容易猜错的一点。
+            ConsoleOut.Line("配置热重载：已开启（改 peers / share 后「下一个连接」即生效；改同步根路径需重启）");
 
             ConsoleOut.Line($"构建索引快照：{folder.Id} → {folder.LocalPath}（首次会按需计算块哈希）");
             var started = DateTimeOffset.Now;
@@ -218,7 +248,7 @@ internal static class PeerCommand
                 $"（块表构建 {progress.Last.Built}，缓存 {progress.Last.Cached}，库内提交 {store.BlockTableCommits} 次）");
 
             using var identity = DeviceIdentity.LoadOrCreate(IdentityPath(request.ConfigPath));
-            var listen = new IPEndPoint(ParseBind(request.Bind), request.Port);
+            var listen = new IPEndPoint(listenAddress, request.Port);
             var capabilities = CapabilitySet.Parse(["cdc-v1", "versions"]);
 
             using var connector = new PeerConnector(identity, capabilities, listen, deviceName: config.Device.Name);
@@ -253,7 +283,14 @@ internal static class PeerCommand
                         break;
                     }
 
-                    if (accepted.RejectedPeer is { } refused)
+                    if (access.Blocked.Length > 0)
+                    {
+                        // 服务当前是"暂停"状态（配置被改坏 / 不再共享 / 路径变了）。
+                        // 此时说"未配对设备"是误导 —— 对方可能明明在 peers 里，
+                        // 真正的原因是本机这边主动停了。
+                        ConsoleOut.Error($"拒绝连接：{access.Blocked}");
+                    }
+                    else if (accepted.RejectedPeer is { } refused)
                     {
                         // 未配对设备：连握手都没让它完成。这句话必须写出来 ——
                         // 否则日志只剩 "IdentityMismatch"，与网络故障无从区分，人就会去查网线。
@@ -277,7 +314,8 @@ internal static class PeerCommand
                 ConsoleOut.Line($"已连接：{connection.PeerId.ToBase32()[..16]}…");
 
                 // 第一道闸：连接级 —— 不授权就连索引都不发。
-                var decision = share.Decide(connection.PeerId);
+                // 每次现场取 access.Share：这次握手前刚刚可能重载过配置。
+                var decision = access.Share.Decide(connection.PeerId);
                 if (!decision.Allowed)
                 {
                     await DenyShareAsync(connection, folder.Id, decision, ct).ConfigureAwait(false);
@@ -306,7 +344,7 @@ internal static class PeerCommand
                                 // 第二道闸（纵深防御）：块是真正泄露数据的地方。
                                 // 正常流程走不到这里（连接级已经拦过），但"索引没发、块却给了"
                                 // 是最难发现的一类回归，值得在出口处再判一次。
-                                if (!share.Decide(connection.PeerId).Allowed)
+                                if (!access.Share.Decide(connection.PeerId).Allowed)
                                 {
                                     failed++;
                                     break;
@@ -460,7 +498,13 @@ internal static class PeerCommand
                     //    "未配对"这个原因因此**在客户端侧不可分辨**，只能在服务端日志里看。
                     ConsoleOut.Error(
                         "连接失败：ProtocolMismatch（协议版本不兼容，或对端在握手后立即断开 —— " +
-                        "未配对时对端会在证书校验处直接拒绝本机，具体原因看对端日志）");
+                        "未配对时对端会在证书校验处直接拒绝本机）");
+                    ConsoleOut.Error(
+                        "怎么确诊：看「对端」的 --serve 输出。它若写「拒绝未配对设备：<id>…」就是没配对；" +
+                        "若写「接受连接失败：ProtocolMismatch」才是协议问题。");
+                    ConsoleOut.Error(
+                        "本机这一侧分不出这两种原因，是 TLS 1.3 的语义（服务端拒绝客户端证书时，" +
+                        "客户端常已认为握手完成），不是日志缺失。");
                     return 6;
                 }
 
@@ -1521,10 +1565,32 @@ internal static class PeerCommand
         }
     }
 
-    private static IPAddress ParseBind(string? bind) =>
-        string.IsNullOrWhiteSpace(bind) || !IPAddress.TryParse(bind, out var address)
-            ? IPAddress.Loopback
-            : address;
+    /// <summary>
+    /// 解析 <c>--bind</c>。空 = 回环（默认）。
+    ///
+    /// **写错的地址必须报错，不能静默回落回环**：以前 <c>--bind 0.0.0.0.0</c>（多打一段）
+    /// 会被当成回环，于是"以为发布了、其实只有本机能连"，排查时没人会想到是 bind 写错。
+    /// </summary>
+    private static bool TryParseBind(string? bind, out IPAddress address, out string? error)
+    {
+        error = null;
+
+        if (string.IsNullOrWhiteSpace(bind))
+        {
+            address = IPAddress.Loopback;
+            return true;
+        }
+
+        if (IPAddress.TryParse(bind, out var parsed))
+        {
+            address = parsed;
+            return true;
+        }
+
+        address = IPAddress.Loopback;
+        error = $"无法解析 --bind 地址：{bind}（要一个 IP，例如 127.0.0.1 / 0.0.0.0 / 192.168.1.10）";
+        return false;
+    }
 
     private static bool TryParsePeer(string text, out DeviceId id) => DeviceId.TryParse(text, out id);
 
@@ -1616,30 +1682,8 @@ internal static class PeerCommand
         return Authority.Parse(section.Authority, section.Primary, out var policy) ? policy : AuthorityPolicy.Peer;
     }
 
-    /// <summary>
-    /// 读同步根的共享策略（第三条正交的轴：**谁能看见这个目录**）。
-    ///
-    /// 白名单留空 = 收窄到"已配对设备"（用已有 <c>peers</c> 列表，零额外配置）；
-    /// 一台都没配对时**谁都不给**，除非配置里 <c>share.allowUnpaired=true</c>
-    /// 或命令行 <c>--allow-unpaired</c> 显式开启。
-    /// 配置层已经判过合法性，这里只做取值。
-    /// </summary>
-    private static SharePolicy ResolveShare(AppConfig config, string folderId, bool allowUnpairedOverride)
-    {
-        var section = config.Folders.FirstOrDefault(f =>
-            string.Equals(f.Id, folderId, StringComparison.OrdinalIgnoreCase));
-
-        // 没有配置条目（临时根）：--serve 是显式发布动作，但**不因此放开设备限制** ——
-        // 缺配置就"谁都能读"正是本轮修掉的洞，临时根同样要显式 allowUnpaired。
-        var share = section?.Share;
-        return SharePolicy.FromConfig(
-            share?.Access ?? ShareAccesses.Read,
-            share?.With ?? [],
-            [.. config.Peers.Select(p => p.DeviceId)],
-
-            // 命令行与配置是"或"关系：任何一个显式开启都算数（命令行用于门禁与临时发布）。
-            (share?.AllowUnpaired ?? false) || allowUnpairedOverride);
-    }
+    // 共享策略的解析只有一份：ServeAccess.Resolve（启动与热重载共用）。
+    // 这里原本有一份私有拷贝，两份写法迟早漂移成"启动时按一份算、重载后按另一份算"。
 
     /// <summary>
     /// 拒绝一次连接：先回一条 <c>Close</c>，再让调用方关掉它。
@@ -1767,7 +1811,16 @@ internal sealed record PeerServeRequest(
     /// 显式允许未配对设备读取（等价于配置里的 <c>share.allowUnpaired=true</c>）。
     /// 只有临时发布与门禁会打开它；默认关闭是安全默认。
     /// </summary>
-    bool AllowUnpaired = false);
+    bool AllowUnpaired = false,
+
+    /// <summary>
+    /// 第二把锁：<c>--bind</c> 非回环 **且** 允许未配对设备时，必须再加这一个开关。
+    ///
+    /// 两个开关单独都能解释（"在局域网上发布给我朋友的机器" / "临时不校验设备"），
+    /// 叠在一起却是"任何能连上这个端口的人都能读整个目录"。这种组合不能靠
+    /// 用户在脑子里推演，必须再要一次明确的"我知道后果"。
+    /// </summary>
+    bool AllowPublic = false);
 
 /// <summary>`--pull` 的参数。</summary>
 internal sealed record PeerPullRequest(
