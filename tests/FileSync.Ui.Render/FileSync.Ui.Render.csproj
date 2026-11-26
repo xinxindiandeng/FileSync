@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    渲染门禁（不是产品代码）。
+    用 Avalonia.Headless + Skia 把真实窗口渲成 PNG，供人眼评审与门禁断言。
+    为什么需要它：XAML 的取值类型（Thickness / BoxShadows / Double 令牌）编译期只检查语法，
+    真正"能不能解析、排出来是什么样"只有跑起来才知道；截图是唯一不用弹窗的验证方式。
+
+    ⚠ 渲染出来的图**不能**证明连接/状态机正确：快照由 StateStore 预置，
+      不经过管道（见 SyncClient.MarkSnapshotReady 的注释）。
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>FileSync.Ui.Render</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Avalonia.Headless" Version="12.1.6" />
+    <PackageReference Include="Avalonia.Skia" Version="12.1.6" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\FileSync.Ui\FileSync.Ui.csproj" />
+  </ItemGroup>
+</Project>

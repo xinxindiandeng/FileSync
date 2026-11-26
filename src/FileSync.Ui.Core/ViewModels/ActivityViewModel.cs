@@ -104,7 +104,12 @@ public sealed class ActivityViewModel : PageViewModel
         if (!seqs.SequenceEqual(_lastSeqs))
         {
             _lastSeqs = seqs;
-            OverviewViewModel.Replace(Events, filtered.Select(e => new EventItemViewModel(e)));
+
+            // 事件里只有文件夹 id；表格要的是名字（见 EventItemViewModel.Folder）。
+            var names = snapshot.Folders.ToDictionary(f => f.Id, f => f.Name, StringComparer.Ordinal);
+            OverviewViewModel.Replace(
+                Events,
+                filtered.Select(e => new EventItemViewModel(e, names.GetValueOrDefault(e.Folder))));
             OnPropertyChanged(nameof(IsEmpty));
         }
     }

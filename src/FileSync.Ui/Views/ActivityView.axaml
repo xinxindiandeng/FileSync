@@ -11,40 +11,48 @@
     <Grid RowDefinitions="Auto,Auto,*,Auto" RowSpacing="12">
 
         <Grid ColumnDefinitions="*,Auto">
-            <StackPanel Orientation="Horizontal" Spacing="10">
+            <StackPanel Classes="toolbar">
                 <ComboBox ItemsSource="{Binding LevelOptions}"
-                          SelectedItem="{Binding SelectedLevel, Mode=TwoWay}"
-                          VerticalAlignment="Center" />
+                          SelectedItem="{Binding SelectedLevel, Mode=TwoWay}" />
                 <ComboBox ItemsSource="{Binding FolderOptions}"
-                          SelectedItem="{Binding SelectedFolder, Mode=TwoWay}"
-                          VerticalAlignment="Center" MinWidth="180" />
+                          SelectedItem="{Binding SelectedFolder, Mode=TwoWay}" />
             </StackPanel>
             <Button Grid.Column="1" Content="导出诊断包" Classes="primary"
                     Command="{Binding ExportCommand}" VerticalAlignment="Center" />
         </Grid>
 
-        <TextBlock Grid.Row="1" Text="{Binding StatusText}" Classes="muted" />
+        <TextBlock Grid.Row="1" Text="{Binding StatusText}" Classes="micro" />
 
-        <Border Grid.Row="2" Classes="card" Padding="0">
+        <Border Grid.Row="2" Classes="card flush">
             <Grid RowDefinitions="Auto,*">
-                <Grid ColumnDefinitions="80,60,140,*" Margin="16,12" >
-                    <TextBlock Text="时间" Classes="label" />
-                    <TextBlock Grid.Column="1" Text="级别" Classes="label" />
-                    <TextBlock Grid.Column="2" Text="文件夹" Classes="label" />
-                    <TextBlock Grid.Column="3" Text="消息" Classes="label" />
-                </Grid>
+                <Border Classes="tablehead">
+                    <Grid ColumnDefinitions="80,60,140,*">
+                        <TextBlock Text="时间" Classes="label" />
+                        <TextBlock Grid.Column="1" Text="级别" Classes="label" />
+                        <TextBlock Grid.Column="2" Text="文件夹" Classes="label" />
+                        <TextBlock Grid.Column="3" Text="消息" Classes="label" />
+                    </Grid>
+                </Border>
                 <ScrollViewer Grid.Row="1">
                     <ItemsControl ItemsSource="{Binding Events}">
                         <ItemsControl.ItemTemplate>
                             <DataTemplate x:DataType="vm:EventItemViewModel">
-                                <Grid ColumnDefinitions="80,60,140,*" Margin="16,5">
-                                    <TextBlock Text="{Binding TimeText}" Classes="muted" />
-                                    <TextBlock Grid.Column="1" Text="{Binding LevelText}" Classes="muted" />
-                                    <TextBlock Grid.Column="2" Text="{Binding Folder}" Classes="muted"
-                                               TextTrimming="CharacterEllipsis" />
-                                    <TextBlock Grid.Column="3" Text="{Binding Message}"
-                                               TextTrimming="CharacterEllipsis" />
-                                </Grid>
+                                <Border Classes="tablerow">
+                                    <Grid ColumnDefinitions="80,60,140,*">
+                                        <TextBlock Text="{Binding TimeText}" Classes="mono" VerticalAlignment="Center" />
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4">
+                                            <Ellipse Classes="dot" Classes.err="{Binding IsError}"
+                                                     Classes.warn="{Binding IsWarning}" />
+                                            <TextBlock Text="{Binding LevelText}" Classes="micro"
+                                                       VerticalAlignment="Center" />
+                                        </StackPanel>
+                                        <TextBlock Grid.Column="2" Text="{Binding Folder}" Classes="muted"
+                                                   TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="3" Text="{Binding Message}"
+                                                   TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
+                                                   ToolTip.Tip="{Binding Message}" />
+                                    </Grid>
+                                </Border>
                             </DataTemplate>
                         </ItemsControl.ItemTemplate>
                     </ItemsControl>

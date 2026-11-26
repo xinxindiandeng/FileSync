@@ -24,9 +24,13 @@ public sealed class OverviewViewModel(SyncClient client) : PageViewModel(client)
     public event Action<string>? NavigateRequested;
 
     private RelayCommand? _showActivityCommand;
+    private RelayCommand? _showFoldersCommand;
 
     /// <summary>懒建命令：字段初始值设定项里不能引用事件。</summary>
     public RelayCommand ShowActivityCommand => _showActivityCommand ??= new(() => NavigateRequested?.Invoke("activity"));
+
+    /// <summary>空态里的"去添加文件夹"：导航意图由外壳实现，页面不知道页面结构。</summary>
+    public RelayCommand ShowFoldersCommand => _showFoldersCommand ??= new(() => NavigateRequested?.Invoke("folders"));
 
     /// <summary>上一轮内容，用来避免每秒推送都重建集合（重建会把滚动条弹回顶部）。</summary>
     private FolderDto[] _lastFolders = [];
@@ -40,6 +44,10 @@ public sealed class OverviewViewModel(SyncClient client) : PageViewModel(client)
     private string _uptimeText = "—";
     private string _lastConnectedText = "—";
     private bool _isLoading = true;
+    private int _conflictCount;
+
+    /// <summary>冲突数大于 0 时，冲突卡片的提示语变成危险色（P3：失败必须可见）。</summary>
+    public bool HasConflicts => _conflictCount > 0;
 
     public string PendingText { get => _pendingText; private set => SetProperty(ref _pendingText, value); }
     public string RateText { get => _rateText; private set => SetProperty(ref _rateText, value); }
@@ -64,6 +72,8 @@ public sealed class OverviewViewModel(SyncClient client) : PageViewModel(client)
         PendingText = status is null ? "—" : status.PendingFiles.ToString();
         RateText = status is null ? "—" : Formatters.Rate(status.BytesPerSec);
         ConflictsText = status is null ? "—" : status.Conflicts.ToString();
+        _conflictCount = status?.Conflicts ?? 0;
+        OnPropertyChanged(nameof(HasConflicts));
         TodayText = status is null ? "—" : Formatters.Bytes(status.TransferredToday);
         UptimeText = status is null ? "—" : Formatters.Uptime(status.UptimeSeconds);
         StateText = status?.State switch

@@ -9,68 +9,94 @@
              x:DataType="vm:OverviewViewModel">
 
     <ScrollViewer VerticalScrollBarVisibility="Auto">
-        <StackPanel Spacing="18">
+        <StackPanel Spacing="16">
 
             <TextBlock Text="正在加载同步状态…" Classes="muted" IsVisible="{Binding IsLoading}" />
 
             <!-- 四张指标卡：3 秒内判断是否正常 -->
             <Grid ColumnDefinitions="*,*,*,*">
-                <Border Grid.Column="0" Classes="card" Margin="0,0,10,0">
-                    <StackPanel Spacing="6">
+                <Border Grid.Column="0" Classes="card" Margin="0,0,16,0">
+                    <StackPanel Spacing="4">
                         <TextBlock Text="待同步" Classes="label" />
-                        <TextBlock Text="{Binding PendingText}" Classes="metric" />
-                        <TextBlock Text="个文件" Classes="label" />
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <TextBlock Text="{Binding PendingText}" Classes="metric" />
+                            <TextBlock Text="个文件" Classes="metricHint" VerticalAlignment="Bottom" Margin="0,0,0,4" />
+                        </StackPanel>
                     </StackPanel>
                 </Border>
-                <Border Grid.Column="1" Classes="card" Margin="0,0,10,0">
-                    <StackPanel Spacing="6">
+                <Border Grid.Column="1" Classes="card" Margin="0,0,16,0">
+                    <StackPanel Spacing="4">
                         <TextBlock Text="当前速度" Classes="label" />
                         <TextBlock Text="{Binding RateText}" Classes="metric" />
-                        <TextBlock Text="{Binding StateText}" Classes="label" />
+                        <TextBlock Text="{Binding StateText}" Classes="metricHint" />
                     </StackPanel>
                 </Border>
-                <Border Grid.Column="2" Classes="card" Margin="0,0,10,0">
-                    <StackPanel Spacing="6">
+                <Border Grid.Column="2" Classes="card" Margin="0,0,16,0">
+                    <StackPanel Spacing="4">
                         <TextBlock Text="待处理冲突" Classes="label" />
-                        <TextBlock Text="{Binding ConflictsText}" Classes="metric" />
-                        <TextBlock Text="需要裁决" Classes="label" />
+                        <TextBlock Text="{Binding ConflictsText}" Classes="metric"
+                                   Classes.danger="{Binding HasConflicts}" />
+                        <TextBlock Text="需要裁决" Classes="metricHint"
+                                   Classes.danger="{Binding HasConflicts}" />
                     </StackPanel>
                 </Border>
                 <Border Grid.Column="3" Classes="card">
-                    <StackPanel Spacing="6">
+                    <StackPanel Spacing="4">
                         <TextBlock Text="今日传输" Classes="label" />
                         <TextBlock Text="{Binding TodayText}" Classes="metric" />
-                        <TextBlock Text="{Binding UptimeText}" Classes="label" />
+                        <TextBlock Text="{Binding UptimeText}" Classes="metricHint" />
                     </StackPanel>
                 </Border>
             </Grid>
 
             <!-- 文件夹卡片 -->
-            <StackPanel Spacing="10">
-                <TextBlock Text="文件夹" Classes="h2" />
-                <TextBlock Text="还没有添加文件夹，先到设置或服务端配置同步目录。" Classes="muted"
-                           IsVisible="{Binding IsEmpty}" />
+            <StackPanel Spacing="8">
+                <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Text="文件夹" Classes="h2" />
+                    <Button Grid.Column="1" Content="添加文件夹" Classes="link"
+                            Command="{Binding ShowFoldersCommand}" />
+                </Grid>
+
+                <!-- 空态：说清下一步做什么，而不是只给一句"没有数据" -->
+                <Border Classes="card quiet" IsVisible="{Binding IsEmpty}">
+                    <StackPanel Spacing="8" VerticalAlignment="Center" HorizontalAlignment="Center"
+                                Margin="0,16">
+                        <TextBlock Text="还没有同步文件夹" Classes="h3" HorizontalAlignment="Center" />
+                        <TextBlock Text="添加一个目录后，这里会显示每个目录的进度与失败项。"
+                                   Classes="muted" HorizontalAlignment="Center" />
+                        <Button Content="去添加文件夹" Classes="primary" HorizontalAlignment="Center"
+                                Command="{Binding ShowFoldersCommand}" Margin="0,4,0,0" />
+                    </StackPanel>
+                </Border>
+
                 <ItemsControl ItemsSource="{Binding Folders}">
                     <ItemsControl.ItemsPanel>
                         <ItemsPanelTemplate>
-                            <WrapPanel Orientation="Horizontal" ItemWidth="286" />
+                            <WrapPanel Orientation="Horizontal" ItemWidth="{DynamicResource CardItemWidth}" />
                         </ItemsPanelTemplate>
                     </ItemsControl.ItemsPanel>
                     <ItemsControl.ItemTemplate>
                         <DataTemplate x:DataType="vm:FolderItemViewModel">
-                            <Border Classes="card" Width="276" Margin="0,0,12,12">
+                            <Border Classes="card" Margin="0,0,16,16" ToolTip.Tip="{Binding Path}">
                                 <StackPanel Spacing="8">
                                     <Grid ColumnDefinitions="*,Auto">
-                                        <TextBlock Text="{Binding Name}" FontWeight="SemiBold" />
-                                        <TextBlock Grid.Column="1" Text="{Binding StateText}" Classes="label" />
+                                        <TextBlock Text="{Binding Name}" FontWeight="SemiBold"
+                                                   TextTrimming="CharacterEllipsis" />
+                                        <Border Grid.Column="1" Classes="chip" Classes.ok="{Binding IsActive}">
+                                            <TextBlock Text="{Binding StateText}" Classes="label" />
+                                        </Border>
                                     </Grid>
-                                    <TextBlock Text="{Binding Path}" Classes="muted" FontSize="11"
+                                    <TextBlock Text="{Binding Path}" Classes="micro"
                                                TextTrimming="CharacterEllipsis" />
-                                    <ProgressBar Minimum="0" Maximum="100" Value="{Binding ProgressValue}" />
-                                    <TextBlock Text="{Binding ProgressText}" Classes="label" />
+                                    <ProgressBar Value="{Binding ProgressValue}" />
                                     <Grid ColumnDefinitions="*,Auto">
-                                        <TextBlock Text="{Binding RateText}" Classes="label" />
-                                        <TextBlock Grid.Column="1" Text="{Binding LastSyncText}" Classes="label" />
+                                        <TextBlock Text="{Binding ProgressText}" Classes="label" />
+                                        <TextBlock Grid.Column="1" Text="{Binding RateText}" Classes="label" />
+                                    </Grid>
+                                    <Grid ColumnDefinitions="*,Auto">
+                                        <TextBlock Text="{Binding LastSyncText}" Classes="micro" />
+                                        <TextBlock Grid.Column="1" Text="{Binding FailuresText}" Classes="micro"
+                                                   Classes.danger="{Binding HasFailures}" />
                                     </Grid>
                                 </StackPanel>
                             </Border>
@@ -80,22 +106,28 @@
             </StackPanel>
 
             <!-- 最近活动 -->
-            <Border Classes="card">
-                <StackPanel Spacing="8">
-                    <Grid ColumnDefinitions="*,Auto">
-                        <TextBlock Text="最近活动" Classes="h2" />
-                        <Button Grid.Column="1" Content="查看全部" Classes="ghost"
+            <Border Classes="card flush">
+                <StackPanel>
+                    <Grid ColumnDefinitions="*,Auto" Margin="16,12">
+                        <TextBlock Text="最近活动" Classes="h3" VerticalAlignment="Center" />
+                        <Button Grid.Column="1" Content="查看全部" Classes="link"
                                 Command="{Binding ShowActivityCommand}" />
                     </Grid>
+                    <Border Classes="divider" />
                     <ItemsControl ItemsSource="{Binding RecentEvents}">
                         <ItemsControl.ItemTemplate>
                             <DataTemplate x:DataType="vm:EventItemViewModel">
-                                <Grid ColumnDefinitions="66,44,*" Margin="0,3">
-                                    <TextBlock Text="{Binding TimeText}" Classes="label" />
-                                    <TextBlock Grid.Column="1" Text="{Binding LevelText}" Classes="label" />
-                                    <TextBlock Grid.Column="2" Text="{Binding Message}"
-                                               TextTrimming="CharacterEllipsis" />
-                                </Grid>
+                                <Border Classes="tablerow" Padding="16,8">
+                                    <Grid ColumnDefinitions="Auto,64,*">
+                                        <Ellipse Classes="dot" Classes.err="{Binding IsError}"
+                                                 Classes.warn="{Binding IsWarning}"
+                                                 ToolTip.Tip="{Binding LevelText}" />
+                                        <TextBlock Grid.Column="1" Text="{Binding TimeText}" Classes="micro"
+                                                   Margin="8,0,0,0" VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="2" Text="{Binding Message}"
+                                                   TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                    </Grid>
+                                </Border>
                             </DataTemplate>
                         </ItemsControl.ItemTemplate>
                     </ItemsControl>

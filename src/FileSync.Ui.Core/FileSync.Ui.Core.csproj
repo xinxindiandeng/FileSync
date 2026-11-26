@@ -12,4 +12,13 @@
   <ItemGroup>
     <ProjectReference Include="..\FileSync.Ipc\FileSync.Ipc.csproj" />
   </ItemGroup>
+
+  <!--
+    渲染门禁（tests/FileSync.Ui.Render）需要预置快照才能截出有内容的页面。
+    用 internal 构造接缝而不是把 StateStore 注入做成公开 API：
+    产品代码的可调用面不变，只有同仓库的渲染工程看得到。
+  -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="FileSync.Ui.Render" />
+  </ItemGroup>
 </Project>

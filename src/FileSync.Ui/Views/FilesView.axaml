@@ -17,24 +17,25 @@
     <Grid ColumnDefinitions="200,300,*">
 
         <!-- 位置 -->
-        <Border Classes="card" Padding="8">
-            <Grid RowDefinitions="Auto,*">
-                <TextBlock Text="位置" Classes="section" Margin="8,6,8,8" />
-                <ListBox Grid.Row="1" ItemsSource="{Binding Locations}"
+        <Border Classes="card flush">
+            <Grid RowDefinitions="Auto,Auto,*">
+                <TextBlock Text="位置" Classes="h3" Margin="16,12" />
+                <Border Grid.Row="1" Classes="divider" />
+                <ListBox Grid.Row="2" ItemsSource="{Binding Locations}"
                          SelectedItem="{Binding SelectedLocation, Mode=TwoWay}"
-                         Background="Transparent" BorderThickness="0">
+                         Margin="8">
                     <ListBox.ItemTemplate>
                         <DataTemplate x:DataType="vm:LocationItemViewModel">
-                            <StackPanel Spacing="3" Margin="6,8" AutomationProperties.Name="{Binding Name}">
-                                <StackPanel Orientation="Horizontal" Spacing="6">
-                                    <Border Classes="chip" Padding="6,1">
-                                        <TextBlock Text="{Binding KindText}" FontSize="10" />
+                            <StackPanel Spacing="4" AutomationProperties.Name="{Binding Name}">
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Border Classes="chip" Classes.accent="{Binding IsRemote}">
+                                        <TextBlock Text="{Binding KindText}" Classes="micro" />
                                     </Border>
                                     <TextBlock Text="{Binding Name}" FontWeight="SemiBold"
-                                               TextTrimming="CharacterEllipsis" />
+                                               TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
                                 </StackPanel>
-                                <TextBlock Text="{Binding Detail}" Classes="label" FontSize="11"
-                                           TextTrimming="CharacterEllipsis" />
+                                <TextBlock Text="{Binding Detail}" Classes="micro"
+                                           TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Detail}" />
                             </StackPanel>
                         </DataTemplate>
                     </ListBox.ItemTemplate>
@@ -43,23 +44,24 @@
         </Border>
 
         <!-- 目录树 -->
-        <Border Grid.Column="1" Classes="card" Padding="8" Margin="16,0,0,0">
-            <Grid RowDefinitions="Auto,*">
-                <Grid ColumnDefinitions="*,Auto" Margin="8,6,8,8">
-                    <TextBlock Text="目录" Classes="section" VerticalAlignment="Center" />
-                    <Button Grid.Column="1" Content="刷新" Classes="ghost" Padding="10,4"
+        <Border Grid.Column="1" Classes="card flush" Margin="16,0,0,0">
+            <Grid RowDefinitions="Auto,Auto,*">
+                <Grid ColumnDefinitions="*,Auto" Margin="16,12">
+                    <TextBlock Text="目录" Classes="h3" VerticalAlignment="Center" />
+                    <Button Grid.Column="1" Content="刷新" Classes="link"
                             Command="{Binding RefreshCommand}" />
                 </Grid>
-                <TreeView Grid.Row="1" ItemsSource="{Binding Roots}"
+                <Border Grid.Row="1" Classes="divider" />
+                <TreeView Grid.Row="2" ItemsSource="{Binding Roots}"
                           SelectedItem="{Binding SelectedNode, Mode=TwoWay}"
-                          Background="Transparent" BorderThickness="0">
+                          Margin="8">
                     <TreeView.ItemTemplate>
                         <TreeDataTemplate ItemsSource="{Binding Children}" x:DataType="vm:FileNodeViewModel">
                             <StackPanel Orientation="Horizontal" Spacing="8"
                                         AutomationProperties.Name="{Binding RelativePath}">
                                 <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" />
-                                <TextBlock Text="{Binding SizeText}" Classes="label"
-                                           IsVisible="{Binding IsFile}" />
+                                <TextBlock Text="{Binding SizeText}" Classes="micro"
+                                           IsVisible="{Binding IsFile}" VerticalAlignment="Center" />
                             </StackPanel>
                         </TreeDataTemplate>
                     </TreeView.ItemTemplate>
@@ -74,9 +76,9 @@
                     <StackPanel Spacing="4" Margin="0,0,12,0">
                         <TextBlock Text="{Binding PreviewTitle}" Classes="h2" TextTrimming="CharacterEllipsis" />
                         <StackPanel Orientation="Horizontal" Spacing="8">
-                            <TextBlock Text="{Binding PreviewMeta}" Classes="muted" FontSize="12" />
-                            <Border Classes="chip" Padding="6,1" IsVisible="{Binding IsRemote}">
-                                <TextBlock Text="远程只读" FontSize="10" />
+                            <TextBlock Text="{Binding PreviewMeta}" Classes="micro" VerticalAlignment="Center" />
+                            <Border Classes="chip accent" IsVisible="{Binding IsRemote}">
+                                <TextBlock Text="远程只读" Classes="micro" />
                             </Border>
                         </StackPanel>
                     </StackPanel>
@@ -88,17 +90,18 @@
                 </Grid>
 
                 <!-- 状态行 -->
-                <TextBlock Grid.Row="1" Text="{Binding StatusText}" Classes="label"
+                <TextBlock Grid.Row="1" Text="{Binding StatusText}" Classes="micro"
                            Margin="0,8,0,0" TextTrimming="CharacterEllipsis" />
 
                 <!-- 预览 -->
-                <Grid Grid.Row="2" RowDefinitions="Auto,*" Margin="0,10,0,0"
+                <Grid Grid.Row="2" RowDefinitions="Auto,*" Margin="0,8,0,0"
                       IsVisible="{Binding IsPreviewVisible}">
-                    <TextBlock Text="{Binding PreviewMessage}" Classes="muted" TextWrapping="Wrap" Margin="0,0,0,8" />
+                    <TextBlock Text="{Binding PreviewMessage}" Classes="muted" TextWrapping="Wrap"
+                               Margin="0,0,0,8" />
                     <Border Grid.Row="1" IsVisible="{Binding HasPreview}"
-                            Background="{DynamicResource SurfaceBrush}"
+                            Background="{DynamicResource SurfaceAltBrush}"
                             BorderBrush="{DynamicResource BorderBrushSoft}" BorderThickness="1"
-                            CornerRadius="8" ClipToBounds="True">
+                            CornerRadius="{DynamicResource RadiusMd}" ClipToBounds="True">
                         <ScrollViewer>
                             <arc:CodeBlock Code="{Binding PreviewText}"
                                            FileName="{Binding PreviewTitle}"
@@ -110,27 +113,27 @@
                 </Grid>
 
                 <!-- 差异 -->
-                <Grid Grid.Row="2" RowDefinitions="Auto,*" Margin="0,10,0,0"
+                <Grid Grid.Row="2" RowDefinitions="Auto,*" Margin="0,8,0,0"
                       IsVisible="{Binding IsDiffVisible}">
-                    <StackPanel Spacing="2" Margin="0,0,0,8">
-                        <TextBlock Text="{Binding DiffHeader}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                    <StackPanel Spacing="4" Margin="0,0,0,8">
+                        <TextBlock Text="{Binding DiffHeader}" FontWeight="SemiBold"
+                                   TextTrimming="CharacterEllipsis" />
                         <TextBlock Text="{Binding DiffMessage}" Classes="muted" TextWrapping="Wrap" />
                     </StackPanel>
-                    <Border Grid.Row="1" Background="{DynamicResource SurfaceBrush}"
+                    <Border Grid.Row="1" Background="{DynamicResource SurfaceAltBrush}"
                             BorderBrush="{DynamicResource BorderBrushSoft}" BorderThickness="1"
-                            CornerRadius="8" ClipToBounds="True">
+                            CornerRadius="{DynamicResource RadiusMd}" ClipToBounds="True">
                         <ScrollViewer HorizontalScrollBarVisibility="Auto">
-                            <ItemsControl ItemsSource="{Binding DiffLines}" Margin="4,6">
+                            <ItemsControl ItemsSource="{Binding DiffLines}" Margin="8,8">
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate x:DataType="vm:DiffLineViewModel">
                                         <Border Classes="diffrow"
                                                 Classes.diffAdd="{Binding IsAdded}"
                                                 Classes.diffDel="{Binding IsRemoved}">
-                                            <Grid ColumnDefinitions="20,*">
-                                                <TextBlock Text="{Binding Marker}" Classes="muted" />
+                                            <Grid ColumnDefinitions="16,*">
+                                                <TextBlock Text="{Binding Marker}" Classes="diffmarker" />
                                                 <TextBlock Grid.Column="1" Text="{Binding Text}"
-                                                           FontFamily="Cascadia Mono, Consolas, monospace"
-                                                           FontSize="12" TextWrapping="NoWrap" />
+                                                           Classes="mono" TextWrapping="NoWrap" />
                                             </Grid>
                                         </Border>
                                     </DataTemplate>

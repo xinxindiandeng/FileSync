@@ -64,15 +64,20 @@ public static class PageStateMachine
         _ => current,
     };
 
-    /// <summary>给 UI 的短句，集中一处，避免各页面各写一句。</summary>
+    /// <summary>
+    /// 给 UI 的短句，集中一处，避免各页面各写一句。
+    /// 这些串会直接出现在侧栏状态位与标题右侧的胶囊里，所以必须是**短语**：
+    /// 长句子放不下，会先被裁掉尾巴，只留下没有信息量的前半截。
+    /// 详细原因走 BannerText / 全屏降级页，不挤在这个位置。
+    /// </summary>
     public static string Explain(PageState state) => state switch
     {
-        PageState.Connecting => "正在连接同步服务…",
-        PageState.Ready => string.Empty,
-        PageState.Empty => string.Empty,
-        PageState.Error => "加载失败，下方数据可能不是最新",
-        PageState.DaemonDown => "同步服务未运行",
-        PageState.Incompatible => "界面与服务版本不兼容",
+        PageState.Connecting => "正在连接…",
+        PageState.Ready => "已连接",
+        PageState.Empty => "已连接",
+        PageState.Error => "加载失败",
+        PageState.DaemonDown => "服务未运行",
+        PageState.Incompatible => "版本不兼容",
         _ => string.Empty,
     };
 }

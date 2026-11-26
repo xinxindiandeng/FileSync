@@ -22,5 +22,6 @@
     <Project Path="tests/FileSync.Storage.Tests/FileSync.Storage.Tests.csproj" />
     <Project Path="tests/FileSync.Transport.Tests/FileSync.Transport.Tests.csproj" />
     <Project Path="tests/FileSync.Ui.Core.SelfCheck/FileSync.Ui.Core.SelfCheck.csproj" />
+    <Project Path="tests/FileSync.Ui.Render/FileSync.Ui.Render.csproj" />
   </Folder>
 </Solution>

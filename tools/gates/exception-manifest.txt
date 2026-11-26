@@ -41,7 +41,7 @@ src/FileSync.Storage/PathRealizer.cs	2
 src/FileSync.Storage/Versioner.cs	2
 src/FileSync.Transport/BlockPipeline.cs	4
 src/FileSync.Transport/CreditWindow.cs	1
-src/FileSync.Transport/DeviceIdentity.cs	3
+src/FileSync.Transport/DeviceIdentity.cs	4
 src/FileSync.Transport/PeerConnection.cs	12
 src/FileSync.Transport/PeerConnector.cs	4
 src/FileSync.Ui.Core/Connection/DaemonLauncher.cs	1

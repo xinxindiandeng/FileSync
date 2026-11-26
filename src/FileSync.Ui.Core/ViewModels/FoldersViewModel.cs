@@ -160,7 +160,25 @@ public sealed class FoldersViewModel : PageViewModel
     public string DetailRate => Selected?.RateText ?? string.Empty;
     public string DetailFailures => Selected?.FailuresText ?? string.Empty;
     public string DetailLastSync => Selected?.LastSyncText ?? string.Empty;
-    public string FailureSummary { get => _failureSummary; private set => SetProperty(ref _failureSummary, value); }
+    public string FailureSummary
+    {
+        get => _failureSummary;
+        private set
+        {
+            if (SetProperty(ref _failureSummary, value))
+            {
+                // 空表提示的显隐跟着摘要走：有行时它就是多余的（数字已经在右上角了）。
+                OnPropertyChanged(nameof(ShowFailureNote));
+                OnPropertyChanged(nameof(HasFailures));
+            }
+        }
+    }
+
+    /// <summary>失败项表是否为空 —— 决定"正在加载/没有失败项"这句提示要不要盖在表格里。</summary>
+    public bool ShowFailureNote => Failures.Count == 0;
+
+    /// <summary>有失败项时右上角数量标红。</summary>
+    public bool HasFailures => Failures.Count > 0;
     public string StatusText { get => _statusText; private set => SetProperty(ref _statusText, value); }
 
     /// <summary>服务端给出的待重试/已隔离/已跳过条数（folders.get）。</summary>

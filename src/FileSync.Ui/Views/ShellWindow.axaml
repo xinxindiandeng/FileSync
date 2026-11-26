@@ -8,22 +8,31 @@
         x:Class="FileSync.Ui.Views.ShellWindow"
         x:DataType="vm:ShellViewModel"
         Title="FSync · 文件同步"
-        Width="1180" Height="760"
-        MinWidth="960" MinHeight="620"
+        Width="{DynamicResource WindowWidth}"
+        Height="{DynamicResource WindowHeight}"
+        MinWidth="{DynamicResource WindowMinWidth}"
+        MinHeight="{DynamicResource WindowMinHeight}"
         WindowStartupLocation="CenterScreen">
 
-    <Grid ColumnDefinitions="224,*">
+    <Grid ColumnDefinitions="Auto,*">
 
         <!-- ───────────── 侧栏 ───────────── -->
-        <Border Grid.Column="0" Classes="sidebar">
-            <Grid RowDefinitions="Auto,*,Auto" Margin="16,20,16,16">
+        <Border Grid.Column="0" Classes="sidebar" Width="{DynamicResource SidebarWidth}">
+            <Grid RowDefinitions="Auto,Auto,*,Auto" Margin="{DynamicResource SidebarPadding}">
 
-                <StackPanel Spacing="2">
-                    <TextBlock Text="FSync" Foreground="{DynamicResource SidebarTextBrush}" FontSize="22" FontWeight="Bold" />
-                    <TextBlock Text="文件同步控制台" Foreground="{DynamicResource SidebarSubtleBrush}" FontSize="12" />
+                <!-- 品牌 -->
+                <StackPanel Spacing="4">
+                    <TextBlock Text="FSync" Foreground="{DynamicResource SidebarTextBrush}"
+                               FontSize="{DynamicResource FontSizeH1}" FontWeight="Bold" />
+                    <TextBlock Text="文件同步控制台" Foreground="{DynamicResource SidebarMutedBrush}"
+                               FontSize="{DynamicResource FontSizeMicro}" />
                 </StackPanel>
 
-                <StackPanel Grid.Row="1" Spacing="6" Margin="0,28,0,0">
+                <Border Grid.Row="1" Classes="divider" Background="{DynamicResource SidebarBorderBrush}"
+                        Margin="0,16,0,8" />
+
+                <!-- 主导航 -->
+                <StackPanel Grid.Row="2" Spacing="4">
                     <Button Classes="nav" Classes.active="{Binding IsOverviewActive}"
                             Command="{Binding NavigateCommand}" CommandParameter="overview"
                             Content="概览" />
@@ -37,9 +46,11 @@
                             Command="{Binding NavigateCommand}" CommandParameter="conflicts">
                         <Grid ColumnDefinitions="*,Auto">
                             <TextBlock Text="冲突" VerticalAlignment="Center" />
+                            <!-- 文字色由 Border.badge 的样式统一给（深色主题要换成深字），这里不要再写死。 -->
                             <Border Grid.Column="1" Classes="badge" IsVisible="{Binding HasConflicts}">
-                                <TextBlock Text="{Binding ConflictBadge}" Foreground="{DynamicResource SidebarTextBrush}"
-                                           FontSize="11" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                <TextBlock Text="{Binding ConflictBadge}"
+                                           FontSize="{DynamicResource FontSizeMicro}" HorizontalAlignment="Center"
+                                           VerticalAlignment="Center" />
                             </Border>
                         </Grid>
                     </Button>
@@ -49,39 +60,46 @@
                     <Button Classes="nav" Classes.active="{Binding IsActivityActive}"
                             Command="{Binding NavigateCommand}" CommandParameter="activity"
                             Content="活动" />
+                </StackPanel>
+
+                <!-- 底部：设置与连接状态（设置与上级导航分组，§4.1） -->
+                <StackPanel Grid.Row="3" Spacing="8">
                     <Button Classes="nav" Classes.active="{Binding IsSettingsActive}"
                             Command="{Binding NavigateCommand}" CommandParameter="settings"
                             Content="设置" />
-                </StackPanel>
-
-                <StackPanel Grid.Row="2" Spacing="6">
-                    <StackPanel Orientation="Horizontal" Spacing="8">
-                        <Ellipse Width="8" Height="8" Fill="{DynamicResource StateOkBrush}"
-                                 IsVisible="{Binding IsServiceOnline}" VerticalAlignment="Center" />
-                        <Ellipse Width="8" Height="8" Fill="{DynamicResource StateWarnBrush}"
-                                 IsVisible="{Binding IsServiceOffline}" VerticalAlignment="Center" />
-                        <TextBlock Text="同步服务" Foreground="{DynamicResource SidebarMutedBrush}" FontSize="12" />
+                    <Border Classes="divider" Background="{DynamicResource SidebarBorderBrush}" />
+                    <StackPanel Spacing="4">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Ellipse Classes="dot ok" IsVisible="{Binding IsServiceOnline}" />
+                            <Ellipse Classes="dot warn" IsVisible="{Binding IsServiceOffline}" />
+                            <TextBlock Text="{Binding StateText}"
+                                       Foreground="{DynamicResource SidebarItemBrush}"
+                                       FontSize="{DynamicResource FontSizeMicro}" />
+                        </StackPanel>
+                        <TextBlock Text="{Binding DaemonVersion}"
+                                   IsVisible="{Binding HasDaemonVersion}"
+                                   Foreground="{DynamicResource SidebarSubtleBrush}"
+                                   FontSize="{DynamicResource FontSizeMicro}" />
                     </StackPanel>
-                    <TextBlock Text="{Binding DaemonVersion}" Foreground="{DynamicResource SidebarSubtleBrush}" FontSize="11" />
                 </StackPanel>
             </Grid>
         </Border>
 
         <!-- ───────────── 主区域 ───────────── -->
-        <Grid Grid.Column="1" RowDefinitions="Auto,Auto,*" Margin="26,22,26,24">
+        <Grid Grid.Column="1" RowDefinitions="Auto,Auto,*" Margin="{DynamicResource PagePadding}">
 
             <Grid ColumnDefinitions="*,Auto">
                 <StackPanel Spacing="4">
                     <TextBlock Text="{Binding CurrentTitle}" Classes="h1" />
-                    <TextBlock Text="{Binding LastConnectedText}" Classes="muted" />
+                    <TextBlock Text="{Binding LastConnectedText}" Classes="label" />
                 </StackPanel>
-                <Border Grid.Column="1" Classes="chip" VerticalAlignment="Top">
-                    <TextBlock Text="{Binding StateText}" FontSize="12" Foreground="{DynamicResource TextMutedBrush}" />
+                <Border Grid.Column="1" Classes="chip" Classes.ok="{Binding IsServiceOnline}" VerticalAlignment="Top">
+                    <TextBlock Text="{Binding StateText}" Classes="label" />
                 </Border>
             </Grid>
 
-            <Border Grid.Row="1" Classes="banner" Margin="0,14,0,0" IsVisible="{Binding HasBanner}">
-                <TextBlock Text="{Binding BannerText}" TextWrapping="Wrap" />
+            <Border Grid.Row="1" Classes="banner" Margin="0,16,0,0" IsVisible="{Binding HasBanner}">
+                <TextBlock Text="{Binding BannerText}" TextWrapping="Wrap" VerticalAlignment="Center" />
             </Border>
 
             <Grid Grid.Row="2" Margin="0,16,0,0">
@@ -90,37 +108,44 @@
                 <ContentControl Content="{Binding CurrentPage}" IsVisible="{Binding ShowContent}" />
 
                 <!-- 连接中 -->
-                <Border IsVisible="{Binding ShowConnecting}" HorizontalAlignment="Center" VerticalAlignment="Center">
-                    <StackPanel Spacing="14" HorizontalAlignment="Center">
-                        <ProgressBar IsIndeterminate="True" Width="260" />
+                <Border Classes="card" IsVisible="{Binding ShowConnecting}"
+                        Width="{DynamicResource OverlayWidth}"
+                        HorizontalAlignment="Center" VerticalAlignment="Center">
+                    <StackPanel Spacing="16" HorizontalAlignment="Center">
+                        <ProgressBar IsIndeterminate="True" Width="{DynamicResource ProgressInlineWidth}" />
                         <TextBlock Text="正在连接同步服务…" Classes="muted" HorizontalAlignment="Center" />
                     </StackPanel>
                 </Border>
 
-                <!-- 服务未运行 -->
-                <Border Classes="overlay" Width="540" HorizontalAlignment="Center" VerticalAlignment="Center"
+                <!-- 服务未运行：全屏降级页，不是角落一个小红点（§11.2） -->
+                <Border Classes="overlay" Width="{DynamicResource OverlayWidth}"
+                        HorizontalAlignment="Center" VerticalAlignment="Center"
                         IsVisible="{Binding ShowDaemonDown}">
-                    <StackPanel Spacing="14">
-                        <TextBlock Text="同步服务未运行" Classes="h2" />
+                    <StackPanel Spacing="12">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Ellipse Classes="dot warn" />
+                            <TextBlock Text="同步服务未运行" Classes="h2" />
+                        </StackPanel>
                         <TextBlock TextWrapping="Wrap" Classes="muted"
-                                   Text="界面无法连接本机同步服务。启动服务后会自动重连，已加载的数据会保留。" />
-                        <StackPanel Orientation="Horizontal" Spacing="10" Margin="0,6,0,0">
+                                   Text="文件不会同步，直到服务启动。界面无法连接本机同步服务时，已加载的数据仍会保留。" />
+                        <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,8,0,0">
                             <Button Content="启动同步服务" Classes="primary"
                                     Command="{Binding StartServiceCommand}" />
                             <Button Content="重试连接" Classes="ghost" Command="{Binding RetryCommand}" />
                         </StackPanel>
-                        <TextBlock Text="{Binding LastConnectedText}" Classes="muted" FontSize="12" />
+                        <TextBlock Text="{Binding LastConnectedText}" Classes="micro" Margin="0,4,0,0" />
                     </StackPanel>
                 </Border>
 
                 <!-- 版本不兼容 -->
-                <Border Classes="overlay" Width="540" HorizontalAlignment="Center" VerticalAlignment="Center"
+                <Border Classes="overlay" Width="{DynamicResource OverlayWidth}"
+                        HorizontalAlignment="Center" VerticalAlignment="Center"
                         IsVisible="{Binding ShowIncompatible}">
                     <StackPanel Spacing="12">
                         <TextBlock Text="界面与服务版本不兼容" Classes="h2" />
                         <TextBlock TextWrapping="Wrap" Classes="muted"
                                    Text="界面与服务没有共同支持的协议版本。请把两者升级到同一主版本后再试。" />
-                        <TextBlock Text="{Binding DaemonVersion}" Classes="muted" FontSize="12" />
+                        <TextBlock Text="{Binding DaemonVersion}" Classes="micro" />
                     </StackPanel>
                 </Border>
             </Grid>

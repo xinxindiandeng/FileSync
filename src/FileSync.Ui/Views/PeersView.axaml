@@ -8,10 +8,10 @@
              x:Class="FileSync.Ui.Views.PeersView"
              x:DataType="vm:PeersViewModel">
 
-    <Grid RowDefinitions="Auto,Auto,Auto,*,Auto" RowSpacing="12">
+    <Grid RowDefinitions="Auto,Auto,Auto,*,Auto" RowSpacing="16">
 
         <Grid ColumnDefinitions="*,Auto">
-            <StackPanel Spacing="3">
+            <StackPanel Spacing="4">
                 <TextBlock Text="已配对的设备" Classes="h2" />
                 <TextBlock Text="同步只会在已确认指纹的设备之间发生。" Classes="muted" />
             </StackPanel>
@@ -21,9 +21,10 @@
 
         <!-- 添加表单 -->
         <Border Grid.Row="1" Classes="card" IsVisible="{Binding IsAddFormOpen}">
-            <StackPanel Spacing="10">
-                <TextBlock Text="添加设备" Classes="section" />
-                <Grid ColumnDefinitions="*,*" RowDefinitions="Auto,Auto" RowSpacing="10">
+            <StackPanel Spacing="12">
+                <TextBlock Text="添加设备" Classes="h3" />
+                <Border Classes="divider" />
+                <Grid ColumnDefinitions="*,*" RowDefinitions="Auto,Auto" RowSpacing="12">
                     <StackPanel Grid.Row="0" Grid.Column="0" Spacing="4" Margin="0,0,8,0">
                         <TextBlock Text="设备 ID" Classes="label" />
                         <TextBox Text="{Binding NewDeviceId, Mode=TwoWay}" PlaceholderText="例如 LAPTOP-2B9C" />
@@ -45,30 +46,40 @@
             </StackPanel>
         </Border>
 
-        <TextBlock Grid.Row="2" Text="还没有配对设备。" Classes="muted" IsVisible="{Binding IsEmpty}" />
+        <!-- 空态 -->
+        <Border Grid.Row="2" Classes="card quiet" IsVisible="{Binding IsEmpty}">
+            <StackPanel Spacing="8" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="0,16">
+                <TextBlock Text="还没有配对设备" Classes="h3" HorizontalAlignment="Center" />
+                <TextBlock Text="单机备份也是有效用法；需要多端同步时，再添加设备并逐字核对指纹。"
+                           Classes="muted" HorizontalAlignment="Center" />
+            </StackPanel>
+        </Border>
 
         <ScrollViewer Grid.Row="3">
             <ItemsControl ItemsSource="{Binding Peers}">
                 <ItemsControl.ItemTemplate>
                     <DataTemplate x:DataType="vm:PeerItemViewModel">
-                        <Border Classes="card" Margin="0,0,0,10">
+                        <Border Classes="card" Margin="0,0,0,12">
                             <Grid ColumnDefinitions="*,Auto">
-                                <StackPanel Spacing="5">
+                                <StackPanel Spacing="4">
                                     <StackPanel Orientation="Horizontal" Spacing="8">
-                                        <TextBlock Text="{Binding Name}" FontWeight="SemiBold" />
-                                        <Border Classes="chip" Padding="6,1" VerticalAlignment="Center">
-                                            <TextBlock Text="{Binding StateText}" FontSize="11" />
+                                        <TextBlock Text="{Binding Name}" FontWeight="SemiBold"
+                                                   VerticalAlignment="Center" />
+                                        <Border Classes="chip" Classes.ok="{Binding IsOnline}">
+                                            <TextBlock Text="{Binding StateText}" Classes="micro" />
                                         </Border>
                                     </StackPanel>
-                                    <TextBlock Text="{Binding Address}" Classes="muted" />
-                                    <StackPanel Orientation="Horizontal" Spacing="16">
-                                        <TextBlock Text="{Binding LatencyText}" Classes="label" />
-                                        <TextBlock Text="{Binding RateText}" Classes="label" />
+                                    <TextBlock Text="{Binding Address}" Classes="mono" />
+                                    <StackPanel Orientation="Horizontal" Spacing="12" Margin="0,4,0,0">
+                                        <TextBlock Text="{Binding LatencyText}" Classes="label"
+                                                   IsVisible="{Binding HasLatency}" />
+                                        <TextBlock Text="{Binding RateText}" Classes="label"
+                                                   IsVisible="{Binding HasRate}" />
                                         <TextBlock Text="{Binding Protocol}" Classes="label" />
                                         <TextBlock Text="{Binding LastHandshakeText}" Classes="label" />
                                     </StackPanel>
                                 </StackPanel>
-                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6"
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8"
                                             VerticalAlignment="Center">
                                     <Button Content="移除" Classes="danger"
                                             Command="{Binding PromptRemoveCommand}"
@@ -87,6 +98,6 @@
             </ItemsControl>
         </ScrollViewer>
 
-        <TextBlock Grid.Row="4" Text="{Binding StatusText}" Classes="muted" />
+        <TextBlock Grid.Row="4" Text="{Binding StatusText}" Classes="micro" />
     </Grid>
 </UserControl>

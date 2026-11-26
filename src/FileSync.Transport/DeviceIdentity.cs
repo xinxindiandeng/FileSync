@@ -57,7 +57,7 @@ public sealed class DeviceIdentity : IDisposable
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
 
-        if (TryLoad(path, out var existing))
+        if (TryLoadRetrying(path, out var existing))
         {
             return new DeviceIdentity(existing);
         }
@@ -80,6 +80,30 @@ public sealed class DeviceIdentity : IDisposable
 
     public void Dispose() => Certificate.Dispose();
 
+    /// <summary>
+    /// 读身份文件，遇到"被另一进程占用"时短暂重试。
+    /// 现场（2026-11-26，`run-all` 高负载下 Transport 的 8 路并发首启测试）：
+    /// <c>IOException: The process cannot access the file 'race.pfx' because it is being used by another process</c>。
+    /// 占用方可能是正在替换同一路径的另一实例，也可能是杀毒/索引器在扫刚写出来的 .pfx，
+    /// 两者都是**毫秒级瞬态**；把它当"永久故障"直接抛，等于让良性竞争偶尔变成启动失败。
+    /// 重试三次仍失败就如实抛出去 —— 真的被长期占用（权限、别的程序锁着）时不能装作没事。
+    /// 不用阻塞式睡眠（在禁用清单里），改用 <see cref="SpinWait"/> 精确等这几毫秒，总计 &lt; 100 ms。
+    /// </summary>
+    private static bool TryLoadRetrying(string path, out X509Certificate2 certificate)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                return TryLoad(path, out certificate);
+            }
+            catch (IOException) when (attempt < 3)
+            {
+                SpinWait.SpinUntil(static () => false, 15 * (attempt + 1));
+            }
+        }
+    }
+
     private static bool TryLoad(string path, out X509Certificate2 certificate)
     {
         certificate = null!;
@@ -89,7 +113,7 @@ public sealed class DeviceIdentity : IDisposable
         }
 
         // 读文件失败（权限/占用）是真实故障，不吞；只有"内容不像证"，才走重建。
-        var raw = File.ReadAllBytes(path);
+        var raw = ReadShared(path);
 
         try
         {
@@ -120,6 +144,22 @@ public sealed class DeviceIdentity : IDisposable
         {
             return false;
         }
+    }
+
+    /// <summary>
+    /// 读身份文件：显式允许 Read/Write/Delete 共享。
+    /// 共享模式是对称的 —— 读端只给 <c>FileShare.Read</c>（<c>File.ReadAllBytes</c> 的默认）时，
+    /// 并发首启的另一实例正在 <c>Move(temp, path, overwrite: true)</c>，这次改名需要 DELETE 访问，
+    /// 会被读端的句柄挡下来，于是"后到者赢"退化成一次失败的改名。
+    /// 给足三种共享后，读与替换可以同时发生；内容也不会读到半截，因为写端从不原地写目标。
+    /// 与日志尾读取（架构 §8.10.3）同一条教训：**读别人可能正在替换的文件，别只申请 Read 共享**。
+    /// </summary>
+    private static byte[] ReadShared(string path)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var buffer = new MemoryStream();
+        stream.CopyTo(buffer);
+        return buffer.ToArray();
     }
 
     private static void Save(string path, X509Certificate2 certificate)

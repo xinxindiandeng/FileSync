@@ -4,6 +4,7 @@ using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
 using Avalonia.Platform;
 using Avalonia.Styling;
+using FileSync.Ui.Appearance;
 using FileSync.Ui.Core.State;
 using FileSync.Ui.Core.ViewModels;
 using FileSync.Ui.Views;
@@ -41,13 +42,18 @@ public partial class App : Application
             shell.Start();
             shell.TryStartDaemon();
 
-            // 主题由设置驱动：设置页改一次，Changed 回调立刻换肤。
-            shell.Client.Changed += ApplyTheme;
-            ApplyTheme();
+            // 主题与强调色都由设置驱动：设置页改一次，Changed 回调立刻换肤。
+            shell.Client.Changed += ApplyAppearance;
+
+            // 主题选"跟随系统"时，操作系统切换深/浅不会走设置变更，
+            // 但强调色要为另一套底色重新取值，所以这里也要重算一次。
+            ActualThemeVariantChanged += (_, _) => ApplyAccent();
+
+            ApplyAppearance();
 
             desktop.Exit += async (_, _) =>
             {
-                shell.Client.Changed -= ApplyTheme;
+                shell.Client.Changed -= ApplyAppearance;
                 _tray?.Dispose();
                 await shell.DisposeAsync();
             };
@@ -56,7 +62,17 @@ public partial class App : Application
         base.OnFrameworkInitializationCompleted();
     }
 
-    /// <summary>把设置里的主题应用到整个应用（Changed 已切回 UI 线程）。</summary>
+    /// <summary>
+    /// 外观总入口（Changed 已切回 UI 线程）。
+    /// 顺序不能换：先定主题变体，强调色才能按当前底色取到对应的那一套。
+    /// </summary>
+    private void ApplyAppearance()
+    {
+        ApplyTheme();
+        ApplyAccent();
+    }
+
+    /// <summary>把设置里的主题应用到整个应用。</summary>
     private void ApplyTheme()
     {
         // 本地文件优先：daemon 不持久化外观设置，每次握手都会把这些字段回成默认值。
@@ -67,6 +83,16 @@ public partial class App : Application
             "light" => ThemeVariant.Light,
             _ => ThemeVariant.Default,
         };
+    }
+
+    /// <summary>
+    /// 强调色只改语义槽的值，视图里的 DynamicResource 自动重绘。
+    /// 调色板缺失时保持默认蓝（见 AccentApplicator）。
+    /// </summary>
+    private void ApplyAccent()
+    {
+        var accent = AppearanceStore.Accent ?? _shell?.Client.Snapshot().Settings?.Accent;
+        AccentApplicator.Apply(accent, ActualThemeVariant);
     }
 
     private void SetupTray(IClassicDesktopStyleApplicationLifetime desktop, Window window)

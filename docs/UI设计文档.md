@@ -468,34 +468,50 @@ FSync.Desktop
 
 ### 7.1 令牌（唯一允许的颜色来源）
 
-Arc 的规则是硬性的：**XAML 里出现十六进制颜色 = 深色模式与强调色切换时会坏**。
+**唯一来源是 `src/FileSync.Ui/Styles.axaml`**，分三层：
 
-| 用途 | 用法 |
-|---|---|
-| 表面 / 背景 / 边框 | `{arc:ArcDesignTokenResource Surface}` 等语义令牌 |
-| 文本层级 | 主/次/弱三级令牌，不自己调透明度 |
-| 状态 | 成功 / 警告 / 错误 / 信息 四色令牌（P5） |
-| 圆角 | `ArcCornerStyle`（默认 scaled，可切 square） |
-| 强调色 | `ArcAccentPreset`（8 种），全应用一处切换 |
+| 层 | 位置 | 内容 | 谁认它 |
+|---|---|---|---|
+| ① 主题色 | `ThemeDictionaries` 的 Light / Dark 两段 | 约 45 个语义色（`PageBrush` `CardBrush` `TextPrimaryBrush` `DangerBrush`…） | 只被 ② 之外的地方引用 |
+| ② 度量令牌 | 字典外的静态资源 | 字号 / 间距 / 圆角 / 内边距 / 尺寸 / 阴影（与主题无关，一套够用） | 所有 `.axaml` |
+| ③ 语义槽 | 主题色 + 强调色都指向的固定键 | `PrimaryBrush` `PrimaryHoverBrush` `PrimarySoftBrush` `PrimaryBorderBrush` `FocusRingBrush` `OnPrimaryBrush` | **视图只认这 6 个**（强调色相关部分） |
 
-**验收方式**：全局搜索 `.axaml` 中的 `#`，命中数必须为 **0**（`check-ui-tokens.sh` 第 11 个 gate）。
+强调色的做法是**换槽的值，不是换视图**：`Accent{Blue|Green|Violet}{Primary|Hover|Soft|Border|FocusRing|OnPrimary}Brush`
+共 3×6 个键 × 2 主题 = 36 个画刷，由 `Appearance/AccentApplicator.cs` 搬到 ③ 那 6 个槽上。
+视图里全是 `DynamicResource PrimaryBrush`，所以换色不需要动一行 XAML。
+
+两个坑写在代码注释里，这里重复一次（都是实测踩过的）：
+
+- `ThemeDictionaries` 只在**显式** theme-variant 下命中。查 `ActualThemeVariant`（可能是 `Default`）
+  永远返回 null，必须自己问 `PlatformSettings.GetColorValues().ThemeVariant`。
+- `Application` 不是 `IResourceHost`；`Application.Styles` 是 `IResourceNode`，只有 `TryGetResource`，
+  没有"往上找"的能力。两条路都要试。
+
+**验收方式**（`check-ui-tokens.sh`，7 项）：`.axaml` 里 `#` 命中 = 0；`FontSize`/`CornerRadius`/`FontFamily`
+不得写字面值；`Width/Height/Min*` 必须是令牌；`Padding/Margin/Spacing` 只认间距阶梯；36 个强调色键
+一个不能少、也不能多出无主前缀；`DynamicResource` ≥ 32 次。
 
 ### 7.2 字体与字号阶梯
 
-| 角色 | 字体 | 字号 / 行高 | 用途 |
-|---|---|---|---|
-| 展示 | Geist（`TKCode.Arc.Fonts`） | 28 / 36 | 页面标题、空态标题 |
-| 标题 | Inter | 18 / 26 | 卡片标题、分组标题 |
-| 正文 | Inter | 14 / 22 | 默认 |
-| 次要 | Inter | 12.5 / 18 | 说明、时间戳 |
-| 等宽 | Geist Mono | 12.5 / 18 | 错误码、路径、命令、hash |
+| 令牌 | 值 | 用途 |
+|---|---|---|
+| `FontSizeDisplay` | 28 | 空态/引导页大标题 |
+| `FontSizeH1` | 24 | 页面标题 |
+| `FontSizeH2` | 16 | 卡片/分组标题 |
+| `FontSizeH3` | 14 | 行内小标题 |
+| `FontSizeBody` | 13 | 默认正文、按钮、表格 |
+| `FontSizeSmall` | 12 | 徽标、次要信息 |
+| `FontSizeMicro` | 11 | 时间戳、路径提示、版本号 |
 
-中文回退：`Microsoft YaHei UI` → `Noto Sans SC`。**不要**给中文单独设字体，会让中英混排基线跳动。
+字体族**不单独声明**，用 Fluent 默认的系统中文字体栈；只有等宽场景用 `Classes="mono"`（错误码、路径、hash）。
+中文单独设字体会让中英混排基线跳动，所以不做。
 
 ### 7.3 间距与密度
 
-- 间距阶梯：4 / 8 / 12 / 16 / 24 / 32（只允许这 6 个值）。
-- 密度两档：`舒适`（默认，行高 44）/ `紧凑`（行高 32，给 10 万行表格用）。密度是设置项，影响 `Data grid` 与 `Table`。
+- 间距阶梯：**0 / 4 / 8 / 12 / 16 / 24 / 32**，门禁只接受这几个值。`6`、`10`、`14` 这类"看起来顺手"的数字会被拦。
+- 常用组合收成内边距令牌：`CardPadding` `PanelPadding` `PagePadding` `SidebarPadding` `BannerPadding` `ChipPadding` `OverlayPadding`。
+- 尺寸令牌：`SidebarWidth 232` / `WindowWidth 1180` / `WindowHeight 760` / `FieldWidth 320` / `ProseMaxWidth 480` 等。
+- **差距（诚实记账）**：本文早先写的"密度两档（舒适 44 / 紧凑 32）"没有实现，当前只有单一密度。
 
 ### 7.4 状态色语义
 
@@ -508,11 +524,21 @@ Arc 的规则是硬性的：**XAML 里出现十六进制颜色 = 深色模式与
 
 **禁止**：用状态色做装饰（例如把"文件夹"卡片标题涂成蓝色）；用颜色**单独**表达状态（必须同时有图标或文字）。
 
-### 7.5 暗色与强调色
+**实色块必须自带配对文字色**：底色是实色时，文字不能用"正文色"凑。危险色实心块用 `OnDangerBrush`
+（浅色 `#FFFFFF` / 深色 `#240D0D`），强调色实心块用 `OnPrimaryBrush`。深色主题的危险色是**浅红**
+`#F87171`，白字只有 2.77:1 —— 这个数字是 `check-ui-render` 量出来的，不是估的。
 
-- 三档外观：跟随系统 / 浅色 / 深色。
-- 8 种强调色全部可用，但**默认 Neutral**：同步工具是背景应用，强调色过强会抢注意力。
-- 深色下所有状态色必须通过对比度检查（≥4.5:1），在 M5 用脚本对每个令牌算一次，不靠肉眼。
+### 7.5 主题与强调色
+
+- 三档外观：跟随系统 / 浅色 / 深色（`AppearanceStore` 落成纯文本单值文件，启动读一次）。
+- 强调色 **3 套**：蓝 `#2563EB` / 绿 `#059669` / 紫 `#7C3AED`，默认蓝。
+  `AppearanceOptions.Accents` 是色名清单的唯一来源，门禁的期望集合从 C# 解析，不在 shell 里抄。
+- **差距（诚实记账）**：本文早先写的"Arc 令牌体系 + 8 种强调色预设 + `ArcAccentPreset`"没有采用。
+  实际是自建三层令牌（§7.1）+ 3 套强调色。选 3 套的理由：同步工具是背景应用，选择太多反而干扰；
+  3 套已能证明"换槽即可换肤"这条路是通的。
+- 对比度不靠肉眼：`check-ui-render` 会遍历侧栏每段可见文字，算出与**最近一层实色底**的对比度，
+  浅/深两主题各断言一次 ≥ 4.5:1。2026-11-26 就是这条断言抓到"浅色主题下侧栏「冲突」1.03:1"的
+  （同一份 XAML 深色下正常，只看一张截图永远发现不了）。
 
 ---
 

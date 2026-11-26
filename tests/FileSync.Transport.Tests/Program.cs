@@ -94,6 +94,31 @@ try
     // 幸存文件 = 最后完成 Move 的那份身份，属于任一参与者即算完整。
     Check("并发后文件完整可加载",
         DeviceIdentity.LoadOrCreate(racePath) is { WasRecreated: false } survivor && races.Contains(survivor.Id));
+
+    // 暂时被别人独占：杀毒/索引器在扫刚写出来的 .pfx，或另一个实例正在改名。
+    // 这类占用是毫秒级瞬态，重试应当跨过去。以前这里第一次读就抛 IOException，
+    // 于是"良性竞争"偶尔变成"进程启动失败"（2026-11-26 run-all 高负载时红过一次，exit=127）。
+    // 用确定性构造代替"靠运气撞时间窗"：外部句柄 20 ms 后释放，重试预算 15+30+45 ms 足够。
+    var lockedPath = Path.Combine(dir, "locked.pfx");
+    File.WriteAllBytes(lockedPath, [0x00]);
+    var holder = new FileStream(lockedPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+    var release = Task.Run(async () =>
+    {
+        await Task.Delay(20);
+        holder.Dispose();
+    });
+
+    try
+    {
+        using var recovered = DeviceIdentity.LoadOrCreate(lockedPath);
+        Check("短暂被独占后重试成功", recovered.Certificate.HasPrivateKey);
+    }
+    catch (IOException)
+    {
+        Check("短暂被独占后重试成功", false);
+    }
+
+    await release;
 }
 finally
 {

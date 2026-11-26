@@ -16,13 +16,18 @@ public sealed class ShellViewModel : ObservableObject, IAsyncDisposable
     private PageViewModel _currentPage;
     private PageState _state = PageState.Connecting;
     private string _bannerText = string.Empty;
-    private string _daemonVersion = "—";
+    private string _daemonVersion = string.Empty;
     private string _lastConnectedText = "尚未连接";
     private int _conflictCount;
 
-    public ShellViewModel()
+    public ShellViewModel() : this(new SyncClient())
     {
-        Client = new SyncClient();
+    }
+
+    /// <summary>测试/渲染接缝：注入一个已预置快照的门面（见 SyncClient 的同名重载）。</summary>
+    internal ShellViewModel(SyncClient client)
+    {
+        Client = client;
 
         Overview = new OverviewViewModel(Client);
         Folders = new FoldersViewModel(Client);
@@ -154,7 +159,20 @@ public sealed class ShellViewModel : ObservableObject, IAsyncDisposable
         }
     }
     public bool HasBanner => !string.IsNullOrEmpty(BannerText);
-    public string DaemonVersion { get => _daemonVersion; private set => SetProperty(ref _daemonVersion, value); }
+    /// <summary>侧栏版本号。拿不到时就留空，不画"占位破折号"（见设备卡的同一条规则）。</summary>
+    public string DaemonVersion
+    {
+        get => _daemonVersion;
+        private set
+        {
+            if (SetProperty(ref _daemonVersion, value))
+            {
+                OnPropertyChanged(nameof(HasDaemonVersion));
+            }
+        }
+    }
+
+    public bool HasDaemonVersion => !string.IsNullOrEmpty(_daemonVersion);
     public string LastConnectedText { get => _lastConnectedText; private set => SetProperty(ref _lastConnectedText, value); }
 
     /// <summary>冲突角标数字。</summary>
@@ -196,7 +214,7 @@ public sealed class ShellViewModel : ObservableObject, IAsyncDisposable
     {
         var snapshot = Client.Snapshot();
         ConflictCount = snapshot.Conflicts.Count;
-        DaemonVersion = snapshot.Status?.DaemonVersion ?? "—";
+        DaemonVersion = snapshot.Status?.DaemonVersion ?? string.Empty;
         LastConnectedText = snapshot.LastConnectedAt is { } at
             ? $"上次连接：{Formatters.Relative(at, DateTimeOffset.Now)}"
             : "尚未连接";
@@ -248,7 +266,7 @@ public sealed class ShellViewModel : ObservableObject, IAsyncDisposable
     {
         var snapshot = Client.Snapshot();
         ConflictCount = snapshot.Conflicts.Count;
-        DaemonVersion = snapshot.Status?.DaemonVersion ?? "—";
+        DaemonVersion = snapshot.Status?.DaemonVersion ?? string.Empty;
         LastConnectedText = snapshot.LastConnectedAt is { } at
             ? $"上次连接：{Formatters.Relative(at, DateTimeOffset.Now)}"
             : "尚未连接";

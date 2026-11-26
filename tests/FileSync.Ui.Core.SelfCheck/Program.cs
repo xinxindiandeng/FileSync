@@ -162,6 +162,22 @@ var capped = FileTree.Build([
 Check("超过节点上限时截断并标记", capped.Roots.Count == 2 && capped.Truncated);
 Check("未超限时不标记截断", !merged.Truncated);
 
+Console.WriteLine("== 不画假数据 ==");
+// 不知道的指标就不显示：以前离线设备那行是"— — v1 3 小时前"，两个破折号既不像数据也不像说明。
+var offlinePeer = new PeerItemViewModel(
+    new PeerDto("d1", "客厅 NAS", "offline", "192.168.1.9:8443", 0, 0, "v1", now.AddHours(-3)));
+Check("离线设备不给延迟占位", offlinePeer.LatencyText.Length == 0 && !offlinePeer.HasLatency);
+Check("离线设备不给速率占位", offlinePeer.RateText.Length == 0 && !offlinePeer.HasRate);
+
+var onlinePeer = new PeerItemViewModel(
+    new PeerDto("d2", "家用笔记本", "online", "192.168.1.30:8443", 12, 8_388_608, "v1", now));
+Check("在线设备照常显示延迟与速率",
+    onlinePeer.LatencyText == "12 ms" && onlinePeer.HasLatency && onlinePeer.HasRate);
+
+// 侧栏版本号同理：拿不到就整行不画，不留一个孤零零的"—"。
+var emptyShell = new ShellViewModel();
+Check("没有版本号时不显示占位", emptyShell.DaemonVersion.Length == 0 && !emptyShell.HasDaemonVersion);
+
 Console.WriteLine();
 Console.WriteLine(failures == 0
     ? $"全部通过：{checks} 项检查"

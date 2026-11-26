@@ -34,14 +34,31 @@ public sealed class SettingsViewModel : PageViewModel
 
     public string StatusText { get => _statusText; private set => SetProperty(ref _statusText, value); }
     public bool RestartRequired { get => _restartRequired; private set => SetProperty(ref _restartRequired, value); }
-    public string Version { get => _version; private set => SetProperty(ref _version, value); }
+
+    public string Version
+    {
+        get => _version;
+        private set
+        {
+            if (SetProperty(ref _version, value))
+            {
+                OnPropertyChanged(nameof(VersionText));
+            }
+        }
+    }
+
+    /// <summary>
+    /// 带文案的版本号。放在 VM 而不是 XAML 的 StringFormat：
+    /// 文案与格式化属于"呈现前的准备"，视图里只该有一个 Text="{Binding}"。
+    /// </summary>
+    public string VersionText => $"服务版本：{Version}";
 
     // ── 外观 ──
     // 协议值保留英文（system/light…），界面显示中文标题，二者靠 FilterOption 分离。
-    private FilterOption _language = LanguageOptions[0];
-    private FilterOption _theme = ThemeOptions[0];
-    private FilterOption _accent = AccentOptions[0];
-    private FilterOption _motion = MotionOptions[0];
+    private FilterOption _language = AppearanceOptions.Languages[0];
+    private FilterOption _theme = AppearanceOptions.Themes[0];
+    private FilterOption _accent = AppearanceOptions.Accents[0];
+    private FilterOption _motion = AppearanceOptions.Motions[0];
 
     // ── 行为 ──
     private bool _autoStart;
@@ -55,7 +72,7 @@ public sealed class SettingsViewModel : PageViewModel
 
     // ── 存储与日志 ──
     private string _indexPath = string.Empty;
-    private FilterOption _logLevel = LogLevelOptions[2];
+    private FilterOption _logLevel = AppearanceOptions.LogLevels[2];
 
     public FilterOption Language { get => _language; set { if (SetProperty(ref _language, value)) QueueApply(); } }
     public FilterOption Theme { get => _theme; set { if (SetProperty(ref _theme, value)) QueueApply(); } }
@@ -71,26 +88,14 @@ public sealed class SettingsViewModel : PageViewModel
     public FilterOption LogLevel { get => _logLevel; set { if (SetProperty(ref _logLevel, value)) QueueApply(); } }
 
     /// <summary>下拉选项。放 VM 里，XAML 不硬编码业务枚举。</summary>
-    public IReadOnlyList<FilterOption> Languages { get; } = LanguageOptions;
-    public IReadOnlyList<FilterOption> Themes { get; } = ThemeOptions;
-    public IReadOnlyList<FilterOption> Accents { get; } = AccentOptions;
-    public IReadOnlyList<FilterOption> Motions { get; } = MotionOptions;
-    public IReadOnlyList<FilterOption> LogLevels { get; } = LogLevelOptions;
+    public IReadOnlyList<FilterOption> Languages { get; } = AppearanceOptions.Languages;
+    public IReadOnlyList<FilterOption> Themes { get; } = AppearanceOptions.Themes;
+    public IReadOnlyList<FilterOption> Accents { get; } = AppearanceOptions.Accents;
+    public IReadOnlyList<FilterOption> Motions { get; } = AppearanceOptions.Motions;
+    public IReadOnlyList<FilterOption> LogLevels { get; } = AppearanceOptions.LogLevels;
 
-    // 静态单例：Refresh 每秒可能被调用，复用同一批实例可避免 ComboBox 选中项抖动。
-    private static readonly FilterOption[] LanguageOptions =
-        [new("zh-CN", "简体中文"), new("en-US", "English")];
-    private static readonly FilterOption[] ThemeOptions =
-        [new("system", "跟随系统"), new("light", "浅色"), new("dark", "深色")];
-    private static readonly FilterOption[] AccentOptions =
-        [new("blue", "蓝色"), new("green", "绿色"), new("violet", "紫色")];
-    private static readonly FilterOption[] MotionOptions =
-        [new("auto", "跟随系统"), new("reduced", "减弱"), new("off", "关闭")];
-    private static readonly FilterOption[] LogLevelOptions =
-        [new("error", "错误"), new("warning", "警告"), new("info", "信息"), new("debug", "调试")];
-
-    private static FilterOption Pick(IReadOnlyList<FilterOption> options, string key) =>
-        options.FirstOrDefault(o => o.Key == key) ?? options[0];
+    private static FilterOption Pick(IReadOnlyList<FilterOption> options, string? key) =>
+        AppearanceOptions.Pick(options, key);
 
     public override void Refresh()
     {
@@ -106,11 +111,11 @@ public sealed class SettingsViewModel : PageViewModel
         _suppress = true;
         try
         {
-            Language = Pick(LanguageOptions, settings.Language);
+            Language = Pick(AppearanceOptions.Languages, settings.Language);
             // 本地保存过的主题优先：daemon 每次握手都回"跟随系统"，不能把用户选择覆盖掉。
-            Theme = Pick(ThemeOptions, AppearanceStore.Theme ?? settings.Theme);
-            Accent = Pick(AccentOptions, settings.Accent);
-            Motion = Pick(MotionOptions, settings.Motion);
+            Theme = Pick(AppearanceOptions.Themes, AppearanceStore.Theme ?? settings.Theme);
+            Accent = Pick(AppearanceOptions.Accents, AppearanceStore.Accent ?? settings.Accent);
+            Motion = Pick(AppearanceOptions.Motions, settings.Motion);
             AutoStart = settings.AutoStart;
             CloseToTray = settings.CloseToTray;
             ListenPort = settings.ListenPort;
@@ -118,7 +123,7 @@ public sealed class SettingsViewModel : PageViewModel
             LimitDownKbps = settings.LimitDownKbps;
             ConcurrentConnections = settings.ConcurrentConnections;
             IndexPath = settings.IndexPath;
-            LogLevel = Pick(LogLevelOptions, settings.LogLevel);
+            LogLevel = Pick(AppearanceOptions.LogLevels, settings.LogLevel);
             Version = settings.Version;
         }
         finally
@@ -157,6 +162,7 @@ public sealed class SettingsViewModel : PageViewModel
                 // daemon 不回显 UI 自有设置，本地合并一次，开关才不会下一秒弹回去。
                 Client.ApplySettingsPatch(patch);
                 AppearanceStore.SaveTheme(patch.Theme ?? Theme.Key);
+                AppearanceStore.SaveAccent(patch.Accent ?? Accent.Key);
                 _appliedSettings = Client.Snapshot().Settings;
             }
             else

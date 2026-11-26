@@ -10,60 +10,76 @@
 
     <Grid RowDefinitions="*,Auto">
         <ScrollViewer VerticalScrollBarVisibility="Auto">
-            <StackPanel Spacing="14">
+            <StackPanel Spacing="16">
 
-                <TextBlock Text="没有待处理的冲突。" Classes="muted" IsVisible="{Binding IsEmpty}" />
                 <TextBlock Text="{Binding StatusText}" Classes="muted" />
+
+                <!-- 空态：用成功语气，不写成"无数据" -->
+                <Border Classes="card quiet" IsVisible="{Binding IsEmpty}">
+                    <StackPanel Spacing="8" VerticalAlignment="Center" HorizontalAlignment="Center"
+                                Margin="0,24">
+                        <TextBlock Text="没有待处理的冲突" Classes="h2" HorizontalAlignment="Center" />
+                        <TextBlock Text="冲突只在两端同时修改同一文件时产生。出现后这里会给出两端的版本供你裁决。"
+                                   Classes="muted" HorizontalAlignment="Center" TextWrapping="Wrap"
+                                   MaxWidth="{DynamicResource ProseMaxWidth}" TextAlignment="Center" />
+                    </StackPanel>
+                </Border>
 
                 <ItemsControl ItemsSource="{Binding Items}">
                     <ItemsControl.ItemTemplate>
                         <DataTemplate x:DataType="vm:ConflictItemViewModel">
-                            <Border Classes="card" Margin="0,0,0,12">
+                            <Border Classes="card" Margin="0,0,0,16">
                                 <StackPanel Spacing="12">
 
                                     <Grid ColumnDefinitions="*,Auto">
-                                        <StackPanel Spacing="3">
-                                            <TextBlock Text="{Binding Path}" Classes="h2"
-                                                       TextTrimming="CharacterEllipsis" />
-                                            <TextBlock Text="{Binding DetectedText}" Classes="label" />
+                                        <StackPanel Spacing="4" Margin="0,0,12,0">
+                                            <TextBlock Text="{Binding Path}" Classes="h3"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       ToolTip.Tip="{Binding Path}" />
+                                            <TextBlock Text="{Binding DetectedText}" Classes="micro" />
                                         </StackPanel>
-                                        <Border Grid.Column="1" Classes="chip" VerticalAlignment="Top">
-                                            <TextBlock Text="需要裁决" FontSize="12"
+                                        <Border Grid.Column="1" Classes="chip danger" VerticalAlignment="Top">
+                                            <TextBlock Text="需要裁决" Classes="micro"
                                                        Foreground="{DynamicResource DangerBrush}" />
                                         </Border>
                                     </Grid>
 
+                                    <Border Classes="divider" />
+
                                     <!-- 本地 vs 远端 -->
                                     <Grid ColumnDefinitions="*,*">
-                                        <Border Grid.Column="0" Classes="chip" Padding="12" Margin="0,0,8,0">
+                                        <Border Grid.Column="0" Classes="compare" Margin="0,0,8,0">
                                             <StackPanel Spacing="4">
-                                                <TextBlock Text="{Binding LocalDevice}" Classes="section" />
+                                                <TextBlock Text="{Binding LocalDevice}" Classes="h3" />
                                                 <TextBlock Text="{Binding LocalMeta}" Classes="label" />
-                                                <TextBlock Text="{Binding LocalHash}" Classes="label"
-                                                           FontFamily="Consolas" />
+                                                <TextBlock Text="{Binding LocalHash}" Classes="mono" />
                                             </StackPanel>
                                         </Border>
-                                        <Border Grid.Column="1" Classes="chip" Padding="12" Margin="8,0,0,0">
+                                        <Border Grid.Column="1" Classes="compare" Margin="8,0,0,0">
                                             <StackPanel Spacing="4">
-                                                <TextBlock Text="{Binding RemoteDevice}" Classes="section" />
+                                                <TextBlock Text="{Binding RemoteDevice}" Classes="h3" />
                                                 <TextBlock Text="{Binding RemoteMeta}" Classes="label" />
-                                                <TextBlock Text="{Binding RemoteHash}" Classes="label"
-                                                           FontFamily="Consolas" />
+                                                <TextBlock Text="{Binding RemoteHash}" Classes="mono" />
                                             </StackPanel>
                                         </Border>
                                     </Grid>
 
                                     <StackPanel Spacing="4">
-                                        <TextBlock Text="{Binding Reason}" />
-                                        <TextBlock Text="{Binding Suggestion}" Classes="muted" />
+                                        <TextBlock Text="{Binding Reason}" TextWrapping="Wrap" />
+                                        <TextBlock Text="{Binding Suggestion}" Classes="muted" TextWrapping="Wrap" />
                                     </StackPanel>
 
-                                    <TextBlock Text="{Binding ErrorText}" Foreground="{DynamicResource DangerBrush}"
+                                    <TextBlock Text="{Binding ErrorText}" Classes="danger"
                                                IsVisible="{Binding HasError}" TextWrapping="Wrap" />
 
+                                    <!--
+                                        三个选项给同等权重：建议哪一侧是 daemon 用文字说的（Suggestion），
+                                        UI 并不知道结构化结论。填蓝"保留本地"会让蓝按钮看起来像"推荐"，
+                                        与旁边那句"建议保留远端"直接打架 —— 宁可不预选。
+                                    -->
                                     <StackPanel Orientation="Horizontal" Spacing="8">
-                                        <Button Content="保留本地" Classes="primary"
-                                                    Command="{Binding KeepLocalCommand}" />
+                                        <Button Content="保留本地" Classes="ghost"
+                                                Command="{Binding KeepLocalCommand}" />
                                         <Button Content="保留远端" Classes="ghost"
                                                 Command="{Binding KeepRemoteCommand}" />
                                         <Button Content="两份都保留" Classes="ghost"

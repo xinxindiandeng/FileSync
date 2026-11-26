@@ -20,6 +20,9 @@ public sealed class FolderItemViewModel(FolderDto dto) : ObservableObject
     public string FailuresText { get; } = dto.Failures > 0 ? $"{dto.Failures} 个失败" : "无失败";
     public bool HasFailures { get; } = dto.Failures > 0;
     public bool IsPaused { get; } = dto.State == "paused";
+
+    /// <summary>正在同步/已索引。视图用它选状态徽标的颜色，避免在 XAML 里写取反转换器。</summary>
+    public bool IsActive => !IsPaused;
     public string ProgressText { get; } = $"{Formatters.Percent(dto.DoneBytes, dto.TotalBytes)} · {Formatters.Bytes(dto.DoneBytes)} / {Formatters.Bytes(dto.TotalBytes)}";
     public double ProgressValue { get; } = dto.TotalBytes > 0
         ? Math.Clamp(dto.DoneBytes * 100.0 / dto.TotalBytes, 0, 100)
@@ -148,8 +151,12 @@ public sealed class PeerItemViewModel : ObservableObject
         StateText = dto.State == "online" ? "在线" : "离线";
         IsOnline = dto.State == "online";
         Address = dto.Address;
-        LatencyText = dto.LatencyMs > 0 ? $"{dto.LatencyMs} ms" : "—";
-        RateText = Formatters.Rate(dto.BytesPerSec);
+        // 不知道的指标就不要画：以前离线设备那行是"— — v1 3 小时前"，两个破折号既不像数据
+        // 也不像说明。改成"有值才显示"，剩下的"v1 · 3 小时前"自己就说得清。
+        HasLatency = dto.LatencyMs > 0;
+        HasRate = dto.BytesPerSec > 0;
+        LatencyText = HasLatency ? $"{dto.LatencyMs} ms" : string.Empty;
+        RateText = HasRate ? Formatters.Rate(dto.BytesPerSec) : string.Empty;
         Protocol = dto.Protocol;
         LastHandshakeText = Formatters.Relative(dto.LastHandshake, DateTimeOffset.Now);
         RemoveCommand = new AsyncRelayCommand(() => remove?.Invoke(this) ?? Task.CompletedTask);
@@ -164,6 +171,9 @@ public sealed class PeerItemViewModel : ObservableObject
     public string Address { get; }
     public string LatencyText { get; }
     public string RateText { get; }
+    /// <summary>延迟/速率是否"有值"。未知时不占位，避免一排破折号。</summary>
+    public bool HasLatency { get; }
+    public bool HasRate { get; }
     public string Protocol { get; }
     public string LastHandshakeText { get; }
     public AsyncRelayCommand RemoveCommand { get; }
@@ -190,7 +200,7 @@ public sealed class PeerItemViewModel : ObservableObject
 }
 
 /// <summary>活动时间线的一条。</summary>
-public sealed class EventItemViewModel(EventDto dto)
+public sealed class EventItemViewModel(EventDto dto, string? folderLabel = null)
 {
     public long Seq { get; } = dto.Seq;
     public string TimeText { get; } = dto.At.ToString("HH:mm:ss");
@@ -201,7 +211,18 @@ public sealed class EventItemViewModel(EventDto dto)
         "warning" => "警告",
         _ => "信息",
     };
-    public string Folder { get; } = dto.Folder;
+
+    // 视图靠这两个开关换圆点颜色：不用值转换器，编译绑定也能在构建期检查。
+    public bool IsError { get; } = dto.Level == "error";
+    public bool IsWarning { get; } = dto.Level == "warning";
+    public bool IsInfo => !IsError && !IsWarning;
+
+    /// <summary>
+    /// 文件夹显示名。事件里带的是文件夹 id（"work"），表格里给人看的是名字（"工作文档"）；
+    /// id 不在当前快照里时（如 peers / settings 这类非文件夹来源）原样显示。
+    /// </summary>
+    public string Folder { get; } = string.IsNullOrEmpty(folderLabel) ? dto.Folder : folderLabel;
+
     public string Message { get; } = dto.Message;
     public string Code { get; } = dto.Code ?? string.Empty;
     public bool HasCode { get; } = !string.IsNullOrEmpty(dto.Code);

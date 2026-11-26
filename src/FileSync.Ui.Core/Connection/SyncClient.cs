@@ -11,7 +11,7 @@ namespace FileSync.Ui.Core.Connection;
 public sealed class SyncClient : IAsyncDisposable
 {
     private readonly IpcClient _ipc = new();
-    private readonly StateStore _store = new();
+    private readonly StateStore _store;
     private readonly SynchronizationContext? _uiContext;
     private CancellationTokenSource? _cts;
 
@@ -21,8 +21,18 @@ public sealed class SyncClient : IAsyncDisposable
     /// <summary>页面状态变化（五态机）。</summary>
     public event Action<PageState>? StateChanged;
 
-    public SyncClient()
+    public SyncClient() : this(new StateStore())
     {
+    }
+
+    /// <summary>
+    /// 测试/渲染接缝：允许外部预置一个已经灌好数据的存储，
+    /// 这样截图与自检不必为了"有内容"去起一个真实 daemon。
+    /// </summary>
+    internal SyncClient(StateStore store)
+    {
+        _store = store;
+
         // 构造发生在 UI 线程，借同步上下文把通知送回界面线程。
         _uiContext = SynchronizationContext.Current;
         _ipc.Connected += OnConnected;
@@ -67,6 +77,21 @@ public sealed class SyncClient : IAsyncDisposable
 
     /// <summary>读取当前快照。</summary>
     public AppSnapshot Snapshot() => _store.Snapshot();
+
+    /// <summary>
+    /// 测试/渲染接缝：跳过 IPC，直接把快照推进到"数据已就绪"。
+    /// 只复刻 <see cref="BootstrapAsync"/> 末尾那两件事（定状态 + 通知），
+    /// 不假装连上了 daemon——所以渲染出来的图不能用来证明"连接逻辑正确"。
+    /// </summary>
+    internal void MarkSnapshotReady()
+    {
+        var state = _store.Snapshot().IsEmpty ? PageState.Empty : PageState.Ready;
+        Post(() =>
+        {
+            SetState(state);
+            Changed?.Invoke();
+        });
+    }
 
     /// <summary>暂停一个文件夹。</summary>
     public Task<CommandResultDto> PauseAsync(string folderId, CancellationToken ct) =>
