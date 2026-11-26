@@ -60,6 +60,7 @@ namespace FileSync.Ipc;
 [JsonSerializable(typeof(PlanRowDto[]))]
 [JsonSerializable(typeof(SyncPlanDto))]
 [JsonSerializable(typeof(AuthoritySetDto))]
+[JsonSerializable(typeof(ShareSetDto))]
 [JsonSerializable(typeof(string[]))]
 [JsonSerializable(typeof(int[]))]
 public partial class IpcJsonContext : JsonSerializerContext

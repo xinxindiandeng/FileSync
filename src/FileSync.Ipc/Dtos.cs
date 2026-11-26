@@ -54,7 +54,30 @@ public sealed record FolderDto(
     /// 让它去比会迫使 UI 从别处猜一个"我"。
     /// </summary>
     public bool PrimaryIsSelf { get; init; }
+
+    /// <summary>共享访问级别：<c>none</c> / <c>read</c>（第三条正交的轴：谁能看见这个目录）。</summary>
+    public string Share { get; init; } = "read";
+
+    /// <summary>共享白名单（16 位短 id）。空 = 收窄到"已配对设备"。</summary>
+    public string[] ShareWith { get; init; } = [];
+
+    /// <summary>白名单里那些设备的名字（找不到的空着，UI 退回显示短 id）。</summary>
+    public string[] ShareWithLabels { get; init; } = [];
+
+    /// <summary>共享策略的一句话说明，由 daemon 生成（避免 UI 各写一份中文）。</summary>
+    public string ShareText { get; init; } = string.Empty;
+
+    /// <summary>
+    /// 白名单勾选项：每台已配对设备 + "是否在名单里"。
+    ///
+    /// 由 daemon 算而不是 UI 算：白名单存的是 16 位短 id，而设备 id 是 56 字符 Base32，
+    /// 归一化要用 Core 的 <c>DeviceId</c> —— UI 层刻意不引用 Core。
+    /// </summary>
+    public ShareTargetDto[] ShareTargets { get; init; } = [];
 }
+
+/// <summary>共享白名单的一行：设备 + 是否勾选。<c>DeviceId</c> 用完整 Base32，UI 直接回传。</summary>
+public sealed record ShareTargetDto(string DeviceId, string Name, bool Checked);
 
 /// <summary>文件夹详情页头部的失败统计。</summary>
 public sealed record FolderDetailDto(
@@ -213,7 +236,9 @@ public sealed record RemoteTreeDto(
     string? Message,
     string Folder,
     RemoteTreeItemDto[] Items,
-    bool Truncated);
+    bool Truncated,
+    string Label = "",
+    string Access = "");
 
 /// <summary>与最近一份历史版本快照比较。VersionLabel 是快照时间（本地可读）。</summary>
 public sealed record FileCompareDto(
@@ -289,3 +314,9 @@ public sealed record SyncPlanDto(
 /// <c>Primary</c> 只在非 <c>peer</c> 时有意义（<c>peer</c> 带主端会被配置层判错）。
 /// </summary>
 public sealed record AuthoritySetDto(string FolderId, string Mode, string? Primary);
+
+/// <summary>
+/// 设置某个同步根的共享策略（第三条正交的轴：谁能看见这个目录）。
+/// <c>Access</c> 取 <c>none</c> / <c>read</c>；<c>With</c> 为空 = 收窄到"已配对设备"。
+/// </summary>
+public sealed record ShareSetDto(string FolderId, string Access, string[]? With);

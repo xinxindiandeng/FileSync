@@ -38,6 +38,7 @@ public static class IpcProtocol
         public const string FilesRemotePreview = "files.remote.preview";
         public const string SyncPlan = "sync.plan";
         public const string FoldersSetAuthority = "folders.setAuthority";
+        public const string FoldersSetShare = "folders.setShare";
         public const string ConflictsList = "conflicts.list";
         public const string ConflictsExplain = "conflicts.explain";
         public const string ConflictsResolve = "conflicts.resolve";
@@ -69,6 +70,7 @@ public static class IpcProtocol
     {
         public const string FoldersFailures = "folders.failures";
         public const string FoldersManage = "folders.manage";
+        public const string FoldersShare = "folders.share";
         public const string FilesRead = "files.read";
         public const string FilesRemote = "files.remote";
         public const string SyncPlan = "sync.plan";
@@ -84,6 +86,7 @@ public static class IpcProtocol
     [
         Caps.FoldersFailures,
         Caps.FoldersManage,
+        Caps.FoldersShare,
         Caps.FilesRead,
         Caps.FilesRemote,
         Caps.SyncPlan,

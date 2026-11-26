@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using FileSync.Core;
 using FileSync.Core.Diagnostics;
@@ -1268,6 +1269,7 @@ public sealed class DaemonData : IAsyncDisposable
             : "idle";
 
         var policy = AuthorityOf(folder.Id);
+        var share = ShareOf(folder.Id);
         var dto = new FolderDto(
             folder.Id,
             Label(folder),
@@ -1288,6 +1290,13 @@ public sealed class DaemonData : IAsyncDisposable
             Primary = policy.PrimaryText,
             PrimaryLabel = policy.HasPrimary ? AuthorityText(policy) : string.Empty,
             PrimaryIsSelf = policy.HasPrimary && policy.Primary.Short == _deviceShort,
+
+            // 共享轴：同一次装配，UI 不必为"这个目录谁看得见"再发一次请求。
+            Share = share.ToConfigString(),
+            ShareWith = share.WithText(),
+            ShareWithLabels = ShareWithLabels(share),
+            ShareText = ShareText(share),
+            ShareTargets = ShareTargets(share),
         };
 
         return new FolderLoad(dto, pending, conflicts, new FailureCounts(retryable, quarantined, skipped));
@@ -1506,6 +1515,168 @@ public sealed class DaemonData : IAsyncDisposable
     private bool IsKnownDevice(ulong shortId) =>
         shortId == _deviceShort
         || _config.Peers.Any(p => Authority.TryParseDevice(p.DeviceId, out var id) && id.Short == shortId);
+
+    /// <summary>
+    /// 从配置读某个同步根的共享策略。解析走 <see cref="SharePolicy.FromConfig"/> ——
+    /// 与 <c>--serve</c> 的放行判断同一个入口，避免"界面说已共享、对端连上却被拒"。
+    /// </summary>
+    private SharePolicy ShareOf(string folderId)
+    {
+        var section = _config.Folders.FirstOrDefault(f =>
+            string.Equals(f.Id, folderId, StringComparison.OrdinalIgnoreCase));
+
+        return SharePolicy.FromConfig(
+            section?.Share?.Access ?? ShareAccesses.Read,
+            section?.Share?.With ?? [],
+            [.. _config.Peers.Select(p => p.DeviceId)]);
+    }
+
+    /// <summary>共享策略的可读描述。白名单留空要说出"其实是哪些设备"，否则用户以为谁都看不见。</summary>
+    private string ShareText(in SharePolicy share)
+    {
+        if (!share.IsShared)
+        {
+            return "不共享（对端看不到这个目录）";
+        }
+
+        if (!share.IsOpenToAllPeers)
+        {
+            return $"只读共享（{share.With.Length} 台指定设备）";
+        }
+
+        return _config.Peers.Length == 0
+            ? "只读共享（未配置已配对设备，不限制对端）"
+            : $"只读共享（{_config.Peers.Length} 台已配对设备）";
+    }
+
+    /// <summary>白名单里那些设备的名字；找不到对应设备时退回短 id（不留空串，否则界面像丢数据）。</summary>
+    private string[] ShareWithLabels(in SharePolicy share)
+    {
+        if (share.With.IsDefaultOrEmpty)
+        {
+            return [];
+        }
+
+        var labels = new string[share.With.Length];
+        for (var i = 0; i < share.With.Length; i++)
+        {
+            var shortId = share.With[i].Short;
+            labels[i] = _config.Peers
+                .FirstOrDefault(p => Authority.TryParseDevice(p.DeviceId, out var id) && id.Short == shortId)
+                ?.Name
+                ?? shortId.ToString("x16", CultureInfo.InvariantCulture);
+        }
+
+        return labels;
+    }
+
+    /// <summary>
+    /// 白名单勾选项。白名单存短 id、设备是完整 Base32，归一化必须在这里做
+    /// （UI 层刻意不引用 Core，拿不到 DeviceId）。
+    /// </summary>
+    private ShareTargetDto[] ShareTargets(in SharePolicy share)
+    {
+        if (_config.Peers.Length == 0)
+        {
+            return [];
+        }
+
+        var result = new ShareTargetDto[_config.Peers.Length];
+        for (var i = 0; i < _config.Peers.Length; i++)
+        {
+            var peer = _config.Peers[i];
+            var isChecked = false;
+            if (Authority.TryParseDevice(peer.DeviceId, out var id))
+            {
+                foreach (var device in share.With)
+                {
+                    if (device.Short == id.Short)
+                    {
+                        isChecked = true;
+                        break;
+                    }
+                }
+            }
+
+            result[i] = new ShareTargetDto(
+                peer.DeviceId,
+                string.IsNullOrWhiteSpace(peer.Name) ? peer.DeviceId : peer.Name,
+                isChecked);
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// 改共享策略。与 <see cref="SetAuthorityAsync"/> 同一套约束：
+    /// 非法值当场拒绝、不写配置；白名单只接受**已配对**设备，且不接受本机。
+    /// </summary>
+    public async ValueTask<CommandResultDto> SetShareAsync(ShareSetDto request, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
+        var section = FindFolder(request.FolderId);
+        var accessText = request.Access?.Trim() ?? string.Empty;
+
+        if (!ShareAccesses.TryParse(accessText, out var access))
+        {
+            return new CommandResultDto(false, $"非法的共享级别：{accessText}（可选 none / read）");
+        }
+
+        var whitelist = new List<string>();
+        foreach (var id in request.With ?? [])
+        {
+            var text = id?.Trim();
+            if (string.IsNullOrEmpty(text))
+            {
+                continue;
+            }
+
+            if (!Authority.TryParseDevice(text, out var device))
+            {
+                return new CommandResultDto(false, $"白名单里有非法设备 id：{text}");
+            }
+
+            if (device.Short == _deviceShort)
+            {
+                return new CommandResultDto(false, "白名单写的是「谁能访问本机」，不应包含本机自己");
+            }
+
+            if (!IsKnownDevice(device.Short))
+            {
+                return new CommandResultDto(false, $"白名单里的设备 {text} 还没有配对");
+            }
+
+            var normalized = device.Short.ToString("x16", CultureInfo.InvariantCulture);
+            if (!whitelist.Contains(normalized, StringComparer.OrdinalIgnoreCase))
+            {
+                whitelist.Add(normalized);
+            }
+        }
+
+        // 不共享却带白名单：自相矛盾，直接拒绝而不是替用户猜意图。
+        if (access == ShareAccess.None && whitelist.Count > 0)
+        {
+            return new CommandResultDto(false, "不共享时不应带白名单（要么改成只读共享，要么清空白名单）");
+        }
+
+        var accessOut = accessText.ToLowerInvariant() is "read" ? ShareAccesses.Read : ShareAccesses.None;
+        var with = whitelist.ToArray();
+
+        await UpdateConfigAsync(
+            cfg => cfg with
+            {
+                Folders = cfg.Folders
+                    .Select(f => string.Equals(f.Id, section.Id, StringComparison.OrdinalIgnoreCase)
+                        ? f with { Share = new ShareSection { Access = accessOut, With = with } }
+                        : f)
+                    .ToArray(),
+            },
+            ct).ConfigureAwait(false);
+
+        AddEvent("info", section.Label, $"共享策略已改为 {accessOut}（{ShareText(ShareOf(section.Id))}）");
+        return new CommandResultDto(true, "已更新");
+    }
 
     private static string PeerLabel(PeerSection peer, DeviceId id) =>
         string.IsNullOrWhiteSpace(peer.Name) ? id.Short.ToString("x16") : peer.Name;

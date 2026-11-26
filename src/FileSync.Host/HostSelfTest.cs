@@ -76,7 +76,7 @@ internal static class HostSelfTest
     }
 
     /// <summary>期望覆盖的检查项数量；少于此数说明自检骨架被删过。</summary>
-    public const int MinimumChecks = 68;
+    public const int MinimumChecks = 74;
 
     public static async Task<bool> RunAsync(int injectFailure = 0)
     {
@@ -343,6 +343,85 @@ internal static class HostSelfTest
                     """);
 
                 return await LoadThrowsAsync(badPath);
+            });
+
+            // ───────── 共享权限：配置判错 + setShare 的服务端约束 ─────────
+            // 这三条与 authority 同源：手写错了必须在 Load 时判死，
+            // 因为"以为共享了/以为没共享"都只在对面连上来那一刻才暴露。
+            await CheckAsync("配置：share.access 非法值被判错", async () =>
+            {
+                var badPath = Path.Join(liveDir, "bad-share.json");
+                var escapedTree = liveTree.Replace("\\", "\\\\", StringComparison.Ordinal);
+                await File.WriteAllTextAsync(badPath, $$"""
+                    {
+                      "schemaVersion": 1,
+                      "device": { "id": "", "name": "测试机" },
+                      "folders": [
+                        { "id": "bad", "label": "坏配置", "path": "{{escapedTree}}",
+                          "share": { "access": "full" } }
+                      ]
+                    }
+                    """);
+
+                return await LoadThrowsAsync(badPath);
+            });
+
+            await CheckAsync("配置：share.access=none 却带白名单被判错", async () =>
+            {
+                var badPath = Path.Join(liveDir, "bad-share2.json");
+                var escapedTree = liveTree.Replace("\\", "\\\\", StringComparison.Ordinal);
+                await File.WriteAllTextAsync(badPath, $$"""
+                    {
+                      "schemaVersion": 1,
+                      "device": { "id": "", "name": "测试机" },
+                      "folders": [
+                        { "id": "bad", "label": "坏配置", "path": "{{escapedTree}}",
+                          "share": { "access": "none", "with": ["1111222233334444"] } }
+                      ]
+                    }
+                    """);
+
+                return await LoadThrowsAsync(badPath);
+            });
+
+            await CheckAsync("配置：共享白名单里的未配对设备被判错", async () =>
+            {
+                var badPath = Path.Join(liveDir, "bad-share3.json");
+                var escapedTree = liveTree.Replace("\\", "\\\\", StringComparison.Ordinal);
+                await File.WriteAllTextAsync(badPath, $$"""
+                    {
+                      "schemaVersion": 1,
+                      "device": { "id": "", "name": "测试机" },
+                      "folders": [
+                        { "id": "bad", "label": "坏配置", "path": "{{escapedTree}}",
+                          "share": { "access": "read", "with": ["1111222233334444"] } }
+                      ]
+                    }
+                    """);
+
+                return await LoadThrowsAsync(badPath);
+            });
+
+            await CheckAsync("共享：setShare 只接受 none / read", async () =>
+            {
+                var rejected = await live.SetShareAsync(new ShareSetDto("live", "write", null), CancellationToken.None);
+                return !rejected.Ok;
+            });
+
+            await CheckAsync("共享：改成 read 会真的写回配置", async () =>
+            {
+                var result = await live.SetShareAsync(new ShareSetDto("live", "read", null), CancellationToken.None);
+                var reloaded = await ConfigLoader.LoadAsync(liveCfg, CancellationToken.None);
+                var folder = reloaded.Folders.Single(f => f.Id == "live");
+                return result.Ok && folder.Share.Access == "read" && folder.Share.With.Length == 0;
+            });
+
+            await CheckAsync("共享：关掉共享后列表立刻反映（不共享）", async () =>
+            {
+                var result = await live.SetShareAsync(new ShareSetDto("live", "none", null), CancellationToken.None);
+                var folders = await live.FoldersAsync(CancellationToken.None);
+                return result.Ok
+                    && folders.Single(f => f.Id == "live").Share == "none";
             });
 
             // ───────── folders.add：UI"添加文件夹/拖拽"的服务端链路 ─────────

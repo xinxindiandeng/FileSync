@@ -184,6 +184,18 @@ public sealed class SyncClient : IAsyncDisposable
             IpcJsonContext.Default.CommandResultDto,
             ct);
 
+    /// <summary>设置共享策略（谁能看见这个目录）：none / read + 设备白名单。</summary>
+    public Task<CommandResultDto> SetShareAsync(
+        string folderId,
+        string access,
+        string[]? with,
+        CancellationToken ct) =>
+        _ipc.RequestAsync(
+            IpcProtocol.Methods.FoldersSetShare,
+            Param(new ShareSetDto(folderId, access, with), IpcJsonContext.Default.ShareSetDto),
+            IpcJsonContext.Default.CommandResultDto,
+            ct);
+
     /// <summary>查询活动事件。</summary>
     public Task<PageDto<EventDto>> QueryEventsAsync(string? level, string? folderId, CancellationToken ct) =>
         _ipc.RequestAsync(

@@ -10,36 +10,61 @@
              x:DataType="vm:FilesViewModel">
 
     <!--
-        三栏：位置（本地文件夹 / 远程设备）→ 目录树 → 预览/差异。
-        预览用 Arc 的只读 CodeBlock；ARC 1.3.0 没有 DiffEditor，差异视图逐行着色。
-        远端是只读视图：取对端 serve 模式暴露的索引，不落库；比较只对本地文件夹开放。
+        一页三栏（合并了原来的「文件夹」与「文件」两页）：
+          左：位置（同步文件夹 + 已配对设备）。文件夹带健康度徽标 —— 状态、失败数、暂停、共享给谁。
+          中：目录树。本地与远端走同一棵树，远端只读。
+          右：预览 / 历史差异 / **文件夹详情**（健康度、失败项、暂停/重扫/移除、共享与权限）。
+        四个右栏状态互斥（IsPreviewVisible / IsDiffVisible / IsFolderDetailVisible / IsRemotePaneVisible）：
+        上一轮踩过"表格被空态压住"，原因是两个状态同时可见。
     -->
-    <Grid ColumnDefinitions="200,300,*">
+    <Grid Name="Root" ColumnDefinitions="220,300,*">
 
         <!-- 位置 -->
         <Border Classes="card flush">
             <Grid RowDefinitions="Auto,Auto,*">
-                <TextBlock Text="位置" Classes="h3" Margin="16,12" />
+                <Grid ColumnDefinitions="*,Auto,Auto" Margin="16,12" ColumnSpacing="8">
+                    <TextBlock Text="位置" Classes="h3" VerticalAlignment="Center" />
+                    <!-- 添加文件夹走系统选择器：存储服务住在视图层，VM 不依赖 Avalonia.Controls。 -->
+                    <Button Grid.Column="1" Content="添加" Classes="link" Click="OnAddFolderClick"
+                            ToolTip.Tip="选择或拖入一个目录" />
+                    <Border Grid.Column="2" Classes="chip" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding Locations.Count}" Classes="micro" />
+                    </Border>
+                </Grid>
                 <Border Grid.Row="1" Classes="divider" />
-                <ListBox Grid.Row="2" ItemsSource="{Binding Locations}"
-                         SelectedItem="{Binding SelectedLocation, Mode=TwoWay}"
-                         Margin="8">
-                    <ListBox.ItemTemplate>
-                        <DataTemplate x:DataType="vm:LocationItemViewModel">
-                            <StackPanel Spacing="4" AutomationProperties.Name="{Binding Name}">
-                                <StackPanel Orientation="Horizontal" Spacing="8">
-                                    <Border Classes="chip" Classes.accent="{Binding IsRemote}">
-                                        <TextBlock Text="{Binding KindText}" Classes="micro" />
-                                    </Border>
-                                    <TextBlock Text="{Binding Name}" FontWeight="SemiBold"
-                                               TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                <ScrollViewer Grid.Row="2">
+                    <ListBox ItemsSource="{Binding Locations}"
+                             SelectedItem="{Binding SelectedLocation, Mode=TwoWay}"
+                             Margin="8">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate x:DataType="vm:LocationItemViewModel">
+                                <StackPanel Spacing="4" AutomationProperties.Name="{Binding Name}">
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Border Classes="chip" Classes.accent="{Binding IsRemote}">
+                                            <TextBlock Text="{Binding KindText}" Classes="micro" />
+                                        </Border>
+                                        <TextBlock Text="{Binding Name}" FontWeight="SemiBold"
+                                                   TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                        <Border Classes="badge" IsVisible="{Binding HasFailures}">
+                                            <TextBlock Text="{Binding FailureBadge}" Classes="micro" />
+                                        </Border>
+                                    </StackPanel>
+
+                                    <!-- 文件夹的健康度与共享：合并页之后这里是唯一入口，缺一样就得回别处找。 -->
+                                    <StackPanel Orientation="Horizontal" Spacing="8" IsVisible="{Binding IsLocal}">
+                                        <TextBlock Text="{Binding StateText}" Classes="micro" VerticalAlignment="Center" />
+                                        <TextBlock Text="·" Classes="micro" VerticalAlignment="Center" />
+                                        <TextBlock Text="{Binding ShareText}" Classes="micro"
+                                                   TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                    </StackPanel>
+
+                                    <TextBlock Text="{Binding Detail}" Classes="micro"
+                                               TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Detail}" />
                                 </StackPanel>
-                                <TextBlock Text="{Binding Detail}" Classes="micro"
-                                           TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Detail}" />
-                            </StackPanel>
-                        </DataTemplate>
-                    </ListBox.ItemTemplate>
-                </ListBox>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                </ScrollViewer>
             </Grid>
         </Border>
 
@@ -69,58 +94,59 @@
             </Grid>
         </Border>
 
-        <!-- 预览 / 差异 -->
+        <!-- 右栏：预览 / 差异 / 文件夹详情 / 远端说明 -->
         <Border Grid.Column="2" Classes="card" Margin="16,0,0,0">
-            <Grid RowDefinitions="Auto,Auto,*">
-                <Grid ColumnDefinitions="*,Auto">
-                    <StackPanel Spacing="4" Margin="0,0,12,0">
-                        <TextBlock Text="{Binding PreviewTitle}" Classes="h2" TextTrimming="CharacterEllipsis" />
-                        <StackPanel Orientation="Horizontal" Spacing="8">
-                            <TextBlock Text="{Binding PreviewMeta}" Classes="micro" VerticalAlignment="Center" />
-                            <Border Classes="chip accent" IsVisible="{Binding IsRemote}">
-                                <TextBlock Text="远程只读" Classes="micro" />
-                            </Border>
+            <Grid>
+                <!-- ① 预览 -->
+                <Grid RowDefinitions="Auto,Auto,*" IsVisible="{Binding IsPreviewVisible}">
+                    <Grid ColumnDefinitions="*,Auto">
+                        <StackPanel Spacing="4" Margin="0,0,12,0">
+                            <TextBlock Text="{Binding PreviewTitle}" Classes="h2" TextTrimming="CharacterEllipsis" />
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <TextBlock Text="{Binding PreviewMeta}" Classes="micro" VerticalAlignment="Center" />
+                                <Border Classes="chip accent" IsVisible="{Binding IsRemote}">
+                                    <TextBlock Text="远程只读" Classes="micro" />
+                                </Border>
+                            </StackPanel>
                         </StackPanel>
-                    </StackPanel>
-                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Top">
-                        <Button Content="比较差异" Classes="ghost" Command="{Binding CompareCommand}" />
-                        <Button Content="关闭差异" Classes="ghost"
-                                Command="{Binding CloseDiffCommand}" IsVisible="{Binding IsDiffVisible}" />
-                    </StackPanel>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Top">
+                            <Button Content="比较差异" Classes="ghost" Command="{Binding CompareCommand}" />
+                        </StackPanel>
+                    </Grid>
+
+                    <TextBlock Grid.Row="1" Text="{Binding StatusText}" Classes="micro"
+                               Margin="0,8,0,0" TextTrimming="CharacterEllipsis" />
+
+                    <Grid Grid.Row="2" RowDefinitions="Auto,*" Margin="0,8,0,0">
+                        <TextBlock Text="{Binding PreviewMessage}" Classes="muted" TextWrapping="Wrap"
+                                   Margin="0,0,0,8" />
+                        <Border Grid.Row="1" IsVisible="{Binding HasPreview}"
+                                Background="{DynamicResource SurfaceAltBrush}"
+                                BorderBrush="{DynamicResource BorderBrushSoft}" BorderThickness="1"
+                                CornerRadius="{DynamicResource RadiusMd}" ClipToBounds="True">
+                            <ScrollViewer>
+                                <arc:CodeBlock Code="{Binding PreviewText}"
+                                               FileName="{Binding PreviewTitle}"
+                                               Language="{Binding PreviewLanguage}"
+                                               ShowLineNumbers="True"
+                                               IsCollapsible="True" MaxLines="60" />
+                            </ScrollViewer>
+                        </Border>
+                    </Grid>
                 </Grid>
 
-                <!-- 状态行 -->
-                <TextBlock Grid.Row="1" Text="{Binding StatusText}" Classes="micro"
-                           Margin="0,8,0,0" TextTrimming="CharacterEllipsis" />
-
-                <!-- 预览 -->
-                <Grid Grid.Row="2" RowDefinitions="Auto,*" Margin="0,8,0,0"
-                      IsVisible="{Binding IsPreviewVisible}">
-                    <TextBlock Text="{Binding PreviewMessage}" Classes="muted" TextWrapping="Wrap"
-                               Margin="0,0,0,8" />
-                    <Border Grid.Row="1" IsVisible="{Binding HasPreview}"
-                            Background="{DynamicResource SurfaceAltBrush}"
-                            BorderBrush="{DynamicResource BorderBrushSoft}" BorderThickness="1"
-                            CornerRadius="{DynamicResource RadiusMd}" ClipToBounds="True">
-                        <ScrollViewer>
-                            <arc:CodeBlock Code="{Binding PreviewText}"
-                                           FileName="{Binding PreviewTitle}"
-                                           Language="{Binding PreviewLanguage}"
-                                           ShowLineNumbers="True"
-                                           IsCollapsible="True" MaxLines="60" />
-                        </ScrollViewer>
-                    </Border>
-                </Grid>
-
-                <!-- 差异 -->
-                <Grid Grid.Row="2" RowDefinitions="Auto,*" Margin="0,8,0,0"
-                      IsVisible="{Binding IsDiffVisible}">
-                    <StackPanel Spacing="4" Margin="0,0,0,8">
-                        <TextBlock Text="{Binding DiffHeader}" FontWeight="SemiBold"
-                                   TextTrimming="CharacterEllipsis" />
-                        <TextBlock Text="{Binding DiffMessage}" Classes="muted" TextWrapping="Wrap" />
-                    </StackPanel>
-                    <Border Grid.Row="1" Background="{DynamicResource SurfaceAltBrush}"
+                <!-- ② 差异 -->
+                <Grid RowDefinitions="Auto,*" IsVisible="{Binding IsDiffVisible}">
+                    <Grid ColumnDefinitions="*,Auto">
+                        <StackPanel Spacing="4">
+                            <TextBlock Text="{Binding DiffHeader}" FontWeight="SemiBold"
+                                       TextTrimming="CharacterEllipsis" />
+                            <TextBlock Text="{Binding DiffMessage}" Classes="muted" TextWrapping="Wrap" />
+                        </StackPanel>
+                        <Button Grid.Column="1" Content="关闭差异" Classes="ghost" VerticalAlignment="Top"
+                                Command="{Binding CloseDiffCommand}" />
+                    </Grid>
+                    <Border Grid.Row="1" Margin="0,8,0,0" Background="{DynamicResource SurfaceAltBrush}"
                             BorderBrush="{DynamicResource BorderBrushSoft}" BorderThickness="1"
                             CornerRadius="{DynamicResource RadiusMd}" ClipToBounds="True">
                         <ScrollViewer HorizontalScrollBarVisibility="Auto">
@@ -142,6 +168,149 @@
                         </ScrollViewer>
                     </Border>
                 </Grid>
+
+                <!-- ③ 文件夹详情（本地文件夹被选中、还没选文件） -->
+                <ScrollViewer IsVisible="{Binding IsFolderDetailVisible}">
+                    <StackPanel Spacing="12">
+                        <StackPanel Spacing="4">
+                            <TextBlock Text="{Binding DetailTitle}" Classes="h2" TextTrimming="CharacterEllipsis" />
+                            <TextBlock Text="{Binding DetailPath}" Classes="mono" TextTrimming="CharacterEllipsis"
+                                       ToolTip.Tip="{Binding DetailPath}" />
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Border Classes="chip">
+                                    <TextBlock Text="{Binding DetailState}" Classes="micro" />
+                                </Border>
+                                <Border Classes="chip accent" IsVisible="{Binding HasDetailShare}">
+                                    <TextBlock Text="{Binding DetailShareText}" Classes="micro" />
+                                </Border>
+                                <TextBlock Text="{Binding DetailStats}" Classes="micro" VerticalAlignment="Center" />
+                            </StackPanel>
+                        </StackPanel>
+
+                        <!-- 文件夹动作。移除是二次确认：先亮后果，再等点头。 -->
+                        <StackPanel Orientation="Horizontal" Spacing="8" IsVisible="{Binding IsIdleActionsVisible}">
+                            <Button Content="暂停" Classes="ghost" Command="{Binding PauseCommand}" />
+                            <Button Content="继续" Classes="ghost" Command="{Binding ResumeCommand}" />
+                            <Button Content="重新扫描" Classes="ghost" Command="{Binding RescanCommand}" />
+                            <Button Content="移除" Classes="ghost" Command="{Binding RemoveCommand}" />
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" Spacing="8" IsVisible="{Binding RemovePending}">
+                            <TextBlock Text="移除只会停止同步，磁盘上的文件不动。" Classes="muted"
+                                       VerticalAlignment="Center" TextWrapping="Wrap" />
+                            <Button Content="确认移除" Classes="primary" Command="{Binding ConfirmRemoveCommand}" />
+                            <Button Content="取消" Classes="ghost" Command="{Binding CancelRemoveCommand}" />
+                        </StackPanel>
+
+                        <!-- 共享与权限：回答"别的设备能看到这个目录吗、能做什么" -->
+                        <Border Classes="compare">
+                            <StackPanel Spacing="8">
+                                <Grid ColumnDefinitions="*,Auto">
+                                    <TextBlock Text="共享与权限" Classes="h3" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="1" Text="{Binding DetailShareText}" Classes="micro"
+                                               VerticalAlignment="Center" />
+                                </Grid>
+
+                                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8">
+                                    <TextBlock Text="访问级别" Classes="muted" VerticalAlignment="Center" />
+                                    <ComboBox Grid.Column="1" ItemsSource="{Binding ShareOptions}"
+                                              SelectedItem="{Binding SelectedShare, Mode=TwoWay}">
+                                        <ComboBox.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:ShareChoice">
+                                                <StackPanel Spacing="4">
+                                                    <TextBlock Text="{Binding Label}" />
+                                                    <TextBlock Text="{Binding Hint}" Classes="micro" />
+                                                </StackPanel>
+                                            </DataTemplate>
+                                        </ComboBox.ItemTemplate>
+                                    </ComboBox>
+                                    <Button Grid.Column="2" Content="应用" Classes="primary"
+                                            Command="{Binding ApplyShareCommand}" />
+                                </Grid>
+
+                                <StackPanel Spacing="8" IsVisible="{Binding ShareHintVisible}">
+                                    <TextBlock Text="只给这些设备看（一个都不勾 = 所有已配对设备）" Classes="muted" />
+                                    <ItemsControl ItemsSource="{Binding ShareTargets}">
+                                        <ItemsControl.ItemsPanel>
+                                            <ItemsPanelTemplate>
+                                                <WrapPanel />
+                                            </ItemsPanelTemplate>
+                                        </ItemsControl.ItemsPanel>
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:ShareTargetViewModel">
+                                                <CheckBox Content="{Binding Name}" IsChecked="{Binding IsChecked, Mode=TwoWay}"
+                                                          Margin="0,0,12,0" />
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </StackPanel>
+
+                                <!--
+                                    这句必须一直在：用户最自然的误解是"共享 = 对方能改我的文件"。
+                                    当前协议只有读方向，说清楚比让人自己试出来便宜得多。
+                                -->
+                                <!-- micro（TextSubtleBrush）在浅色下只有 2.5:1，别拿它写要读的说明。 -->
+                                <TextBlock Classes="muted" TextWrapping="Wrap"
+                                           Text="共享只开放读取（浏览目录、预览文本、按块取内容）。写入与删除还没有进协议，因此这里没有「可写」这一档 —— 加一档不生效的权限比不加更糟。" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- 失败项 -->
+                        <StackPanel Spacing="8">
+                            <Grid ColumnDefinitions="*,Auto">
+                                <TextBlock Text="失败项" Classes="h3" VerticalAlignment="Center" />
+                                <!-- 空表时正文已经写着"没有失败项"，表头再说一遍是噪音。 -->
+                                <TextBlock Grid.Column="1" Text="{Binding FailureSummary}" Classes="micro"
+                                           IsVisible="{Binding HasFailures}" VerticalAlignment="Center" />
+                            </Grid>
+
+                            <Border Classes="card flush" BorderBrush="{DynamicResource BorderBrushSoft}">
+                                <Grid RowDefinitions="Auto,*">
+                                    <Border Classes="tablehead">
+                                        <Grid ColumnDefinitions="2*,*,60,3*">
+                                            <TextBlock Text="文件" Classes="label" />
+                                            <TextBlock Grid.Column="1" Text="阶段" Classes="label" />
+                                            <TextBlock Grid.Column="2" Text="重试" Classes="label" />
+                                            <TextBlock Grid.Column="3" Text="原因" Classes="label" />
+                                        </Grid>
+                                    </Border>
+                                    <ScrollViewer Grid.Row="1">
+                                        <ItemsControl ItemsSource="{Binding Failures}">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate x:DataType="vm:FailureItemViewModel">
+                                                    <Border Classes="tablerow">
+                                                        <Grid ColumnDefinitions="2*,*,60,3*">
+                                                            <TextBlock Text="{Binding Path}" Classes="mono"
+                                                                       TextTrimming="CharacterEllipsis"
+                                                                       ToolTip.Tip="{Binding Path}" />
+                                                            <TextBlock Grid.Column="1" Text="{Binding StageText}" Classes="muted" />
+                                                            <TextBlock Grid.Column="2" Text="{Binding RetryText}" Classes="micro" />
+                                                            <TextBlock Grid.Column="3" Text="{Binding Reason}" Classes="micro"
+                                                                       TextTrimming="CharacterEllipsis"
+                                                                       ToolTip.Tip="{Binding Reason}" />
+                                                        </Grid>
+                                                    </Border>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </ScrollViewer>
+                                    <TextBlock Grid.Row="1" Text="{Binding FailureSummary}" Classes="micro"
+                                               IsVisible="{Binding ShowFailureNote}"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </Grid>
+                            </Border>
+                        </StackPanel>
+                    </StackPanel>
+                </ScrollViewer>
+
+                <!-- ④ 远端位置（只读浏览的说明） -->
+                <StackPanel Spacing="8" IsVisible="{Binding IsRemotePaneVisible}" VerticalAlignment="Center"
+                            HorizontalAlignment="Center">
+                    <TextBlock Text="{Binding DetailTitle}" Classes="h3" HorizontalAlignment="Center" />
+                    <TextBlock Text="{Binding StatusText}" Classes="muted" TextWrapping="Wrap"
+                               HorizontalAlignment="Center" TextAlignment="Center" />
+                    <TextBlock Classes="micro" TextWrapping="Wrap" TextAlignment="Center"
+                               Text="远端是可读视图：目录与预览来自对端的 --serve，受对端共享策略约束。要真正把文件取到本机，用「同步计划」看方向，或让 daemon 拉取。" />
+                </StackPanel>
             </Grid>
         </Border>
     </Grid>

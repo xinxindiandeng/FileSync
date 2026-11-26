@@ -237,18 +237,12 @@ Shot(new ShellWindow { DataContext = shell }, "shell-overview-dark-violet",
 Theme(ThemeVariant.Light);
 Accent("blue", ThemeVariant.Light);
 
-foreach (var key in new[] { "folders", "conflicts", "peers", "activity", "settings" })
+// 「文件夹」页已并入「同步与文件」：这里只剩一个 files 页面，
+// 它自己的两屏（文件夹详情 / 文件预览）由下面的独立渲染单独覆盖。
+foreach (var key in new[] { "conflicts", "peers", "activity", "settings" })
 {
     shell.NavigateCommand.Execute(key);
     Pump();
-
-    // 文件夹页不选中就只剩空态，等于"详情 + 失败项表格"这整块没被审到。
-    // 选一个有失败项的：那是详情里最复杂的一屏。
-    if (key == "folders" && shell.Folders.Folders.Count > 0)
-    {
-        shell.Folders.Selected = shell.Folders.Folders[^1];
-        Pump();
-    }
 
     Check($"页面切换 {key}", shell.CurrentPageKey == key);
     Shot(new ShellWindow { DataContext = shell }, $"shell-{key}-light-blue");
@@ -258,12 +252,45 @@ foreach (var key in new[] { "folders", "conflicts", "peers", "activity", "settin
 // 位置列表与目录树都直接灌：走 Refresh/LoadTreeAsync 会发 IPC 并清空树，
 // 截出来是一屏"读取失败"，那不是布局问题，是没服务——对评审没价值。
 var filesVm = new FilesViewModel(new SyncClient(Seed()));
-filesVm.Locations.Add(new LocationItemViewModel("work", "工作文档", @"G:\工作\文档", isRemote: false));
-filesVm.Locations.Add(new LocationItemViewModel("design", "设计素材", @"G:\设计\素材", isRemote: false));
+filesVm.Locations.Add(new LocationItemViewModel("work", "工作文档", @"G:\工作\文档", isRemote: false)
+{
+    StateText = "同步中",
+    Failures = 2,
+    ShareText = "只读共享（2 台指定设备）",
+    IsShared = true,
+});
+filesVm.Locations.Add(new LocationItemViewModel("design", "设计素材", @"G:\设计\素材", isRemote: false)
+{
+    StateText = "已索引",
+    ShareText = "不共享（对端看不到这个目录）",
+});
 filesVm.Locations.Add(new LocationItemViewModel("nas", "客厅 NAS", "192.168.1.9:8443", isRemote: true));
 SeedTree(filesVm);
-Shot(new Window { Width = 1000, Height = 680, Content = new FilesView { DataContext = filesVm } },
+
+// 第一屏：选中文件夹、不选文件 → 右栏是「文件夹详情 + 共享与权限 + 失败项」。
+filesVm.SelectForTests(filesVm.Locations[0]);
+Check("合并页：选中文件夹时右栏是详情", filesVm.IsFolderDetailVisible && !filesVm.IsPreviewVisible);
+Check("合并页：位置项带上失败数与共享说明",
+    filesVm.Locations[0].HasFailures && filesVm.Locations[0].ShareText.Length > 0);
+Shot(new Window { Width = 1100, Height = 700, Content = new FilesView { DataContext = filesVm } },
     "page-files-light-blue");
+
+// 第二屏：同一页面选中文件 → 右栏切成预览。两张都要渲：
+// 只渲一张会漏掉"详情被预览压住"这类互斥错误（上一轮正是这么漏的）。
+filesVm.SelectForTests(filesVm.Locations[0], FirstFile(filesVm));
+Check("合并页：选中文件时右栏是预览", filesVm.IsPreviewVisible && !filesVm.IsFolderDetailVisible);
+Shot(new Window { Width = 1100, Height = 700, Content = new FilesView { DataContext = filesVm } },
+    "page-files-preview-light-blue");
+
+// 深色 + 非默认强调色：合并页里「共享与权限」卡片、"不共享"徽标、失败表头都吃语义槽，
+// 只看浅色会漏掉对比度问题（上一轮侧栏「冲突」就是这么漏的）。
+Accent("violet", ThemeVariant.Dark);
+Theme(ThemeVariant.Dark);
+filesVm.SelectForTests(filesVm.Locations[1]);
+Shot(new Window { Width = 1100, Height = 700, Content = new FilesView { DataContext = filesVm } },
+    "page-files-detail-dark-violet");
+Theme(ThemeVariant.Light);
+Accent("blue", ThemeVariant.Light);
 
 // ── 同步计划：计划来自真实拨号，离屏环境没有对端 ────────────────────────────
 // 所以直接灌一份结果，验证的是**布局与取值类型**（Grid 星号列、时间格式化、
@@ -419,6 +446,27 @@ static StateStore Seed()
     store.Resync(status, folders, conflicts, peers, events, settings);
     store.MarkConnected();
     return store;
+}
+
+// 取第一棵树里第一个文件节点：用来把右栏从「文件夹详情」切到「预览」。
+static FileNodeViewModel? FirstFile(FilesViewModel files) => Descend(files.Roots);
+
+static FileNodeViewModel? Descend(IEnumerable<FileNodeViewModel> nodes)
+{
+    foreach (var node in nodes)
+    {
+        if (!node.IsDirectory)
+        {
+            return node;
+        }
+
+        if (Descend(node.Children) is { } found)
+        {
+            return found;
+        }
+    }
+
+    return null;
 }
 
 // 目录树的节点是公开集合，直接灌即可；不触发 LoadTreeAsync（那会走 IPC 并清空树）。

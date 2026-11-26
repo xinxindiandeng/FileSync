@@ -657,6 +657,41 @@ Check("PrimaryDoesNotOverrideCausality：从端离线期间的更新必须赢",
     Authority.Decide(primaryOlder, slaveNewerCausally, primaryPolicy).Kind == AuthorityVerdictKind.Right
     && Authority.Decide(slaveNewerCausally, primaryOlder, primaryPolicy).Kind == AuthorityVerdictKind.Left);
 
+// ───────── 共享权限（第三条正交的轴：谁能看见这个目录）─────────
+// 这三条守的是"拒绝必须是真的拒绝"：默认值、白名单、以及"不共享"优先级最高。
+var peerDevice = new DeviceId(0x1111_2222_3333_4444UL, 0, 0, 0);
+var otherDevice = new DeviceId(0x5555_6666_7777_8888UL, 0, 0, 0);
+
+var openShare = SharePolicy.Resolve(ShareAccess.Read, [], [peerDevice, otherDevice]);
+var whitelisted = SharePolicy.Resolve(ShareAccess.Read, [peerDevice], [peerDevice, otherDevice]);
+var peerText = peerDevice.Short.ToString("x16");
+var closedShare = SharePolicy.FromConfig("none", [], [peerText]);
+
+var openBoth = openShare.Decide(peerDevice).Allowed && openShare.Decide(otherDevice).Allowed;
+var whitePass = whitelisted.Decide(peerDevice);
+var whiteDeny = whitelisted.Decide(otherDevice);
+var closedDeny = closedShare.Decide(peerDevice);
+
+Check("共享：白名单留空 = 已配对设备可读", openBoth && openShare.Decide(peerDevice).Level == ShareAccess.Read);
+Check("共享：白名单命中的设备可读", whitePass.Allowed && whitePass.Level == ShareAccess.Read);
+Check("共享：白名单外的设备被拒且原因是 NotInWhitelist",
+    !whiteDeny.Allowed && whiteDeny.Reason == ShareDenyReason.NotInWhitelist);
+Check("共享：access=none 时连白名单也不放行（不共享优先）",
+    !closedDeny.Allowed && closedDeny.Reason == ShareDenyReason.NotShared
+    && !SharePolicy.Resolve(ShareAccess.None, [peerDevice], [peerDevice]).Decide(peerDevice).Allowed);
+Check("共享：短 id 形态与完整 DeviceId 都能命中（只比 Short）",
+    SharePolicy.Resolve(ShareAccess.Read, [new DeviceId(peerDevice.Short, 0, 0, 0)], [])
+        .Decide(peerDevice).Allowed);
+Check("共享：非法 access 文本保守按不共享",
+    !SharePolicy.FromConfig("full", [], [peerText]).IsShared
+    && !SharePolicy.FromConfig("readd", [], [peerText]).IsShared);
+Check("共享：空白 access 视为未配置 → read（老配置兼容）",
+    SharePolicy.FromConfig(null, [], [peerText]).IsShared
+    && SharePolicy.FromConfig("  ", [], [peerText]).Decide(peerDevice).Allowed);
+Check("共享：白名单不含请求方时，即使请求方是唯一已配对设备也拒",
+    !SharePolicy.Resolve(ShareAccess.Read, [otherDevice], [peerDevice, otherDevice])
+        .Decide(peerDevice).Allowed);
+
 // ───────── 方向模式（与权威策略是两条轴）─────────
 // 三次解析都真的执行，避免 && 短路让 out 变量未赋值。
 var parsedSr = FolderModes.TryParse("sendReceive", out var sr);

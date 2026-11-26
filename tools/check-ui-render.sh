@@ -65,16 +65,17 @@ fi
 
 # 产物清单：少一张就说明某一页没渲出来（例如某个 DataTemplate 崩了）。
 EXPECTED="shell-overview-light-blue shell-overview-light-green shell-overview-dark-violet
-shell-folders-light-blue shell-conflicts-light-blue shell-peers-light-blue
+shell-conflicts-light-blue shell-peers-light-blue
 shell-activity-light-blue shell-settings-light-blue shell-plan-light-blue shell-plan-dark-violet
-page-files-light-blue shell-connecting-light"
+page-files-light-blue page-files-preview-light-blue page-files-detail-dark-violet
+shell-connecting-light"
 MISSING=""
 for name in $EXPECTED; do
   [ -s "$OUT/$name.png" ] || MISSING="$MISSING $name"
 done
 
 if [ -z "$MISSING" ]; then
-  ok "12 张截图产物齐全（$OUT）"
+  ok "13 张截图产物齐全（$OUT）"
 else
   bad "截图产物缺失" "$MISSING"
 fi

@@ -30,7 +30,6 @@ public sealed class ShellViewModel : ObservableObject, IAsyncDisposable
         Client = client;
 
         Overview = new OverviewViewModel(Client);
-        Folders = new FoldersViewModel(Client);
         Files = new FilesViewModel(Client);
         SyncPlan = new SyncPlanViewModel(Client);
         Conflicts = new ConflictsViewModel(Client);
@@ -41,7 +40,6 @@ public sealed class ShellViewModel : ObservableObject, IAsyncDisposable
         _pages = new[]
         {
             (PageViewModel)Overview,
-            Folders,
             Files,
             SyncPlan,
             Conflicts,
@@ -71,7 +69,6 @@ public sealed class ShellViewModel : ObservableObject, IAsyncDisposable
     public SyncClient Client { get; }
 
     public OverviewViewModel Overview { get; }
-    public FoldersViewModel Folders { get; }
     public FilesViewModel Files { get; }
     public SyncPlanViewModel SyncPlan { get; }
     public ConflictsViewModel Conflicts { get; }
@@ -97,7 +94,6 @@ public sealed class ShellViewModel : ObservableObject, IAsyncDisposable
             OnPropertyChanged(nameof(CurrentPageKey));
             OnPropertyChanged(nameof(CurrentTitle));
             OnPropertyChanged(nameof(IsOverviewActive));
-            OnPropertyChanged(nameof(IsFoldersActive));
             OnPropertyChanged(nameof(IsFilesActive));
             OnPropertyChanged(nameof(IsSyncPlanActive));
             OnPropertyChanged(nameof(IsConflictsActive));
@@ -113,7 +109,6 @@ public sealed class ShellViewModel : ObservableObject, IAsyncDisposable
     // 侧栏高亮。用布尔值换掉 XAML 里的比较转换器：
     // 属性名本身就能表达意图，编译绑定也能在构建期检查。
     public bool IsOverviewActive => CurrentPageKey == "overview";
-    public bool IsFoldersActive => CurrentPageKey == "folders";
     public bool IsFilesActive => CurrentPageKey == "files";
     public bool IsSyncPlanActive => CurrentPageKey == "plan";
     public bool IsConflictsActive => CurrentPageKey == "conflicts";

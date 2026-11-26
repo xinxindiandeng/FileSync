@@ -1,3 +1,5 @@
+using System.Collections.Immutable;
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -347,12 +349,89 @@ public static class ConfigLoader
                     ErrorCode.ConfigInvalid);
             }
 
+            // 共享轴：**谁能看见这个目录**。默认 none（最小权限）。
+            // 非法值判死：静默退回 none 会让"我以为共享了"变成"对方什么也看不到"，
+            // 而那种失败只在对面报"没有共享目录"时才暴露，排查方向完全不在这里。
+            var share = folder.Share ?? new ShareSection();
+
+            // 未写 = read（兼容老配置：--serve 的既有行为是"任何对端可读"）。
+            // 显式 none 才是关闭 —— 只有用户亲口说"别共享"才拒绝对端，不靠字段缺失去猜。
+            var shareText = string.IsNullOrWhiteSpace(share.Access) ? ShareAccesses.Read : share.Access;
+            if (!ShareAccesses.TryParse(shareText, out var shareAccess))
+            {
+                throw new ConfigException(
+                    $"同步根 {folder.Id} 的 share.access 非法：{PathGuard.SanitizeForLog(share.Access)}" +
+                    "（可选 none / read）",
+                    ErrorCode.ConfigInvalid);
+            }
+
+            var whitelist = ImmutableArray.CreateBuilder<DeviceId>();
+            foreach (var idText in share.With ?? [])
+            {
+                if (string.IsNullOrWhiteSpace(idText))
+                {
+                    throw new ConfigException($"同步根 {folder.Id} 的共享白名单里有空 id", ErrorCode.ConfigInvalid);
+                }
+
+                if (!Authority.TryParseDevice(idText, out var sharedWith))
+                {
+                    throw new ConfigException(
+                        $"同步根 {folder.Id} 的共享白名单里有非法 id：{PathGuard.SanitizeForLog(idText)}",
+                        ErrorCode.ConfigInvalid);
+                }
+
+                // 白名单只该写"别人"。写本机是把方向搞反了 —— 那不是授权，是误解。
+                if (Authority.TryParseDevice(device.Id, out var self) && sharedWith.Short == self.Short)
+                {
+                    throw new ConfigException(
+                        $"同步根 {folder.Id} 的共享白名单里写了本机 id：白名单写的是「谁能访问我」，不应包含自己",
+                        ErrorCode.ConfigInvalid);
+                }
+
+                if (!knownDevices.Contains(sharedWith.Short))
+                {
+                    throw new ConfigException(
+                        $"同步根 {folder.Id} 的共享白名单里有未配对的设备：{PathGuard.SanitizeForLog(idText)}" +
+                        "（未配对的设备连不上，写进来只会让人以为已经授权）",
+                        ErrorCode.ConfigInvalid);
+                }
+
+                // 去重：同一台设备写两遍不改变语义，但会让"白名单有几条"这个数字骗人。
+                var duplicate = false;
+                foreach (var existing in whitelist)
+                {
+                    if (existing.Short == sharedWith.Short)
+                    {
+                        duplicate = true;
+                        break;
+                    }
+                }
+
+                if (!duplicate)
+                {
+                    whitelist.Add(sharedWith);
+                }
+            }
+
+            // 不共享却写了白名单：自相矛盾的配置，多半是 access 写漏了。
+            if (shareAccess == ShareAccess.None && whitelist.Count > 0)
+            {
+                throw new ConfigException(
+                    $"同步根 {folder.Id} 的 share.access=none 却写了共享白名单（要么改成 read，要么删掉白名单）",
+                    ErrorCode.ConfigInvalid);
+            }
+
             folders[i] = folder with
             {
                 Path = Path.GetFullPath(folder.Path),
                 Mode = mode.ToConfigString(),
                 Authority = policy.ToConfigString(),
                 Primary = policy.PrimaryText,
+                Share = new ShareSection
+                {
+                    Access = new SharePolicy(shareAccess, [.. whitelist]).ToConfigString(),
+                    With = [.. whitelist.Select(d => d.Short.ToString("x16", CultureInfo.InvariantCulture))],
+                },
             };
         }
 

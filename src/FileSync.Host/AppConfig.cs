@@ -96,6 +96,35 @@ public sealed record FolderSection
 
     /// <summary>暂停只影响调度，不删索引（暂停不该让数据看起来"没了"）。</summary>
     public bool Paused { get; init; }
+
+    /// <summary>
+    /// 共享策略：**谁能通过 <c>--serve</c> 看到并读取这个目录**。
+    /// 与 <see cref="Mode"/>（同步方向）、<see cref="Authority"/>（并发裁决）是三条正交的轴。
+    /// 默认不共享 —— 不做配置就连"这个目录存在"都不告诉对端。
+    /// </summary>
+    public ShareSection Share { get; init; } = new();
+}
+
+/// <summary>
+/// 一个同步根对外的共享策略。
+///
+/// 只有两档：<c>none</c> / <c>read</c>。没有 <c>full</c> —— 当前协议只有读方向
+/// （索引 + 块），写/删还没进协议；加一个不生效的档位等于骗人（见 <c>ShareAccess</c>）。
+/// </summary>
+public sealed record ShareSection
+{
+    /// <summary>
+    /// <c>read</c>（默认：已配对设备可读）/ <c>none</c>（明确关掉共享，<c>--serve</c> 会拒绝启动）。
+    /// 默认 read 而不是 none 是有意的：配对本身已经是逐指纹确认过的强授权，
+    /// 再要求为每个目录显式开一遍，只会让人随手全开 —— 真正收窄权限靠的是 <see cref="With"/>。
+    /// </summary>
+    public string Access { get; init; } = "read";
+
+    /// <summary>
+    /// 白名单：设备 id（16 位短 id 或 Base32 全 id）。**空 = 所有已配对设备**。
+    /// 写本机 id 会被判错：那不是"谁能访问我"，是把方向搞反了。
+    /// </summary>
+    public string[] With { get; init; } = [];
 }
 
 /// <summary>已配对的对端。<c>Fingerprint</c> 是用户逐字确认过的证书指纹。</summary>

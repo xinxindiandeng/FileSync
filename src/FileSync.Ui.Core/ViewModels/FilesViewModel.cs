@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using FileSync.Ipc;
 using FileSync.Ui.Core.Connection;
 using FileSync.Ui.Core.Diffs;
 using FileSync.Ui.Core.Mvvm;
@@ -6,14 +7,25 @@ using FileSync.Ui.Core.Mvvm;
 namespace FileSync.Ui.Core.ViewModels;
 
 /// <summary>
-/// 文件页：左边选位置（本地同步文件夹 / 已配对设备），中间是文件目录树，
-/// 右边预览（Arc 的只读 CodeBlock）与历史版本差异。
+/// 「同步与文件」页：把原来的「文件夹」页与「文件」页合成一页三栏。
 ///
-/// 远端是只读浏览：拨号到对端 --serve，取它暴露的那一份索引；不做历史版本比较
-/// （版本库在对端本地，不在这个协议里）。比较只对本地文件夹开放。
+/// 左栏 = 位置（本机同步文件夹 + 已配对设备），中栏 = 目录树，右栏 = 预览/差异，
+/// 或**选中文件夹时的详情**（健康度、失败项、暂停/重扫/移除、共享与权限）。
+///
+/// 为什么要合并：两页回答的是同一个问题——"这个目录现在怎么样、里面有什么"。
+/// 分成两页时，看失败项要在一页、看文件在另一页，来回切还得重新找同一个目录。
+///
+/// 远端是只读浏览：拨号到对端 --serve，取它暴露的那一份索引，
+/// 并按对端授予的权限显示"只读 / 未共享"；比较只对本地文件夹开放。
 /// </summary>
 public sealed class FilesViewModel : PageViewModel
 {
+    private static readonly ShareChoice[] ShareChoices =
+    [
+        new("read", "只读共享", "已配对设备可以浏览并预览这个目录"),
+        new("none", "不共享", "对端连这个目录是否存在都看不到"),
+    ];
+
     private LocationItemViewModel? _selectedLocation;
     private FileNodeViewModel? _selectedNode;
     private CancellationTokenSource? _loadCts;
@@ -33,11 +45,31 @@ public sealed class FilesViewModel : PageViewModel
     private bool _isDiffVisible;
     private string _diffHeader = string.Empty;
     private string _diffMessage = string.Empty;
+    private string _failureSummary = "该文件夹没有失败项";
+    private string _detailStats = string.Empty;
+    private string _shareText = string.Empty;
+    private bool _shareHintVisible = true;
+    private bool _removePending;
+    private ShareChoice _selectedShare = ShareChoices[0];
+    private string? _detailFolderId;
 
     public FilesViewModel(SyncClient client) : base(client)
     {
         CompareCommand = new AsyncRelayCommand(CompareAsync, () => CanCompare);
         RefreshCommand = new AsyncRelayCommand(LoadTreeAsync);
+        PauseCommand = new AsyncRelayCommand(
+            () => RunFolderAsync(f => Client.PauseAsync(f.Id, CancellationToken.None)),
+            () => SelectedLocation is { IsRemote: false });
+        ResumeCommand = new AsyncRelayCommand(
+            () => RunFolderAsync(f => Client.ResumeAsync(f.Id, CancellationToken.None)),
+            () => SelectedLocation is { IsRemote: false });
+        RescanCommand = new AsyncRelayCommand(
+            () => RunFolderAsync(f => Client.RescanAsync(f.Id, CancellationToken.None)),
+            () => SelectedLocation is { IsRemote: false });
+        RemoveCommand = new RelayCommand(() => RemovePending = true);
+        ConfirmRemoveCommand = new AsyncRelayCommand(ConfirmRemoveAsync);
+        CancelRemoveCommand = new RelayCommand(() => RemovePending = false);
+        ApplyShareCommand = new AsyncRelayCommand(ApplyShareAsync, () => SelectedLocation is { IsRemote: false });
         CloseDiffCommand = new RelayCommand(() =>
         {
             IsDiffVisible = false;
@@ -46,16 +78,29 @@ public sealed class FilesViewModel : PageViewModel
     }
 
     public override string Key => "files";
-    public override string Title => "文件";
+    public override string Title => "同步与文件";
 
     /// <summary>左侧位置列表：本地文件夹 + 已配对设备。</summary>
     public ObservableCollection<LocationItemViewModel> Locations { get; } = [];
     public ObservableCollection<FileNodeViewModel> Roots { get; } = [];
     public ObservableCollection<DiffLineViewModel> DiffLines { get; } = [];
+    public ObservableCollection<FailureItemViewModel> Failures { get; } = [];
+
+    /// <summary>共享白名单的勾选项：已配对设备。一个都不勾 = 收窄到"所有已配对设备"。</summary>
+    public ObservableCollection<ShareTargetViewModel> ShareTargets { get; } = [];
 
     public AsyncRelayCommand CompareCommand { get; }
     public AsyncRelayCommand RefreshCommand { get; }
+    public AsyncRelayCommand PauseCommand { get; }
+    public AsyncRelayCommand ResumeCommand { get; }
+    public AsyncRelayCommand RescanCommand { get; }
+    public RelayCommand RemoveCommand { get; }
+    public AsyncRelayCommand ConfirmRemoveCommand { get; }
+    public RelayCommand CancelRemoveCommand { get; }
+    public AsyncRelayCommand ApplyShareCommand { get; }
     public RelayCommand CloseDiffCommand { get; }
+
+    public IReadOnlyList<ShareChoice> ShareOptions => ShareChoices;
 
     public string StatusText { get => _statusText; private set => SetProperty(ref _statusText, value); }
     public string PreviewTitle { get => _previewTitle; private set => SetProperty(ref _previewTitle, value); }
@@ -68,6 +113,9 @@ public sealed class FilesViewModel : PageViewModel
     /// <summary>当前位置是不是远端设备（视图据此显示"只读"提示、隐藏比较按钮）。</summary>
     public bool IsRemote => SelectedLocation?.IsRemote == true;
 
+    /// <summary>选中了文件（不是目录）。右栏在"预览"与"文件夹详情"之间的分叉点。</summary>
+    public bool IsFileSelected => SelectedNode is { IsDirectory: false };
+
     /// <summary>比较只在"本地文件夹 + 选中文件"时可用。</summary>
     public bool CanCompare => SelectedLocation is { IsRemote: false } && SelectedNode is { IsDirectory: false };
 
@@ -78,14 +126,90 @@ public sealed class FilesViewModel : PageViewModel
         {
             if (SetProperty(ref _isDiffVisible, value))
             {
-                OnPropertyChanged(nameof(IsPreviewVisible));
+                RaisePanelState();
             }
         }
     }
 
-    public bool IsPreviewVisible => !IsDiffVisible;
+    /// <summary>
+    /// 右栏三种状态必须互斥：预览 / 文件夹详情 / 远端说明。
+    /// 上一轮的教训是"表格被空态压住"——那正是两个状态同时可见造成的。
+    /// </summary>
+    public bool IsPreviewVisible => IsFileSelected && !IsDiffVisible;
+
+    /// <summary>本地文件夹被选中但没选文件：右栏显示详情（健康度 + 失败项 + 共享与权限）。</summary>
+    public bool IsFolderDetailVisible => !IsFileSelected && !IsDiffVisible && SelectedLocation is { IsRemote: false };
+
+    /// <summary>远端位置选中但没选文件：右栏只说明"这是什么、能做什么"。</summary>
+    public bool IsRemotePaneVisible => !IsFileSelected && !IsDiffVisible && SelectedLocation is { IsRemote: true };
+
     public string DiffHeader { get => _diffHeader; private set => SetProperty(ref _diffHeader, value); }
     public string DiffMessage { get => _diffMessage; private set => SetProperty(ref _diffMessage, value); }
+
+    public string DetailTitle => SelectedLocation?.Name ?? string.Empty;
+    public string DetailPath => SelectedLocation?.Detail ?? string.Empty;
+    public string DetailState => SelectedLocation?.StateText ?? string.Empty;
+    public string DetailShareText => _shareText;
+
+    /// <summary>详情头部那颗共享徽标只在有内容时显示 —— 空 chip 看起来像渲染坏了。</summary>
+    public bool HasDetailShare => _shareText.Length > 0;
+
+    public string FailureSummary
+    {
+        get => _failureSummary;
+        private set
+        {
+            if (SetProperty(ref _failureSummary, value))
+            {
+                OnPropertyChanged(nameof(ShowFailureNote));
+                OnPropertyChanged(nameof(HasFailures));
+            }
+        }
+    }
+
+    public bool ShowFailureNote => Failures.Count == 0;
+    public bool HasFailures => Failures.Count > 0;
+    public string DetailStats { get => _detailStats; private set => SetProperty(ref _detailStats, value); }
+
+    /// <summary>"不共享"时白名单没有意义，提示语留着会误导人去勾。</summary>
+    public bool ShareHintVisible
+    {
+        get => _shareHintVisible;
+        private set => SetProperty(ref _shareHintVisible, value);
+    }
+
+    public ShareChoice SelectedShare
+    {
+        get => _selectedShare;
+        set
+        {
+            // ComboBox 在 ItemsSource 未就绪时会把 null 写回（双向绑定），挡住它。
+            if (value is null)
+            {
+                return;
+            }
+
+            if (SetProperty(ref _selectedShare, value))
+            {
+                ShareHintVisible = value.Key == "read";
+            }
+        }
+    }
+
+    /// <summary>移除二次确认：先亮出后果，再等用户点头。</summary>
+    public bool RemovePending
+    {
+        get => _removePending;
+        private set
+        {
+            if (SetProperty(ref _removePending, value))
+            {
+                OnPropertyChanged(nameof(IsIdleActionsVisible));
+            }
+        }
+    }
+
+    public bool IsIdleActionsVisible => !RemovePending;
 
     public LocationItemViewModel? SelectedLocation
     {
@@ -99,12 +223,26 @@ public sealed class FilesViewModel : PageViewModel
             }
 
             OnPropertyChanged(nameof(IsRemote));
+            OnPropertyChanged(nameof(DetailTitle));
+            OnPropertyChanged(nameof(DetailPath));
+            OnPropertyChanged(nameof(DetailState));
             CompareCommand.RaiseCanExecuteChanged();
+            PauseCommand.RaiseCanExecuteChanged();
+            ResumeCommand.RaiseCanExecuteChanged();
+            RescanCommand.RaiseCanExecuteChanged();
+            ApplyShareCommand.RaiseCanExecuteChanged();
+            RaisePanelState();
 
-            if (!_refreshing)
+            // 换了位置就作废未确认的移除，避免把"确认"点到别的文件夹上。
+            RemovePending = false;
+
+            if (_refreshing)
             {
-                _ = LoadTreeAsync();
+                return;
             }
+
+            _ = LoadTreeAsync();
+            _ = LoadDetailAsync(value);
         }
     }
 
@@ -121,6 +259,7 @@ public sealed class FilesViewModel : PageViewModel
             CompareCommand.RaiseCanExecuteChanged();
             IsDiffVisible = false;
             DiffLines.Clear();
+            RaisePanelState();
 
             if (value is { IsDirectory: false })
             {
@@ -135,6 +274,14 @@ public sealed class FilesViewModel : PageViewModel
                 PreviewMessage = "目录：展开后选择文件预览";
             }
         }
+    }
+
+    private void RaisePanelState()
+    {
+        OnPropertyChanged(nameof(IsFileSelected));
+        OnPropertyChanged(nameof(IsPreviewVisible));
+        OnPropertyChanged(nameof(IsFolderDetailVisible));
+        OnPropertyChanged(nameof(IsRemotePaneVisible));
     }
 
     public override async Task LoadAsync(CancellationToken ct)
@@ -169,8 +316,17 @@ public sealed class FilesViewModel : PageViewModel
                     Locations.Add(location);
                 }
             }
+            else
+            {
+                // 就地替换：状态/失败数/共享说明都在项里，只比 Key 会让徽标永远停在首屏。
+                for (var i = 0; i < locations.Length; i++)
+                {
+                    Locations[i] = locations[i];
+                }
+            }
 
             SelectedLocation = Locations.FirstOrDefault(l => l.Key == currentKey) ?? Locations.FirstOrDefault();
+            SyncShareTargets();
         }
         finally
         {
@@ -193,7 +349,14 @@ public sealed class FilesViewModel : PageViewModel
 
         foreach (var folder in snapshot.Folders)
         {
-            locations.Add(new LocationItemViewModel(folder.Id, folder.Name, folder.Path, isRemote: false));
+            locations.Add(new LocationItemViewModel(folder.Id, folder.Name, folder.Path, isRemote: false)
+            {
+                StateText = FolderItemViewModel.StateTextOf(folder.State),
+                Failures = folder.Failures,
+                Paused = folder.State == "paused",
+                ShareText = folder.ShareText,
+                IsShared = folder.Share != "none",
+            });
         }
 
         foreach (var peer in snapshot.Peers)
@@ -238,6 +401,185 @@ public sealed class FilesViewModel : PageViewModel
         }
 
         return null;
+    }
+
+    /// <summary>把白名单勾选项与当前文件夹的配置对齐（换文件夹、收到新快照都要重来一遍）。</summary>
+    private void SyncShareTargets()
+    {
+        var snapshot = Client.Snapshot();
+        var folder = snapshot.Folders.FirstOrDefault(f =>
+            string.Equals(f.Id, SelectedLocation?.Id, StringComparison.Ordinal));
+
+        // 勾选项由 daemon 算好（短 id 与 Base32 的归一化需要 Core 的 DeviceId，UI 层不引用 Core）。
+        ShareTargets.Clear();
+        if (folder is not null)
+        {
+            foreach (var target in folder.ShareTargets)
+            {
+                ShareTargets.Add(new ShareTargetViewModel(target.DeviceId, target.Name, target.Checked));
+            }
+
+            ApplyShareToUi(folder);
+        }
+    }
+
+    private void ApplyShareToUi(FolderDto folder)
+    {
+        _selectedShare = ShareChoices.FirstOrDefault(s => s.Key == folder.Share) ?? ShareChoices[0];
+        OnPropertyChanged(nameof(SelectedShare));
+        ShareHintVisible = _selectedShare.Key == "read";
+        _shareText = folder.ShareText;
+        OnPropertyChanged(nameof(DetailShareText));
+        OnPropertyChanged(nameof(HasDetailShare));
+    }
+
+    /// <summary>
+    /// 渲染接缝：离屏环境没有 daemon，正常的选择动作会触发 IPC 并把已经灌好的树清空。
+    /// 与 <c>SyncPlanViewModel.ApplyPlanForTests</c> 同一个理由 —— 截图要评的是布局，不是连通性。
+    /// </summary>
+    internal void SelectForTests(LocationItemViewModel location, FileNodeViewModel? node = null)
+    {
+        _refreshing = true;
+        SelectedLocation = location;
+        _refreshing = false;
+        SelectedNode = node;
+    }
+
+    /// <summary>
+    /// 把"命令/网络失败"收敛成一处。UI 层不允许异常逃到 UI 线程，
+    /// 但也不该为每种失败各写一个捕获块 —— 捕获数量在本仓库是冻结预算
+    /// （<c>tools/gates/exception-manifest.txt</c>），重复的捕获点会被判成"新增边界"。
+    /// </summary>
+    private async Task TryRunAsync(Func<Task> body, string prefix)
+    {
+        try
+        {
+            await body();
+        }
+        catch (Exception ex)
+        {
+            StatusText = $"{prefix}：{ex.Message}";
+        }
+    }
+
+    /// <summary>
+    /// 添加同步文件夹。调用方（选择器按钮 / 拖拽）已拿到真实路径；
+    /// 服务端做存在性与重复校验，这里只负责转达结果 —— 从原「文件夹」页原样搬来。
+    /// </summary>
+    public Task AddFolderAsync(string path) => TryRunAsync(async () =>
+    {
+        var result = await Client.AddFolderAsync(path, CancellationToken.None);
+        StatusText = result.Message ?? (result.Ok ? "文件夹已添加" : "没有添加成功");
+        if (result.Ok)
+        {
+            Refresh();
+        }
+    }, "添加失败");
+
+    /// <summary>
+    /// 选中文件夹时补一次详情：失败项 + 分档统计。
+    /// 与目录树并行触发，互不阻塞 —— 失败项慢不该让目录树也慢。
+    /// </summary>
+    private async Task LoadDetailAsync(LocationItemViewModel? location)
+    {
+        _detailFolderId = location is { IsRemote: false } ? location.Id : null;
+
+        if (location is not { IsRemote: false })
+        {
+            Failures.Clear();
+            FailureSummary = "该文件夹没有失败项";
+            DetailStats = string.Empty;
+            _shareText = string.Empty;
+            OnPropertyChanged(nameof(DetailShareText));
+            OnPropertyChanged(nameof(HasDetailShare));
+            return;
+        }
+
+        FailureSummary = "正在加载失败项…";
+
+        await TryRunAsync(async () =>
+        {
+            var page = await Client.GetFailuresAsync(location.Id, CancellationToken.None);
+            if (_detailFolderId != location.Id)
+            {
+                return;
+            }
+
+            OverviewViewModel.Replace(Failures, page.Items.Select(f => new FailureItemViewModel(f)));
+            FailureSummary = Failures.Count == 0 ? "该文件夹没有失败项" : $"{Failures.Count} 个失败项";
+
+            var detail = await Client.GetFolderAsync(location.Id, CancellationToken.None);
+            if (_detailFolderId == location.Id)
+            {
+                DetailStats = $"待重试 {detail.Unreadable} · 已隔离 {detail.Quarantined} · 已跳过 {detail.Skipped}";
+            }
+        }, "加载失败项失败");
+    }
+
+    private Task RunFolderAsync(Func<LocationItemViewModel, Task<CommandResultDto>> action)
+    {
+        if (SelectedLocation is not { IsRemote: false } location)
+        {
+            return Task.CompletedTask;
+        }
+
+        return TryRunAsync(async () =>
+        {
+            var result = await action(location);
+            StatusText = result.Message ?? (result.Ok ? "操作已提交" : "操作没有完成");
+        }, "操作失败");
+    }
+
+    private Task ConfirmRemoveAsync()
+    {
+        if (SelectedLocation is not { IsRemote: false } folder)
+        {
+            return Task.CompletedTask;
+        }
+
+        return TryRunAsync(async () =>
+        {
+            var result = await Client.RemoveFolderAsync(folder.Id, CancellationToken.None);
+            StatusText = result.Message ?? (result.Ok ? "文件夹已移除" : "没有移除成功");
+            if (!result.Ok)
+            {
+                return;
+            }
+
+            RemovePending = false;
+
+            // 移除后回到"第一个位置"，而不是留在一个已经不存在的文件夹上。
+            _selectedLocation = null;
+            OnPropertyChanged(nameof(SelectedLocation));
+            Refresh();
+        }, "移除失败");
+    }
+
+    /// <summary>
+    /// 应用共享策略。白名单一个都不勾 = 收窄到"所有已配对设备"（与服务端同一套语义），
+    /// 于是界面不需要"全选"按钮，也不会出现"全勾 vs 不勾"两种写法表示同一件事的歧义。
+    /// </summary>
+    private Task ApplyShareAsync()
+    {
+        if (SelectedLocation is not { IsRemote: false } folder)
+        {
+            return Task.CompletedTask;
+        }
+
+        var with = ShareTargets.Where(t => t.IsChecked).Select(t => t.DeviceId).ToArray();
+
+        return TryRunAsync(async () =>
+        {
+            var result = await Client.SetShareAsync(folder.Id, SelectedShare.Key, with, CancellationToken.None);
+            StatusText = result.Message ?? (result.Ok ? "共享策略已更新" : "没有更新成功");
+
+            if (result.Ok)
+            {
+                // 立刻按新配置重画：否则用户看到的还是旧的"共享给谁"。
+                Refresh();
+                await LoadDetailAsync(SelectedLocation);
+            }
+        }, "更新共享失败");
     }
 
     private async Task LoadTreeAsync()

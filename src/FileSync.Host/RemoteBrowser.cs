@@ -178,14 +178,45 @@ internal static class RemoteBrowser
         /// <summary>对端索引里的文件夹 ID；为空表示还没收到索引。</summary>
         public string? Folder { get; private set; }
 
+        /// <summary>对端对该目录的展示名（来自 <c>ClusterConfig</c>；旧版对端不发则为空）。</summary>
+        public string SharedLabel { get; private set; } = string.Empty;
+
+        /// <summary>对端授予的访问级别。默认按最小权限理解：没收到广告就当"只读"以外一律不信。</summary>
+        public ShareAccess ShareLevel { get; private set; } = ShareAccess.None;
+
         public IReadOnlyList<RemoteFile> Files { get; private set; } = [];
 
         public IReadOnlyList<RemoteDir> Directories { get; private set; } = [];
+
+        /// <summary>
+        /// 对端在索引之前发来的共享清单。一个 <c>--serve</c> 实例只服务一个目录，取第一条即可。
+        /// 收不到也不影响读数据（旧版对端不发这个帧），只是界面上不能显示"只读（对端授权）"。
+        /// </summary>
+        private void AcceptClusterConfig(ClusterConfig message)
+        {
+            foreach (var folder in message.Folders)
+            {
+                SharedLabel = string.IsNullOrWhiteSpace(folder.Label) ? folder.Folder : folder.Label;
+                ShareLevel = folder.Access switch
+                {
+                    1 => ShareAccess.Read,
+                    _ => ShareAccess.None,
+                };
+                return;
+            }
+        }
 
         /// <summary>收索引。返回 null 表示成功，否则是可展示的失败原因。</summary>
         public async Task<string?> LoadIndexAsync(CancellationToken ct)
         {
             var inbox = new IndexInbox();
+
+            // 对端可以在索引之前回一条 Close（共享授权被拒）。
+            // 必须有这条分支：否则界面要等满 15 秒，然后显示"对端没有推送索引
+            // （文件夹为空，或对端未运行 --serve）"—— 把"没权限"说成"没开服务"，
+            // 用户会去查网络和进程，方向全错。
+            var refusal = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+
             _ = _connection.RunReceiveLoopAsync(
                 (type, flags, payload) =>
                 {
@@ -196,6 +227,15 @@ internal static class RemoteBrowser
                             break;
                         case FrameType.Index:
                             inbox.Accept(IndexMessage.Parser.ParseFrom(payload.Span));
+                            break;
+                        case FrameType.ClusterConfig:
+                            AcceptClusterConfig(ClusterConfig.Parser.ParseFrom(payload.Span));
+                            break;
+                        case FrameType.Close:
+                            var close = Close.Parser.ParseFrom(payload.Span);
+                            refusal.TrySetResult(string.IsNullOrWhiteSpace(close.Reason)
+                                ? "对端关闭了连接"
+                                : $"对端拒绝访问：{close.Reason}");
                             break;
                         case FrameType.Ping:
                             var ping = Ping.Parser.ParseFrom(payload.Span);
@@ -212,7 +252,16 @@ internal static class RemoteBrowser
             IndexMessage[] batches;
             try
             {
-                batches = await inbox.Completion.Task.WaitAsync(IndexTimeout, ct).ConfigureAwait(false);
+                var first = await Task.WhenAny(inbox.Completion.Task, refusal.Task)
+                    .WaitAsync(IndexTimeout, ct)
+                    .ConfigureAwait(false);
+
+                if (ReferenceEquals(first, refusal.Task))
+                {
+                    return await refusal.Task.ConfigureAwait(false);
+                }
+
+                batches = await inbox.Completion.Task.ConfigureAwait(false);
             }
             catch (TimeoutException)
             {
@@ -265,7 +314,14 @@ internal static class RemoteBrowser
                 }
             }
 
-            return new RemoteTreeDto(true, null, Folder ?? string.Empty, [.. items], truncated);
+            return new RemoteTreeDto(
+                true,
+                null,
+                Folder ?? string.Empty,
+                [.. items],
+                truncated,
+                SharedLabel,
+                ShareLevel == ShareAccess.Read ? ShareAccesses.Read : ShareAccesses.None);
         }
 
         /// <summary>按块的顺序取前缀，最多 <see cref="PreviewMaxBytes"/>；含 NUL 判二进制。</summary>

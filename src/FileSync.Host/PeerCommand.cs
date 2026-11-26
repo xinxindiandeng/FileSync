@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Net;
 using FileSync.Core;
@@ -91,6 +92,22 @@ internal static class PeerCommand
                 return 3;
             }
 
+            // 共享轴（第三条正交的轴）：谁能看见这个目录。
+            // access=none 在启动时就拒绝，而不是等到对端连上来才沉默 —— 后者会表现成
+            // 对面"对端没有推送索引"，排查方向会跑到网络上去。
+            var share = ResolveShare(config, folder.Id);
+            if (!share.IsShared)
+            {
+                ConsoleOut.Error(
+                    $"同步根 {folder.Id} 的 share.access=none：这个目录没有共享，--serve 已拒绝启动" +
+                    "（要发布请把配置里的 share.access 改成 read）");
+                return 2;
+            }
+
+            ConsoleOut.Line(share.IsOpenToAllPeers
+                ? "共享：只读；未配置已配对设备，因此不限制对端设备（建议只用于临时发布）"
+                : $"共享：只读；允许 {share.With.Length} 台设备");
+
             ConsoleOut.Line($"构建索引快照：{folder.Id} → {folder.LocalPath}（首次会按需计算块哈希）");
             var started = DateTimeOffset.Now;
             var progress = new SnapshotProgressPrinter();
@@ -182,8 +199,21 @@ internal static class PeerCommand
                 await using var connection = accepted.Connection!;
                 ConsoleOut.Line($"已连接：{connection.PeerId.ToBase32()[..16]}…");
 
+                // 第一道闸：连接级 —— 不授权就连索引都不发。
+                var decision = share.Decide(connection.PeerId);
+                if (!decision.Allowed)
+                {
+                    await DenyShareAsync(connection, folder.Id, decision, ct).ConfigureAwait(false);
+                    continue;
+                }
+
                 var connCpu = CpuMs();
                 var connClock = Stopwatch.StartNew();
+
+                // 先告诉对端"这个目录以什么权限开放"，再发索引。
+                // 对端据此在界面上标"只读"，而不是靠猜 —— 协议里没有这个帧时它只是不发而已。
+                await AdvertiseShareAsync(connection, folder, decision, identity, ct).ConfigureAwait(false);
+
                 var sent = await SendIndexAsync(connection, snapshot, ct).ConfigureAwait(false);
                 ConsoleOut.Line($"索引已发送：{sent} 批 / {snapshot.Files.Count + snapshot.Directories.Count} 条");
 
@@ -196,6 +226,15 @@ internal static class PeerCommand
                         switch (type)
                         {
                             case FrameType.Request:
+                                // 第二道闸（纵深防御）：块是真正泄露数据的地方。
+                                // 正常流程走不到这里（连接级已经拦过），但"索引没发、块却给了"
+                                // 是最难发现的一类回归，值得在出口处再判一次。
+                                if (!share.Decide(connection.PeerId).Allowed)
+                                {
+                                    failed++;
+                                    break;
+                                }
+
                                 var reply = await HandleBlockAsync(snapshot, payload, ct).ConfigureAwait(false);
                                 if (reply.Header.Status == BlockFrameStatus.Ok)
                                 {
@@ -1440,6 +1479,96 @@ internal static class PeerCommand
 
         return Authority.Parse(section.Authority, section.Primary, out var policy) ? policy : AuthorityPolicy.Peer;
     }
+
+    /// <summary>
+    /// 读同步根的共享策略（第三条正交的轴：**谁能看见这个目录**）。
+    ///
+    /// 白名单留空 = 收窄到"已配对设备"（用已有 <c>peers</c> 列表，零额外配置）；
+    /// 连一台都没配对时才是不限制 —— 那通常是在手动 <c>--serve</c> 做临时发布。
+    /// 配置层已经判过合法性，这里只做取值。
+    /// </summary>
+    private static SharePolicy ResolveShare(AppConfig config, string folderId)
+    {
+        var section = config.Folders.FirstOrDefault(f =>
+            string.Equals(f.Id, folderId, StringComparison.OrdinalIgnoreCase));
+
+        // 没有配置条目（临时根）：--serve 是显式发布动作，按"已配对设备可读"处理。
+        var share = section?.Share;
+        return SharePolicy.FromConfig(
+            share?.Access ?? ShareAccesses.Read,
+            share?.With ?? [],
+            [.. config.Peers.Select(p => p.DeviceId)]);
+    }
+
+    /// <summary>
+    /// 拒绝一次连接：先回一条 <c>Close</c>，再让调用方关掉它。
+    ///
+    /// 必须回帧 —— 不回的话对端要等满 15 秒索引超时，然后显示"对端没有推送索引
+    /// （文件夹为空，或对端未运行 --serve）"，这句话会把用户引到完全错误的方向上。
+    /// </summary>
+    private static async Task DenyShareAsync(
+        PeerConnection connection,
+        string folderId,
+        ShareDecision decision,
+        CancellationToken ct)
+    {
+        var peer = connection.PeerId.ToBase32();
+        var shortId = peer.Length >= 16 ? peer[..16] : peer;
+
+        try
+        {
+            await connection.SendAsync(
+                new Close { Code = DenyCloseCode, Reason = decision.ReasonText },
+                ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            // 对端可能在收到 Close 前就断了：拒绝这件事已经成立，不能因为发不出去就改判。
+        }
+
+        ConsoleOut.Line($"拒绝 {shortId}…：{decision.ReasonText}");
+
+        // 本机也要留下证词：安全事件只在对面显示是不够的，事后无从回溯"谁试过看什么"。
+        if (HostDiagnostics.Log.IsEnabled(LogLevel.Warn))
+        {
+            HostDiagnostics.Log.Log(
+                LogEvents.ShareDenied,
+                LogLevel.Warn,
+                $"共享授权拒绝：设备 {shortId} 访问 {folderId} 被拒（{decision.Reason}）",
+                [
+                    new LogField("peer", shortId),
+                    new LogField("folder", folderId),
+                    new LogField("reason", decision.Reason.ToString()),
+                ]);
+        }
+    }
+
+    /// <summary>
+    /// 把"这个目录以什么权限开放"告诉对端（<c>ClusterConfig</c> 帧，在索引之前发）。
+    /// 对端不需要这个帧也能工作（旧版本会忽略它），但有了它，界面才能显示
+    /// "只读（对端授权）"而不是让用户猜自己能做什么。
+    /// </summary>
+    private static async Task AdvertiseShareAsync(
+        PeerConnection connection,
+        FolderRow folder,
+        ShareDecision decision,
+        DeviceIdentity identity,
+        CancellationToken ct)
+    {
+        var advertised = new ClusterConfig { DeviceId = identity.DisplayId };
+        advertised.Folders.Add(new FolderConfig
+        {
+            Folder = folder.Id,
+            Label = string.IsNullOrWhiteSpace(folder.Label) ? folder.Id : folder.Label,
+            Access = (uint)decision.Level,
+        });
+
+        await connection.SendAsync(advertised, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>拒绝连接时用的 <c>Close.code</c>。协议里它只是"连接级原因"，与 HTTP 无关，
+    /// 取 403 纯粹是好认。</summary>
+    private const uint DenyCloseCode = 403;
 
     private static string DeriveFolderId(string fullPath)
     {

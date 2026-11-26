@@ -19,9 +19,6 @@
         <DataTemplate DataType="{x:Type vm:OverviewViewModel}">
             <views:OverviewView />
         </DataTemplate>
-        <DataTemplate DataType="{x:Type vm:FoldersViewModel}">
-            <views:FoldersView />
-        </DataTemplate>
         <DataTemplate DataType="{x:Type vm:FilesViewModel}">
             <views:FilesView />
         </DataTemplate>

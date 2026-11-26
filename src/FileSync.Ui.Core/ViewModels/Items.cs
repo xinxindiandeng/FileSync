@@ -15,7 +15,7 @@ public sealed class FolderItemViewModel(FolderDto dto) : ObservableObject
     public string Name { get; } = dto.Name;
     public string Path { get; } = dto.Path;
     public string ModeText { get; } = Mode(dto.Mode);
-    public string StateText { get; } = State(dto.State);
+    public string StateText { get; } = StateTextOf(dto.State);
     public string FilesText { get; } = $"{dto.Files} 个文件";
     public string FailuresText { get; } = dto.Failures > 0 ? $"{dto.Failures} 个失败" : "无失败";
     public bool HasFailures { get; } = dto.Failures > 0;
@@ -43,7 +43,8 @@ public sealed class FolderItemViewModel(FolderDto dto) : ObservableObject
         _ => "双向",
     };
 
-    private static string State(string state) => state switch
+    /// <summary>状态文案。公开成静态方法：合并页的位置列表也要用同一套词，各写一份必然漂移。</summary>
+    public static string StateTextOf(string state) => state switch
     {
         "syncing" => "同步中",
         "paused" => "已暂停",
@@ -253,8 +254,11 @@ public sealed class FailureItemViewModel(FailureDto dto)
 }
 
 /// <summary>
-/// 文件页左侧的一个"位置"：本地同步文件夹，或已配对设备的远端目录。
+/// 合并页左侧的一个"位置"：本地同步文件夹，或已配对设备的远端目录。
 /// 两者共用一套列表，靠 <see cref="IsRemote"/> 区分行为（远端只读、只能手动刷新）。
+///
+/// 文件夹额外带上"健康度"（状态、失败数、暂停）与"共享给谁"：
+/// 合并页之后这里就是用户唯一的入口，缺一样就会逼人回到别处找。
 /// </summary>
 public sealed class LocationItemViewModel(string id, string name, string detail, bool isRemote)
 {
@@ -266,8 +270,52 @@ public sealed class LocationItemViewModel(string id, string name, string detail,
     public bool IsLocal => !IsRemote;
     public string KindText => IsRemote ? "远程" : "本地";
 
+    /// <summary>文件夹状态（同步中 / 已暂停 / 有失败…）。远端位置留空。</summary>
+    public string StateText { get; init; } = string.Empty;
+
+    /// <summary>未解决的失败项数量。0 时不画徽标。</summary>
+    public int Failures { get; init; }
+
+    public bool HasFailures => Failures > 0;
+    public string FailureBadge => Failures > 99 ? "99+" : Failures.ToString();
+
+    public bool Paused { get; init; }
+
+    /// <summary>共享说明（"只读共享（2 台指定设备）" / "不共享"）。远端位置留空。</summary>
+    public string ShareText { get; init; } = string.Empty;
+
+    /// <summary>是否对外共享。用布尔而不是让视图比对文本：颜色/徽标要跟着它走。</summary>
+    public bool IsShared { get; init; }
+
+    public bool HasShareText => ShareText.Length > 0;
+
     /// <summary>重建列表时用它判断"还是同一个位置"；本地与远端的 ID 空间不同，必须带前缀。</summary>
     public string Key => (IsRemote ? "peer:" : "folder:") + Id;
+}
+
+/// <summary>共享级别的下拉项。<see cref="Key"/> 与配置/IPC 的文本一一对应（不翻译键）。</summary>
+public sealed record ShareChoice(string Key, string Label, string Hint);
+
+/// <summary>
+/// 共享白名单的一行：一台已配对设备 + 是否勾选。
+///
+/// 一个都不勾 = 收窄到"所有已配对设备"（与服务端同一套语义）。
+/// 这样界面不需要"全选"，也不会出现"全勾"和"不勾"两种写法表示同一件事的歧义。
+/// </summary>
+public sealed class ShareTargetViewModel(string deviceId, string name, bool isChecked) : ObservableObject
+{
+    private bool _isChecked = isChecked;
+
+    /// <summary>完整设备 id（Base32）；IPC 接受完整 id，也接受 16 位短 id。</summary>
+    public string DeviceId { get; } = deviceId;
+
+    public string Name { get; } = name;
+
+    public bool IsChecked
+    {
+        get => _isChecked;
+        set => SetProperty(ref _isChecked, value);
+    }
 }
 
 /// <summary>目录树里的一个节点。目录可展开，文件可选中预览。</summary>

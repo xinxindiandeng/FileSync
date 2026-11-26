@@ -282,6 +282,14 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
                         IpcJsonContext.Default.CommandResultDto);
                 }
 
+                case IpcProtocol.Methods.FoldersSetShare:
+                {
+                    var body = Read(request, IpcJsonContext.Default.ShareSetDto)
+                               ?? throw new IpcFaultException("FS-5001", "参数缺失");
+                    return D(await data.SetShareAsync(body, ct).ConfigureAwait(false),
+                        IpcJsonContext.Default.CommandResultDto);
+                }
+
                 case IpcProtocol.Methods.FilesList:
                     return D(await data.FilesAsync(FolderRef(request).Id, ct).ConfigureAwait(false),
                         IpcJsonContext.Default.FileListResultDto);

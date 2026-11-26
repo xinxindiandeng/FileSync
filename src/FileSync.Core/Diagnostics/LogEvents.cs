@@ -28,6 +28,9 @@ public static class LogEvents
     public static readonly EventId TransferBlockMismatch = new(2107, "transfer.block.hashmismatch");
     public static readonly EventId BlockFrameInvalid = new(2108, "transfer.block.invalid");
 
+    /// <summary>共享授权被拒。安全事件必须可回溯：只在对端看到"拒绝"是不够的，本机也要留下证词。</summary>
+    public static readonly EventId ShareDenied = new(2109, "transfer.serve.denied");
+
     // ── 3xxx 扫描与索引 ───────────────────────────────────────────────────
     public static readonly EventId SnapshotUnstable = new(3103, "index.snapshot.unstable");
 

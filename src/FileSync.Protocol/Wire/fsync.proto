@@ -19,6 +19,7 @@ message FolderConfig {
   string label      = 2;
   uint32 block_mode = 3;  // 0=CDC 1=固定块（能力协商失败时降级）
   repeated string ignore = 4;
+  uint32 access     = 5;  // 0=不共享 1=只读（与 Core 的 ShareAccess 同值，见 SharePolicy）
 }
 
 message ClusterConfig {

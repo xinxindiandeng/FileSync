@@ -36,12 +36,9 @@
                     <Button Classes="nav" Classes.active="{Binding IsOverviewActive}"
                             Command="{Binding NavigateCommand}" CommandParameter="overview"
                             Content="概览" />
-                    <Button Classes="nav" Classes.active="{Binding IsFoldersActive}"
-                            Command="{Binding NavigateCommand}" CommandParameter="folders"
-                            Content="文件夹" />
                     <Button Classes="nav" Classes.active="{Binding IsFilesActive}"
                             Command="{Binding NavigateCommand}" CommandParameter="files"
-                            Content="文件" />
+                            Content="同步与文件" />
                     <Button Classes="nav" Classes.active="{Binding IsSyncPlanActive}"
                             Command="{Binding NavigateCommand}" CommandParameter="plan"
                             Content="同步计划" />
