@@ -340,6 +340,14 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
                         IpcJsonContext.Relaxed.FileCompareDto);
                 }
 
+                case IpcProtocol.Methods.FilesCompareHunks:
+                {
+                    var body = Read(request, IpcJsonContext.Relaxed.CompareHunksRequestDto)
+                               ?? throw new IpcFaultException("FS-5001", "参数缺失");
+                    return D(await data.CompareHunksAsync(body, ct).ConfigureAwait(false),
+                        IpcJsonContext.Relaxed.FileHunksDto);
+                }
+
                 case IpcProtocol.Methods.FilesRemoteList:
                 {
                     var body = Read(request, IpcJsonContext.Relaxed.RemoteDeviceRefDto)

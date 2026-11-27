@@ -1077,6 +1077,168 @@ Check("定位：行中间 → 推到下一行行首",
 Check("定位：整窗无换行 → 返回 -1（超大单行，调用方自己退字符边界）",
     PreviewPager.AlignToLineStart("abcdef"u8, alreadyAtLineStart: false) == -1);
 
+Console.WriteLine("== 行级差异（patience）==");
+
+// 差异结果唯一不可让步的性质：拿块序列把两侧**重建**一遍，必须逐行等于原文。
+// 这条比任何"改动块数量对不对"都强 —— 块数算错可能只是不够优，重建不出来就是算错了。
+static bool Rebuilds(DiffResult? result, string[] oldLines, string[] newLines)
+{
+    if (result is null || result.OldLines != oldLines.Length || result.NewLines != newLines.Length)
+    {
+        return false;
+    }
+
+    var rebuiltOld = new List<string>(oldLines.Length);
+    var rebuiltNew = new List<string>(newLines.Length);
+    var lastOld = 0;
+    var lastNew = 0;
+    foreach (var block in result.Blocks)
+    {
+        // 块必须首尾相接、按顺序铺满两侧：中间留洞就是漏行，重叠就是重行。
+        if (block.OldStart != lastOld || block.NewStart != lastNew)
+        {
+            return false;
+        }
+
+        if (block.Kind == DiffBlockKind.Same && block.OldCount != block.NewCount)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < block.OldCount; i++)
+        {
+            rebuiltOld.Add(oldLines[block.OldStart + i]);
+        }
+
+        for (var i = 0; i < block.NewCount; i++)
+        {
+            rebuiltNew.Add(newLines[block.NewStart + i]);
+        }
+
+        if (block.Kind == DiffBlockKind.Same)
+        {
+            for (var i = 0; i < block.OldCount; i++)
+            {
+                if (!string.Equals(oldLines[block.OldStart + i], newLines[block.NewStart + i], StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+        }
+
+        lastOld = block.OldStart + block.OldCount;
+        lastNew = block.NewStart + block.NewCount;
+    }
+
+    return lastOld == oldLines.Length
+           && lastNew == newLines.Length
+           && rebuiltOld.SequenceEqual(oldLines, StringComparer.Ordinal)
+           && rebuiltNew.SequenceEqual(newLines, StringComparer.Ordinal);
+}
+
+var diffLimit = DiffLimit.Default;
+
+// ① 完全相同：只有一个 Same 块，零处改动。
+var sameLines = Enumerable.Range(0, 50).Select(i => $"line {i}").ToArray();
+var identical = BlockDiff.Compute(sameLines, sameLines, diffLimit);
+Check("差异：两侧完全相同 → 0 处改动且能重建",
+    identical is { ChangedBlocks: 0, Blocks.Count: 1 } && Rebuilds(identical, sameLines, sameLines));
+
+// ② 中间改一行：三块（前同 / 改 / 后同），改动块两侧各 1 行，行号要落在改的那行上。
+var oneChanged = sameLines.ToArray();
+oneChanged[20] = "line 20 CHANGED";
+var mid = BlockDiff.Compute(sameLines, oneChanged, diffLimit);
+Check("差异：中间改一行 → 一处改动，行号 20（0 基）",
+    mid is { ChangedBlocks: 1 }
+    && mid.Blocks[1] is { Kind: DiffBlockKind.Changed, OldStart: 20, OldCount: 1, NewStart: 20, NewCount: 1 }
+    && Rebuilds(mid, sameLines, oneChanged));
+
+// ③ 开头插入 3 行：第一块就是改动块，旧侧 0 行 —— 缺这个 0 会让界面把"新增"画成"替换"。
+var inserted = new[] { "new a", "new b", "new c" }.Concat(sameLines).ToArray();
+var ins = BlockDiff.Compute(sameLines, inserted, diffLimit);
+Check("差异：开头插入 → 旧侧 0 行、新侧 3 行",
+    ins is not null
+    && ins.Blocks[0] is { Kind: DiffBlockKind.Changed, OldStart: 0, OldCount: 0, NewStart: 0, NewCount: 3 }
+    && Rebuilds(ins, sameLines, inserted));
+
+// ④ 末尾删除 2 行：最后一块改动块的新侧必须为 0 行。
+var removedTail = sameLines.Take(48).ToArray();
+var del = BlockDiff.Compute(sameLines, removedTail, diffLimit);
+Check("差异：末尾删除 → 新侧 0 行",
+    del is not null
+    && del.Blocks[^1] is { Kind: DiffBlockKind.Changed, OldCount: 2, NewCount: 0 }
+    && Rebuilds(del, sameLines, removedTail));
+
+// ⑤ 真实规模的日志：3 万行、中间改 3 处。这是朴素 LCS 做不了的规模（3 万² = 9 亿格）。
+var logOld = Enumerable.Range(0, 30_000)
+    .Select(i => $"2026-11-27T10:{i / 60 % 60:00}:{i % 60:00} INFO  同步进度 {i} / 30000 ✓")
+    .ToArray();
+var logNew = logOld.ToArray();
+logNew[100] = "2026-11-27T10:01:40 WARN  重试一次";
+logNew[15_000] += " （已校验）";
+logNew[29_000] = "2026-11-27T18:03:20 ERROR 传输中断";
+var big = BlockDiff.Compute(logOld, logNew, diffLimit);
+Check("差异：3 万行日志改 3 处 → 正好 3 处改动、未放弃、可重建",
+    big is { ChangedBlocks: 3, GaveUp: false } && Rebuilds(big, logOld, logNew));
+
+// ⑥ 插入一整段：改动块前后的相同行必须仍然一一对上（锚点没被"整体平移"带偏）。
+var blockInserted = logOld.Take(1000)
+    .Concat(Enumerable.Range(0, 40).Select(i => $"2026-11-27T11:00:{i:00} DEBUG 新增段 {i}"))
+    .Concat(logOld.Skip(1000))
+    .ToArray();
+var blk = BlockDiff.Compute(logOld, blockInserted, diffLimit);
+Check("差异：中段插入 40 行 → 1 处改动、新侧 40 行、可重建",
+    blk is { ChangedBlocks: 1, GaveUp: false }
+    && blk.Blocks[1] is { OldCount: 0, NewCount: 40 }
+    && Rebuilds(blk, logOld, blockInserted));
+
+// ⑦ 3000 行全同、只改中间一行：前后缀剥离之后中段只剩 1 行，不该放弃、也不该建大表。
+var dupeOld = Enumerable.Repeat("same", 3000).ToArray();
+var dupeNew = dupeOld.ToArray();
+dupeNew[1500] = "diff";
+var dupe = BlockDiff.Compute(dupeOld, dupeNew, diffLimit);
+Check("差异：重复行中间改一行 → 剥离成 1 行段，1 处改动且不放弃",
+    dupe is { ChangedBlocks: 1, GaveUp: false } && Rebuilds(dupe, dupeOld, dupeNew));
+
+// ⑧ 3000 行全是重复行、且整段被换掉：没有唯一行可做锚点，中段又超 DP 上限 →
+//    必须如实标 GaveUp，而不是硬啃 LCS 表（3000² × 4B = 36 MB）或悄悄截断。
+var rewrittenOld = Enumerable.Repeat("same", 3000).ToArray();
+var rewrittenNew = Enumerable.Repeat("diff", 3000).ToArray();
+var rewritten = BlockDiff.Compute(rewrittenOld, rewrittenNew, diffLimit);
+Check("差异：整段重复行全换 → GaveUp 且仍可重建",
+    rewritten is { GaveUp: true } && Rebuilds(rewritten, rewrittenOld, rewrittenNew));
+
+// ⑧ 重复行里**有**唯一行时，锚点要把段切开，结果不应退化成整段替换。
+var dupePinned = Enumerable.Repeat("same", 2000).ToArray();
+dupePinned[1000] = "pin";
+var dupePinnedNew = dupePinned.ToArray();
+dupePinnedNew[1500] = "diff";
+var pinned = BlockDiff.Compute(dupePinned, dupePinnedNew, diffLimit);
+Check("差异：重复行里有唯一行 → 用锚点切开，1 处改动且不放弃",
+    pinned is { ChangedBlocks: 1, GaveUp: false } && Rebuilds(pinned, dupePinned, dupePinnedNew));
+
+// ⑨ 行数超界返回 null（不抛异常、不偷偷截断）。
+var tooMany = Enumerable.Range(0, diffLimit.MaxLines + 1).Select(i => $"l{i}").ToArray();
+Check("差异：超行数上界 → null", BlockDiff.Compute(tooMany, sameLines, diffLimit) is null);
+
+// ⑩ 切行：CRLF 与 CR 都归一，行内不留 \r。
+var split = BlockDiff.SplitLines("a\r\nb\rc\n");
+Check("差异：CRLF/CR 都归一成 LF",
+    split.Length == 4 && split[0] == "a" && split[1] == "b" && split[2] == "c" && split[3] == "");
+
+// ⑪ 相邻块不能出现同类两块（否则界面会画出"连续两个改动块"，行号也白算）。
+var noAdjacent = BlockDiff.Compute(logOld, blockInserted, diffLimit)!;
+var merged = true;
+for (var i = 1; i < noAdjacent.Blocks.Count; i++)
+{
+    if (noAdjacent.Blocks[i].Kind == noAdjacent.Blocks[i - 1].Kind)
+    {
+        merged = false;
+    }
+}
+
+Check("差异：同类相邻块已合并", merged);
+
 Console.WriteLine();
 Console.WriteLine(failures == 0 ? $"全部通过：{checks} 项检查" : $"失败 {failures} / {checks} 项");
 return failures == 0 ? 0 : 1;

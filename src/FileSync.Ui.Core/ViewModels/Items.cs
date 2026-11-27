@@ -478,19 +478,40 @@ public static class FileTree
             : relativePath.Replace('\\', '/').Trim().Trim('/');
 }
 
-/// <summary>差异视图的一行：前缀由 Kind 决定，颜色由视图的 class 决定。</summary>
-public sealed class DiffLineViewModel(DiffLine line)
+/// <summary>
+/// 差异视图的一行。三种来源：文件内容的 <c>+/−/空格</c> 行、块头（<c>@@ … @@</c>）、提示行
+/// （"该块过大，只显示了一部分"）。后两种不是文件内容，<see cref="IsNote"/> 让视图能把它们画淡。
+/// </summary>
+public sealed class DiffLineViewModel
 {
-    public string Marker { get; } = line.Kind switch
+    public DiffLineViewModel(DiffLine line)
     {
-        DiffKind.Added => "+",
-        DiffKind.Removed => "−",
-        _ => " ",
-    };
+        Marker = line.Kind switch
+        {
+            DiffKind.Added => "+",
+            DiffKind.Removed => "−",
+            _ => " ",
+        };
+        Text = line.Text;
+        IsAdded = line.Kind == DiffKind.Added;
+        IsRemoved = line.Kind == DiffKind.Removed;
+    }
 
-    public string Text { get; } = line.Text;
-    public bool IsAdded { get; } = line.Kind == DiffKind.Added;
-    public bool IsRemoved { get; } = line.Kind == DiffKind.Removed;
+    private DiffLineViewModel(string marker, string text)
+    {
+        Marker = marker;
+        Text = text;
+        IsNote = true;
+    }
+
+    /// <summary>块头或说明。<c>@</c> 前缀不会和任何文件内容行的标记冲突（正文只有空格/+/−）。</summary>
+    public static DiffLineViewModel Note(string text) => new("@", text);
+
+    public string Marker { get; }
+    public string Text { get; }
+    public bool IsAdded { get; }
+    public bool IsRemoved { get; }
+    public bool IsNote { get; }
 }
 
 /// <summary>设置页的分类项。</summary>

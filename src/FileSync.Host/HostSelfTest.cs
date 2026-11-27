@@ -1093,6 +1093,15 @@ internal static class HostSelfTest
                 return compare.Local == "hello" && compare.Version is null && compare.Message is not null;
             });
 
+            // 分段对比与整份对比共用同一条"找版本"的路：没有快照就必须说"没有"，
+            // 而不是返回一个 "0 处改动" 让用户以为文件没被改过。
+            await CheckAsync("文件：分段对比无历史版本时如实说明（不伪造 0 处改动）", async () =>
+            {
+                var hunks = await live.CompareHunksAsync(
+                    new CompareHunksRequestDto("live", "a.txt"), CancellationToken.None);
+                return hunks is { TotalHunks: 0, TooLarge: false, Message: not null } && hunks.Hunks.Length == 0;
+            });
+
             // 远端浏览：未知设备必须 Ok=false + 原因（不是抛错、也不是伪造空目录成功）。
             await CheckAsync("远端：未知设备返回 Ok=false 且带原因", async () =>
             {

@@ -218,6 +218,12 @@ public sealed class DaemonData : IAsyncDisposable
     /// </summary>
     private int CompareSideBytes => Math.Min(PreviewMaxBytes, 240 * 1024);
 
+    /// <summary>
+    /// 分段对比单侧能读多大。32 MiB ≈ 40 万行日志；<see cref="DiffLimit.MaxLines"/>（20 万行）
+    /// 会先拦住，所以这个值只是"读盘之前"的第一道闸，不承担行数语义。
+    /// </summary>
+    private const int DiffMaxSideBytes = 32 * 1024 * 1024;
+
     public async ValueTask<FileListResultDto> FilesAsync(string id, CancellationToken ct)
     {
         var folder = FindFolder(id);
@@ -376,6 +382,93 @@ public sealed class DaemonData : IAsyncDisposable
             local.Truncated || old.Truncated,
             old.Message);
     }
+
+    /// <summary>
+    /// 分段对比：服务端算行级差异，只把"改动块"按字节预算分页交给界面。
+    /// <para>
+    /// 旧 <see cref="CompareFileAsync"/> 把两侧全文塞进同一个 1 MiB 帧，所以每侧只能读 240 KiB，
+    /// 超过就退化成"只比较了开头一部分"——**两个中等大小的文件根本没法比**。差异在服务端算，
+    /// 线上跑的每次只是"这一段改动"，传输量与文件大小脱钩。（算法见 <see cref="BlockDiff"/>。）
+    /// </para>
+    /// <para>
+    /// 零状态：每次请求重新读两侧文件、重算差异。翻 20 页就重算 20 次（3 万行约几十毫秒），
+    /// 换来的是不需要会话、不需要失效、不需要清理 —— 与预览分页同一个取舍。
+    /// </para>
+    /// </summary>
+    public async ValueTask<FileHunksDto> CompareHunksAsync(CompareHunksRequestDto request, CancellationToken ct)
+    {
+        var folder = FindFolder(request.FolderId);
+        var rel = (request.RelativePath ?? string.Empty).Replace('\\', '/');
+        if (PathGuard.Check(rel) != PathCheck.Ok)
+        {
+            throw new IpcFaultException("FS-4004", "相对路径不合法");
+        }
+
+        var current = await ReadTextAsync(PathGuard.Join(folder.Path, rel), DiffMaxSideBytes, ct)
+            .ConfigureAwait(false);
+        if (current.Message is not null || current.Binary || current.Truncated)
+        {
+            return TooLargeHunks(rel, current.Message
+                ?? (current.Binary ? "二进制文件不做文本比较"
+                    : $"文件超过 {DiffMaxSideBytes / (1024 * 1024)} MiB，暂不比较"));
+        }
+
+        var versions = await new Versioner(folder.Path)
+            .ListAsync(folder.Id, rel, ct)
+            .ConfigureAwait(false);
+        if (versions.Count == 0)
+        {
+            return new FileHunksDto(rel, null, 0, 0, 0, 0, 0, [], false, false,
+                "没有历史版本（文件还没被同步覆盖过），暂无可比较的另一侧");
+        }
+
+        var latest = versions[0];
+        var old = await ReadTextAsync(latest.FullPath, DiffMaxSideBytes, ct).ConfigureAwait(false);
+        if (old.Message is not null || old.Binary || old.Truncated || old.Text is null)
+        {
+            return TooLargeHunks(rel, old.Message
+                ?? (old.Binary ? "历史版本是二进制文件，不做文本比较" : "历史版本超过比较上限"));
+        }
+
+        var oldLines = BlockDiff.SplitLines(old.Text);
+        var newLines = BlockDiff.SplitLines(current.Text!);
+        var diff = BlockDiff.Compute(oldLines, newLines, DiffLimit.Default);
+        if (diff is null)
+        {
+            // 行数超界：报的是**行数**不是字节数，因为算法按行工作，上限就该说行。
+            return TooLargeHunks(rel,
+                $"行数超过比较上限（{DiffLimit.Default.MaxLines:N0} 行）：当前 {newLines.Length:N0} 行、历史 {oldLines.Length:N0} 行");
+        }
+
+        var changed = DiffPager.Changed(diff.Blocks);
+        var total = changed.Count;
+        var from = Math.Clamp(request.From, 0, total);
+        var page = DiffPager.Page(
+            oldLines,
+            newLines,
+            changed,
+            from,
+            request.Count > 0 ? request.Count : int.MaxValue,
+            Math.Max(4 * 1024, PreviewMaxBytes));
+
+        return new FileHunksDto(
+            rel,
+            latest.CreatedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"),
+            oldLines.Length,
+            newLines.Length,
+            diff.ChangedLines,
+            total,
+            page.Next,
+            page.Hunks.ToArray(),
+            diff.GaveUp,
+            false,
+            diff.GaveUp
+                ? "部分区域改动过于零碎，已按整段替换呈现（这不是最小差异，但没漏改）"
+                : null);
+    }
+
+    private static FileHunksDto TooLargeHunks(string rel, string message) =>
+        new(rel, null, 0, 0, 0, 0, 0, [], false, true, message);
 
     private async ValueTask<FilePreviewDto> ReadPreviewAsync(
         FolderSection folder,

@@ -182,6 +182,23 @@ public sealed class SyncClient : IAsyncDisposable
             IpcJsonContext.Relaxed.FileCompareDto,
             ct);
 
+    /// <summary>
+    /// 服务端算差异、按改动块分页返回。<paramref name="from"/> 是改动块序号（0 基），
+    /// 上一次响应的 <c>Next</c> 直接传回来即可续取。
+    /// </summary>
+    public Task<FileHunksDto> CompareHunksAsync(
+        string folderId,
+        string relativePath,
+        int from,
+        CancellationToken ct) =>
+        _ipc.RequestAsync(
+            IpcProtocol.Methods.FilesCompareHunks,
+            Param(
+                new CompareHunksRequestDto(folderId, relativePath, from),
+                IpcJsonContext.Relaxed.CompareHunksRequestDto),
+            IpcJsonContext.Relaxed.FileHunksDto,
+            ct);
+
     /// <summary>远端设备的目录树（对端 --serve 暴露的那一份索引）。</summary>
     public Task<RemoteTreeDto> GetRemoteTreeAsync(string deviceId, CancellationToken ct) =>
         _ipc.RequestAsync(

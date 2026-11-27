@@ -72,6 +72,18 @@ public sealed class FilesViewModel : PageViewModel
     private bool _isDiffVisible;
     private string _diffHeader = string.Empty;
     private string _diffMessage = string.Empty;
+
+    /// <summary>
+    /// 差异代次。与预览同理：换文件/关面板都要自增，否则在途的那一页会写进新面板。
+    /// </summary>
+    private int _diffGeneration;
+
+    /// <summary>续取时的定位依据：面板打开时的文件夹与路径，而不是"当前选中项"。</summary>
+    private string? _diffFolderId;
+    private string _diffPath = string.Empty;
+    private int _diffTotal;
+    private int _diffNext;
+    private bool _canLoadMoreDiff;
     private string _failureSummary = "该文件夹没有失败项";
     private string _detailStats = string.Empty;
     private string _shareText = string.Empty;
@@ -118,10 +130,15 @@ public sealed class FilesViewModel : PageViewModel
         JumpToStartCommand = new AsyncRelayCommand(
             () => LocateAsync(0, 0, string.Empty),
             () => CanLocate);
+        // 先建「继续加载」再建关闭：关闭的 lambda 要引用它，反过来编译器会说它可能为 null。
+        LoadMoreDiffCommand = new AsyncRelayCommand(LoadMoreDiffAsync, () => CanLoadMoreDiff);
         CloseDiffCommand = new RelayCommand(() =>
         {
+            _diffGeneration++;   // 作废在途的那一页，否则它会往"已关闭"的面板里塞行
             IsDiffVisible = false;
             DiffLines.Clear();
+            CanLoadMoreDiff = false;
+            LoadMoreDiffCommand.RaiseCanExecuteChanged();
         });
     }
 
@@ -151,6 +168,9 @@ public sealed class FilesViewModel : PageViewModel
     /// <summary>取下一页（只在 daemon 支持分页、且本页还没到总量上限时可执行）。</summary>
     public AsyncRelayCommand LoadMoreCommand { get; }
 
+    /// <summary>取下一批改动块（服务端算差异时才有；老 daemon 走整份对比，不显示按钮）。</summary>
+    public AsyncRelayCommand LoadMoreDiffCommand { get; }
+
     /// <summary>跳到指定行 / 文件末尾 / 回到开头。老 daemon 没有定位能力时整组隐藏。</summary>
     public AsyncRelayCommand JumpToLineCommand { get; }
     public AsyncRelayCommand JumpToEndCommand { get; }
@@ -168,6 +188,9 @@ public sealed class FilesViewModel : PageViewModel
 
     /// <summary>还有下一页（视图据此显示「继续加载」）。</summary>
     public bool CanLoadMore { get => _canLoadMore; private set => SetProperty(ref _canLoadMore, value); }
+
+    /// <summary>还有没显示的改动块（视图据此显示差异面板里的「继续加载」）。</summary>
+    public bool CanLoadMoreDiff { get => _canLoadMoreDiff; private set => SetProperty(ref _canLoadMoreDiff, value); }
 
     /// <summary>daemon 支持按行定位、且当前是本地文件时才显示定位工具条。</summary>
     public bool CanLocate { get => _canLocate; private set => SetProperty(ref _canLocate, value); }
@@ -1226,39 +1249,186 @@ public sealed class FilesViewModel : PageViewModel
             return;
         }
 
+        var generation = ++_diffGeneration;
+        _diffFolderId = location.Id;
+        _diffPath = node.RelativePath;
+        _diffTotal = 0;
+        _diffNext = 0;
+        CanLoadMoreDiff = false;
+        LoadMoreDiffCommand.RaiseCanExecuteChanged();
+
         DiffHeader = node.RelativePath;
         DiffMessage = "正在读取历史版本…";
         DiffLines.Clear();
         IsDiffVisible = true;
 
+        await RunDiffAsync(generation, 0).ConfigureAwait(true);
+    }
+
+    /// <summary>
+    /// 差异的唯一错误处理入口。<see cref="CompareAsync"/>（首屏）与 <see cref="LoadMoreDiffAsync"/>（续取）
+    /// 走同一条路：两条路各自 try 一次，等于把"失败时该恢复哪些状态"写两遍，迟早只改一处。
+    /// </summary>
+    private async Task RunDiffAsync(int generation, int from)
+    {
         try
         {
-            var compare = await Client.CompareFileAsync(location.Id, node.RelativePath, CancellationToken.None)
-                .ConfigureAwait(true);
-            if (compare.Local is null || compare.Version is null)
+            // 老 daemon 只能"两侧各给一段文本"（每侧 240 KiB），它给不出改动块，
+            // 也就不该显示「继续加载」—— 按钮点了只会重复同一份前缀。
+            if (Array.IndexOf(Client.Caps, IpcProtocol.Caps.FilesCompareHunks) < 0)
             {
-                DiffMessage = compare.Message ?? "没有可比较的另一侧";
+                await CompareWholeAsync(generation).ConfigureAwait(true);
                 return;
             }
 
-            var lines = LineDiff.Compute(compare.Version, compare.Local);
-            if (lines is null)
-            {
-                DiffMessage = $"文件超过 {LineDiff.MaxLines} 行，暂不比较";
-                return;
-            }
-
-            foreach (var line in lines)
-            {
-                DiffLines.Add(new DiffLineViewModel(line));
-            }
-
-            DiffHeader = $"{node.RelativePath} · 历史版本 {compare.VersionLabel}";
-            DiffMessage = compare.Truncated ? "内容较大，只比较了开头一部分（上限可在配置 preview.maxBytes 调整）" : $"共 {lines.Count} 行";
+            await LoadHunksAsync(generation, from).ConfigureAwait(true);
         }
         catch (Exception ex)
         {
+            if (generation != _diffGeneration)
+            {
+                return;
+            }
+
             DiffMessage = $"比较失败：{ex.Message}";
+            CanLoadMoreDiff = false;
+            LoadMoreDiffCommand.RaiseCanExecuteChanged();
         }
     }
+
+    /// <summary>
+    /// 老 daemon 的整份对比：两侧文本都回来之后在本地算 LCS（上限每侧 240 KiB、各 1000 行）。
+    /// 这条路径已经"看不了大文件"，保留它只是因为新 daemon 还没升级到对端时没有别的选择。
+    /// </summary>
+    private async Task CompareWholeAsync(int generation)
+    {
+        var compare = await Client.CompareFileAsync(_diffFolderId!, _diffPath, CancellationToken.None)
+            .ConfigureAwait(true);
+        if (generation != _diffGeneration)
+        {
+            return;
+        }
+
+        if (compare.Local is null || compare.Version is null)
+        {
+            DiffMessage = compare.Message ?? "没有可比较的另一侧";
+            return;
+        }
+
+        var lines = LineDiff.Compute(compare.Version, compare.Local);
+        if (lines is null)
+        {
+            DiffMessage = $"文件超过 {LineDiff.MaxLines} 行，暂不比较（升级对端后可比）";
+            return;
+        }
+
+        foreach (var line in lines)
+        {
+            DiffLines.Add(new DiffLineViewModel(line));
+        }
+
+        DiffHeader = $"{_diffPath} · 历史版本 {compare.VersionLabel}";
+        DiffMessage = compare.Truncated
+            ? "内容较大，只比较了开头一部分（该对端不支持分段对比，上限每侧 240 KiB）"
+            : $"共 {lines.Count} 行";
+    }
+
+    private async Task LoadMoreDiffAsync()
+    {
+        if (!CanLoadMoreDiff)
+        {
+            return;
+        }
+
+        // 先关掉按钮再发请求：连点两下会取两页同一批改动，界面上就是每处改动出现两遍。
+        CanLoadMoreDiff = false;
+        LoadMoreDiffCommand.RaiseCanExecuteChanged();
+        await RunDiffAsync(_diffGeneration, _diffNext).ConfigureAwait(true);
+    }
+
+    private async Task LoadHunksAsync(int generation, int from)
+    {
+        if (_diffFolderId is null)
+        {
+            return;
+        }
+
+        var page = await Client
+            .CompareHunksAsync(_diffFolderId, _diffPath, from, CancellationToken.None)
+            .ConfigureAwait(true);
+
+        if (generation != _diffGeneration)
+        {
+            return;
+        }
+
+        if (page.TooLarge || (page.TotalHunks == 0 && page.Message is not null))
+        {
+            DiffMessage = page.Message ?? "暂不比较";
+            return;
+        }
+
+        foreach (var hunk in page.Hunks)
+        {
+            AppendHunk(hunk);
+        }
+
+        _diffTotal = page.TotalHunks;
+        _diffNext = page.Next;
+        CanLoadMoreDiff = _diffNext < _diffTotal;
+
+        DiffHeader = page.VersionLabel is { Length: > 0 }
+            ? $"{_diffPath} · 历史版本 {page.VersionLabel}"
+            : _diffPath;
+
+        var summary = page.TotalHunks == 0
+            ? "两侧内容相同"
+            : $"共 {page.TotalHunks} 处改动 / {page.ChangedLines} 行（旧 {page.OldLines:N0} 行 · 新 {page.NewLines:N0} 行）";
+        if (CanLoadMoreDiff)
+        {
+            summary += $"，已显示 {_diffNext} 处";
+        }
+
+        if (page.GaveUp)
+        {
+            summary += "；部分区域按整段替换呈现";
+        }
+
+        DiffMessage = summary;
+        LoadMoreDiffCommand.RaiseCanExecuteChanged();
+    }
+
+    /// <summary>
+    /// 把一处改动渲染成"块头 + 旧侧行 + 新侧行"。
+    /// 块头把行号说清楚是必要的：不显示未改动的行之后，读者唯一的定位依据就是它。
+    /// </summary>
+    private void AppendHunk(DiffHunkDto hunk)
+    {
+        var head = hunk.OldCount == 0
+            ? $"@@ 在第 {hunk.OldLine} 行前新增 {hunk.NewCount} 行 @@"
+            : hunk.NewCount == 0
+                ? $"@@ 删除第 {hunk.OldLine}–{hunk.OldLine + hunk.OldCount - 1} 行（共 {hunk.OldCount} 行）@@"
+                : hunk.OldCount == hunk.NewCount
+                    ? $"@@ 第 {hunk.OldLine} 行起改写 {hunk.OldCount} 行 @@"
+                    : $"@@ 第 {hunk.OldLine} 行起 {hunk.OldCount} 行 → 第 {hunk.NewLine} 行起 {hunk.NewCount} 行 @@";
+        DiffLines.Add(DiffLineViewModel.Note(head));
+
+        foreach (var line in SplitPart(hunk.OldText, hunk.OldCount))
+        {
+            DiffLines.Add(new DiffLineViewModel(new DiffLine(DiffKind.Removed, line)));
+        }
+
+        foreach (var line in SplitPart(hunk.NewText, hunk.NewCount))
+        {
+            DiffLines.Add(new DiffLineViewModel(new DiffLine(DiffKind.Added, line)));
+        }
+
+        if (hunk.Clipped)
+        {
+            DiffLines.Add(DiffLineViewModel.Note("…（该块过大，只显示了一部分；完整内容请看「预览」）"));
+        }
+    }
+
+    private static string[] SplitPart(string text, int count) =>
+        count <= 0 ? [] : text.Split('\n');
 }

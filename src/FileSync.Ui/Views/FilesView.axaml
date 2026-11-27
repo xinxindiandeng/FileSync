@@ -161,13 +161,17 @@
 
                 <!-- ② 差异 -->
                 <Grid RowDefinitions="Auto,*" IsVisible="{Binding IsDiffVisible}">
-                    <Grid ColumnDefinitions="*,Auto">
+                    <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
                         <StackPanel Spacing="4">
                             <TextBlock Text="{Binding DiffHeader}" FontWeight="SemiBold"
                                        TextTrimming="CharacterEllipsis" />
                             <TextBlock Text="{Binding DiffMessage}" Classes="muted" TextWrapping="Wrap" />
                         </StackPanel>
-                        <Button Grid.Column="1" Content="关闭差异" Classes="ghost" VerticalAlignment="Top"
+                        <!-- 只在服务端算差异、且还有没显示的改动块时出现（老 daemon 没有"块"这个概念） -->
+                        <Button Grid.Column="1" Content="继续加载" Classes="ghost" VerticalAlignment="Top"
+                                Command="{Binding LoadMoreDiffCommand}"
+                                IsVisible="{Binding CanLoadMoreDiff}" />
+                        <Button Grid.Column="2" Content="关闭差异" Classes="ghost" VerticalAlignment="Top"
                                 Command="{Binding CloseDiffCommand}" />
                     </Grid>
                     <Border Grid.Row="1" Margin="0,8,0,0" Background="{DynamicResource SurfaceAltBrush}"

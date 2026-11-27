@@ -303,6 +303,54 @@ public sealed record FileCompareDto(
     string? Message);
 
 /// <summary>
+/// 分段对比请求。<c>From</c> 是改动块序号（0 基，**只数改动块**，不数相同的块 ——
+/// 界面的「下一处」按钮走一步就是一个改动）；<c>Count = 0</c> 表示"由服务端按字节预算决定"。
+/// </summary>
+public sealed record CompareHunksRequestDto(
+    string FolderId,
+    string RelativePath,
+    int From = 0,
+    int Count = 0);
+
+/// <summary>
+/// 一处改动。行号 **1 基**（与界面显示一致，0 基在这里只会在某处漏加 1），
+/// 两侧文本是该块内完整的行（用 <c>\n</c> 连接、不带尾随换行）。
+/// <para>
+/// <c>OldCount = 0</c> 是纯新增、<c>NewCount = 0</c> 是纯删除 —— 界面按这个画"只加"或"只删"，
+/// 不能把 0 当成"没数据"。
+/// </para>
+/// </summary>
+public sealed record DiffHunkDto(
+    int OldLine,
+    int OldCount,
+    int NewLine,
+    int NewCount,
+    string OldText,
+    string NewText,
+    bool Clipped);
+
+/// <summary>
+/// 分段对比结果。<c>Next</c> 是下一次请求该传的 <c>from</c>，等于 <c>TotalHunks</c> 表示到底。
+/// <para><c>GaveUp</c> 与 <c>TooLarge</c> 是两件事：</para>
+/// <list type="bullet">
+/// <item><c>GaveUp</c>：算出来了，但某段太碎/太深被整体标成"换了"，**不是最小差异**；</item>
+/// <item><c>TooLarge</c>：根本没算（文件或行数超硬上界），<c>Hunks</c> 为空。</item>
+/// </list>
+/// </summary>
+public sealed record FileHunksDto(
+    string RelativePath,
+    string? VersionLabel,
+    int OldLines,
+    int NewLines,
+    int ChangedLines,
+    int TotalHunks,
+    int Next,
+    DiffHunkDto[] Hunks,
+    bool GaveUp,
+    bool TooLarge,
+    string? Message);
+
+/// <summary>
 /// 设置补丁。只有非 null 字段会被应用，避免"整对象覆盖"带来的竞态。
 /// </summary>
 public sealed record SettingsPatchDto(

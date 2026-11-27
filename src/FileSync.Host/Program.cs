@@ -64,6 +64,29 @@ try
         return await IndexerCommand.ScanAllAsync(configPath, ArgValue(args, "--db"), json, CancellationToken.None);
     }
 
+    // 分段对比探针（离线命令，只读）：算两份真实文件的行级差异，逐页翻完并校验。
+    //   fsyncd --diff-probe <旧文件> --new <新文件> [--max-bytes N] [--json]
+    // 校验三件事：所有改动块一个不多一个不少、每块文本逐行等于源文件、每页序列化后仍在一帧内。
+    var diffOld = ArgValue(args, "--diff-probe");
+    if (diffOld is not null)
+    {
+        var diffNew = ArgValue(args, "--new");
+        if (diffNew is null)
+        {
+            ConsoleOut.Error("--diff-probe 需要同时给 --new <新文件>");
+            return 2;
+        }
+
+        return await DiffProbe.RunAsync(
+            diffOld,
+            diffNew,
+            int.TryParse(ArgValue(args, "--max-bytes"), out var diffMax)
+                ? diffMax
+                : PreviewSection.DefaultBytes,
+            json,
+            CancellationToken.None);
+    }
+
     if (args.Contains("--folders"))
     {
         return await IndexerCommand.ListFoldersAsync(configPath, ArgValue(args, "--db"), json, CancellationToken.None);

@@ -36,6 +36,13 @@ public static class IpcProtocol
         public const string FilesPreviewPage = "files.preview.page";
         public const string FilesPreviewSeek = "files.preview.seek";
         public const string FilesCompare = "files.compare";
+
+        /// <summary>
+        /// 分段对比：服务端自己算行级差异，按"改动块"分页给界面。
+        /// 与 <see cref="FilesCompare"/> 并存而不是替换 —— 老界面还在用整份两侧文本，
+        /// 那个方法本身没有错，只是"两个 240 KiB 以上的文件就没法比"。
+        /// </summary>
+        public const string FilesCompareHunks = "files.compare.hunks";
         public const string FilesRemoteList = "files.remote.list";
         public const string FilesRemotePreview = "files.remote.preview";
         public const string SyncPlan = "sync.plan";
@@ -82,6 +89,12 @@ public static class IpcProtocol
         /// 缺这一位就整体不显示，而不是显示一个点了没反应的按钮。
         /// </summary>
         public const string FilesPreviewLocate = "files.preview.locate";
+
+        /// <summary>
+        /// 服务端算差异（<c>files.compare.hunks</c>）。缺这一位说明对端只支持整份两侧文本，
+        /// 界面退回旧路径并如实标注"超过上限只比开头一部分"。
+        /// </summary>
+        public const string FilesCompareHunks = "files.compare.hunks";
         public const string FilesRemote = "files.remote";
         public const string SyncPlan = "sync.plan";
         public const string ConflictsResolve = "conflicts.resolve";
@@ -100,6 +113,7 @@ public static class IpcProtocol
         Caps.FilesRead,
         Caps.FilesPreviewPage,
         Caps.FilesPreviewLocate,
+        Caps.FilesCompareHunks,
         Caps.FilesRemote,
         Caps.SyncPlan,
         Caps.ConflictsResolve,
