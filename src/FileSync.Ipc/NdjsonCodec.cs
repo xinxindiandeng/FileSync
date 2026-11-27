@@ -96,7 +96,7 @@ public static class NdjsonCodec
 
     /// <summary>把一个信封序列化成 UTF-8 字节（不含换行）。</summary>
     public static byte[] Serialize(Envelope envelope) =>
-        JsonSerializer.SerializeToUtf8Bytes(envelope, IpcJsonContext.Default.Envelope);
+        JsonSerializer.SerializeToUtf8Bytes(envelope, IpcJsonContext.Relaxed.Envelope);
 
     /// <summary>
     /// 解析一行。坏行返回 false 但不抛，调用方可以把这一行丢掉继续读下一行。
@@ -105,7 +105,7 @@ public static class NdjsonCodec
     {
         try
         {
-            envelope = JsonSerializer.Deserialize(line, IpcJsonContext.Default.Envelope);
+            envelope = JsonSerializer.Deserialize(line, IpcJsonContext.Relaxed.Envelope);
             return envelope is not null;
         }
         catch (JsonException)
@@ -126,6 +126,15 @@ public static class NdjsonCodec
         CancellationToken ct)
     {
         var bytes = Serialize(envelope);
+
+        // 写侧与读侧同一条 1 MiB 红线：读侧拒收是防内存，写侧拒收是不让装不下的帧流到对端
+        // —— 对端读到一半抛 FrameTooLarge 会把整条连接当成坏连接断开。
+        // 超限的典型来源是大文件的预览/比较响应；调用方（IpcServer）会把它降级成一条错误响应。
+        if (bytes.Length > IpcProtocol.MaxFrameBytes)
+        {
+            throw new IpcFrameTooLargeException(IpcProtocol.MaxFrameBytes);
+        }
+
         await gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {

@@ -260,7 +260,7 @@ public sealed class IpcClient : IAsyncDisposable
                 Method = IpcProtocol.Methods.Hello,
                 Params = NdjsonCodec.ToElement(
                     new HelloRequestDto([IpcProtocol.Version], "ui/1.0.0"),
-                    IpcJsonContext.Default.HelloRequestDto),
+                    IpcJsonContext.Relaxed.HelloRequestDto),
             },
             _writeGate,
             ct).ConfigureAwait(false);
@@ -284,7 +284,7 @@ public sealed class IpcClient : IAsyncDisposable
             throw new IOException(response.Error?.Message ?? "握手失败");
         }
 
-        var hello = NdjsonCodec.FromElement(response.Result.Value, IpcJsonContext.Default.HelloResultDto)
+        var hello = NdjsonCodec.FromElement(response.Result.Value, IpcJsonContext.Relaxed.HelloResultDto)
                     ?? throw new IOException("握手结果无法解析");
 
         var negotiated = IpcVersion.Negotiate([IpcProtocol.Version], [hello.V]);

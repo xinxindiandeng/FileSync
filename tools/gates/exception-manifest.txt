@@ -10,9 +10,9 @@ src/FileSync.Host/DaemonData.cs	15
 src/FileSync.Host/DiagnosticsBundle.cs	7
 src/FileSync.Host/FailureCommands.cs	2
 src/FileSync.Host/FileLogSink.cs	3
-src/FileSync.Host/HostSelfTest.cs	15
+src/FileSync.Host/HostSelfTest.cs	17
 src/FileSync.Host/IndexerCommand.cs	5
-src/FileSync.Host/IpcServer.cs	16
+src/FileSync.Host/IpcServer.cs	18
 src/FileSync.Host/PeerCommand.cs	15
 src/FileSync.Host/RemoteBrowser.cs	3
 src/FileSync.Host/Program.cs	9

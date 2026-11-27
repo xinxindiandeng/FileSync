@@ -109,56 +109,56 @@ public sealed class SyncClient : IAsyncDisposable
     public Task<PageDto<FailureDto>> GetFailuresAsync(string folderId, CancellationToken ct) =>
         _ipc.RequestAsync(
             IpcProtocol.Methods.FoldersFailures,
-            Param(new FolderRefDto(folderId), IpcJsonContext.Default.FolderRefDto),
-            IpcJsonContext.Default.PageDtoFailureDto,
+            Param(new FolderRefDto(folderId), IpcJsonContext.Relaxed.FolderRefDto),
+            IpcJsonContext.Relaxed.PageDtoFailureDto,
             ct);
 
     /// <summary>文件夹详情头部统计。</summary>
     public Task<FolderDetailDto> GetFolderAsync(string folderId, CancellationToken ct) =>
         _ipc.RequestAsync(
             IpcProtocol.Methods.FoldersGet,
-            Param(new FolderRefDto(folderId), IpcJsonContext.Default.FolderRefDto),
-            IpcJsonContext.Default.FolderDetailDto,
+            Param(new FolderRefDto(folderId), IpcJsonContext.Relaxed.FolderRefDto),
+            IpcJsonContext.Relaxed.FolderDetailDto,
             ct);
 
     /// <summary>列出文件夹下的文件（服务端递归，最多 500 行）。</summary>
     public Task<FileListResultDto> GetFilesAsync(string folderId, CancellationToken ct) =>
         _ipc.RequestAsync(
             IpcProtocol.Methods.FilesList,
-            Param(new FolderRefDto(folderId), IpcJsonContext.Default.FolderRefDto),
-            IpcJsonContext.Default.FileListResultDto,
+            Param(new FolderRefDto(folderId), IpcJsonContext.Relaxed.FolderRefDto),
+            IpcJsonContext.Relaxed.FileListResultDto,
             ct);
 
-    /// <summary>文本预览（服务端 256 KB 上限；二进制返回 Binary=true，不带文本）。</summary>
+    /// <summary>文本预览（服务端上限 = 配置 preview.maxBytes，默认 256 KiB；二进制返回 Binary=true，不带文本）。</summary>
     public Task<FilePreviewDto> PreviewFileAsync(string folderId, string relativePath, CancellationToken ct) =>
         _ipc.RequestAsync(
             IpcProtocol.Methods.FilesPreview,
-            Param(new FileReadDto(folderId, relativePath), IpcJsonContext.Default.FileReadDto),
-            IpcJsonContext.Default.FilePreviewDto,
+            Param(new FileReadDto(folderId, relativePath), IpcJsonContext.Relaxed.FileReadDto),
+            IpcJsonContext.Relaxed.FilePreviewDto,
             ct);
 
     /// <summary>与最近一份历史版本比较。</summary>
     public Task<FileCompareDto> CompareFileAsync(string folderId, string relativePath, CancellationToken ct) =>
         _ipc.RequestAsync(
             IpcProtocol.Methods.FilesCompare,
-            Param(new FileReadDto(folderId, relativePath), IpcJsonContext.Default.FileReadDto),
-            IpcJsonContext.Default.FileCompareDto,
+            Param(new FileReadDto(folderId, relativePath), IpcJsonContext.Relaxed.FileReadDto),
+            IpcJsonContext.Relaxed.FileCompareDto,
             ct);
 
     /// <summary>远端设备的目录树（对端 --serve 暴露的那一份索引）。</summary>
     public Task<RemoteTreeDto> GetRemoteTreeAsync(string deviceId, CancellationToken ct) =>
         _ipc.RequestAsync(
             IpcProtocol.Methods.FilesRemoteList,
-            Param(new RemoteDeviceRefDto(deviceId), IpcJsonContext.Default.RemoteDeviceRefDto),
-            IpcJsonContext.Default.RemoteTreeDto,
+            Param(new RemoteDeviceRefDto(deviceId), IpcJsonContext.Relaxed.RemoteDeviceRefDto),
+            IpcJsonContext.Relaxed.RemoteTreeDto,
             ct);
 
     /// <summary>远端文本预览（只读；不做历史版本比较）。</summary>
     public Task<FilePreviewDto> PreviewRemoteFileAsync(string deviceId, string relativePath, CancellationToken ct) =>
         _ipc.RequestAsync(
             IpcProtocol.Methods.FilesRemotePreview,
-            Param(new RemoteReadDto(deviceId, relativePath), IpcJsonContext.Default.RemoteReadDto),
-            IpcJsonContext.Default.FilePreviewDto,
+            Param(new RemoteReadDto(deviceId, relativePath), IpcJsonContext.Relaxed.RemoteReadDto),
+            IpcJsonContext.Relaxed.FilePreviewDto,
             ct);
 
     /// <summary>
@@ -168,8 +168,8 @@ public sealed class SyncClient : IAsyncDisposable
     public Task<SyncPlanDto> GetPlanAsync(string folderId, string? deviceId, CancellationToken ct) =>
         _ipc.RequestAsync(
             IpcProtocol.Methods.SyncPlan,
-            Param(new PlanRequestDto(folderId, deviceId), IpcJsonContext.Default.PlanRequestDto),
-            IpcJsonContext.Default.SyncPlanDto,
+            Param(new PlanRequestDto(folderId, deviceId), IpcJsonContext.Relaxed.PlanRequestDto),
+            IpcJsonContext.Relaxed.SyncPlanDto,
             ct);
 
     /// <summary>设置权威模式（主从）：peer / primary / mirror / backup。</summary>
@@ -180,8 +180,8 @@ public sealed class SyncClient : IAsyncDisposable
         CancellationToken ct) =>
         _ipc.RequestAsync(
             IpcProtocol.Methods.FoldersSetAuthority,
-            Param(new AuthoritySetDto(folderId, mode, primary), IpcJsonContext.Default.AuthoritySetDto),
-            IpcJsonContext.Default.CommandResultDto,
+            Param(new AuthoritySetDto(folderId, mode, primary), IpcJsonContext.Relaxed.AuthoritySetDto),
+            IpcJsonContext.Relaxed.CommandResultDto,
             ct);
 
     /// <summary>设置共享策略（谁能看见这个目录）：none / read + 设备白名单。</summary>
@@ -192,16 +192,16 @@ public sealed class SyncClient : IAsyncDisposable
         CancellationToken ct) =>
         _ipc.RequestAsync(
             IpcProtocol.Methods.FoldersSetShare,
-            Param(new ShareSetDto(folderId, access, with), IpcJsonContext.Default.ShareSetDto),
-            IpcJsonContext.Default.CommandResultDto,
+            Param(new ShareSetDto(folderId, access, with), IpcJsonContext.Relaxed.ShareSetDto),
+            IpcJsonContext.Relaxed.CommandResultDto,
             ct);
 
     /// <summary>查询活动事件。</summary>
     public Task<PageDto<EventDto>> QueryEventsAsync(string? level, string? folderId, CancellationToken ct) =>
         _ipc.RequestAsync(
             IpcProtocol.Methods.EventsQuery,
-            Param(new EventQueryDto(null, level, folderId, 200), IpcJsonContext.Default.EventQueryDto),
-            IpcJsonContext.Default.PageDtoEventDto,
+            Param(new EventQueryDto(null, level, folderId, 200), IpcJsonContext.Relaxed.EventQueryDto),
+            IpcJsonContext.Relaxed.PageDtoEventDto,
             ct);
 
     /// <summary>冲突裁决。必须带 ifUnchanged，防止对旧状态做决定。</summary>
@@ -212,8 +212,8 @@ public sealed class SyncClient : IAsyncDisposable
         CancellationToken ct) =>
         _ipc.RequestAsync(
             IpcProtocol.Methods.ConflictsResolve,
-            Param(new ConflictResolveDto(conflictId, keep, ifUnchanged), IpcJsonContext.Default.ConflictResolveDto),
-            IpcJsonContext.Default.CommandResultDto,
+            Param(new ConflictResolveDto(conflictId, keep, ifUnchanged), IpcJsonContext.Relaxed.ConflictResolveDto),
+            IpcJsonContext.Relaxed.CommandResultDto,
             ct);
 
     /// <summary>添加设备。</summary>
@@ -224,40 +224,40 @@ public sealed class SyncClient : IAsyncDisposable
         CancellationToken ct) =>
         _ipc.RequestAsync(
             IpcProtocol.Methods.PeersAdd,
-            Param(new PeerAddDto(deviceId, address, fingerprint), IpcJsonContext.Default.PeerAddDto),
-            IpcJsonContext.Default.CommandResultDto,
+            Param(new PeerAddDto(deviceId, address, fingerprint), IpcJsonContext.Relaxed.PeerAddDto),
+            IpcJsonContext.Relaxed.CommandResultDto,
             ct);
 
     /// <summary>移除设备。</summary>
     public Task<CommandResultDto> RemovePeerAsync(string deviceId, CancellationToken ct) =>
         _ipc.RequestAsync(
             IpcProtocol.Methods.PeersRemove,
-            Param(new PeerRemoveDto(deviceId), IpcJsonContext.Default.PeerRemoveDto),
-            IpcJsonContext.Default.CommandResultDto,
+            Param(new PeerRemoveDto(deviceId), IpcJsonContext.Relaxed.PeerRemoveDto),
+            IpcJsonContext.Relaxed.CommandResultDto,
             ct);
 
     /// <summary>添加同步文件夹（路径来自系统选择器或拖拽）。</summary>
     public Task<CommandResultDto> AddFolderAsync(string path, CancellationToken ct) =>
         _ipc.RequestAsync(
             IpcProtocol.Methods.FoldersAdd,
-            Param(new FolderAddDto(path), IpcJsonContext.Default.FolderAddDto),
-            IpcJsonContext.Default.CommandResultDto,
+            Param(new FolderAddDto(path), IpcJsonContext.Relaxed.FolderAddDto),
+            IpcJsonContext.Relaxed.CommandResultDto,
             ct);
 
     /// <summary>移除同步文件夹。磁盘文件由 daemon 保证不动。</summary>
     public Task<CommandResultDto> RemoveFolderAsync(string folderId, CancellationToken ct) =>
         _ipc.RequestAsync(
             IpcProtocol.Methods.FoldersRemove,
-            Param(new FolderRefDto(folderId), IpcJsonContext.Default.FolderRefDto),
-            IpcJsonContext.Default.CommandResultDto,
+            Param(new FolderRefDto(folderId), IpcJsonContext.Relaxed.FolderRefDto),
+            IpcJsonContext.Relaxed.CommandResultDto,
             ct);
 
     /// <summary>更新设置。返回是否需要重启服务。</summary>
     public Task<SettingsUpdateResultDto> UpdateSettingsAsync(SettingsPatchDto patch, CancellationToken ct) =>
         _ipc.RequestAsync(
             IpcProtocol.Methods.SettingsUpdate,
-            Param(patch, IpcJsonContext.Default.SettingsPatchDto),
-            IpcJsonContext.Default.SettingsUpdateResultDto,
+            Param(patch, IpcJsonContext.Relaxed.SettingsPatchDto),
+            IpcJsonContext.Relaxed.SettingsUpdateResultDto,
             ct);
 
     /// <summary>导出诊断包，返回落盘路径。</summary>
@@ -265,7 +265,7 @@ public sealed class SyncClient : IAsyncDisposable
         _ipc.RequestAsync(
             IpcProtocol.Methods.DiagnosticsBundle,
             null,
-            IpcJsonContext.Default.DiagnosticsResultDto,
+            IpcJsonContext.Relaxed.DiagnosticsResultDto,
             ct);
 
     /// <summary>请求 daemon 停止。托盘"停止服务"用，UI 本身继续活着。</summary>
@@ -273,7 +273,7 @@ public sealed class SyncClient : IAsyncDisposable
         _ipc.RequestAsync(
             IpcProtocol.Methods.DaemonShutdown,
             null,
-            IpcJsonContext.Default.CommandResultDto,
+            IpcJsonContext.Relaxed.CommandResultDto,
             ct);
 
     public async ValueTask DisposeAsync()
@@ -322,26 +322,26 @@ public sealed class SyncClient : IAsyncDisposable
         {
             await _ipc.RequestAsync(
                 IpcProtocol.Methods.Subscribe,
-                Param(new SubscribeDto(AllTopics, _store.Snapshot().LastSeq), IpcJsonContext.Default.SubscribeDto),
-                IpcJsonContext.Default.CommandResultDto,
+                Param(new SubscribeDto(AllTopics, _store.Snapshot().LastSeq), IpcJsonContext.Relaxed.SubscribeDto),
+                IpcJsonContext.Relaxed.CommandResultDto,
                 ct).ConfigureAwait(false);
 
             var status = await _ipc.RequestAsync(
-                IpcProtocol.Methods.StatusGet, null, IpcJsonContext.Default.StatusDto, ct).ConfigureAwait(false);
+                IpcProtocol.Methods.StatusGet, null, IpcJsonContext.Relaxed.StatusDto, ct).ConfigureAwait(false);
 
             var folders = await _ipc.RequestAsync(
-                IpcProtocol.Methods.FoldersList, null, IpcJsonContext.Default.FolderDtoArray, ct).ConfigureAwait(false);
+                IpcProtocol.Methods.FoldersList, null, IpcJsonContext.Relaxed.FolderDtoArray, ct).ConfigureAwait(false);
 
             var conflicts = await _ipc.RequestAsync(
-                IpcProtocol.Methods.ConflictsList, null, IpcJsonContext.Default.ConflictDtoArray, ct).ConfigureAwait(false);
+                IpcProtocol.Methods.ConflictsList, null, IpcJsonContext.Relaxed.ConflictDtoArray, ct).ConfigureAwait(false);
 
             var peers = await _ipc.RequestAsync(
-                IpcProtocol.Methods.PeersList, null, IpcJsonContext.Default.PeerDtoArray, ct).ConfigureAwait(false);
+                IpcProtocol.Methods.PeersList, null, IpcJsonContext.Relaxed.PeerDtoArray, ct).ConfigureAwait(false);
 
             var events = await QueryEventsAsync(null, null, ct).ConfigureAwait(false);
 
             var settings = await _ipc.RequestAsync(
-                IpcProtocol.Methods.SettingsGet, null, IpcJsonContext.Default.SettingsDto, ct).ConfigureAwait(false);
+                IpcProtocol.Methods.SettingsGet, null, IpcJsonContext.Relaxed.SettingsDto, ct).ConfigureAwait(false);
 
             _store.Resync(status, folders, conflicts, peers, events.Items, settings);
 
@@ -376,8 +376,8 @@ public sealed class SyncClient : IAsyncDisposable
     private async Task<CommandResultDto> CommandAsync(string method, string folderId, CancellationToken ct) =>
         await _ipc.RequestAsync(
             method,
-            Param(new FolderRefDto(folderId), IpcJsonContext.Default.FolderRefDto),
-            IpcJsonContext.Default.CommandResultDto,
+            Param(new FolderRefDto(folderId), IpcJsonContext.Relaxed.FolderRefDto),
+            IpcJsonContext.Relaxed.CommandResultDto,
             ct).ConfigureAwait(false);
 
     private static JsonElement? Param<T>(T value, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> info) =>

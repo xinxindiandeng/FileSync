@@ -64,6 +64,20 @@ internal static class HostSelfTest
     /// </summary>
     private static async Task<bool> LoadThrowsAsync(string path) => await LoadErrorAsync(path) is not null;
 
+    /// <summary>文本路径的"必须被判错"（<see cref="LoadThrowsAsync"/> 的 Parse 版）：预览上限等纯校验用。</summary>
+    private static bool ParseThrows(string text)
+    {
+        try
+        {
+            _ = ConfigLoader.Parse(text);
+            return false;
+        }
+        catch (ConfigException)
+        {
+            return true;
+        }
+    }
+
     /// <summary>
     /// 要求异常消息里出现指定片段：「抛了」不等于「因为对的原因抛」。
     /// 例：allowUnpaired 与白名单冲突的配置，也可能因为白名单里设备未配对而抛 ——
@@ -174,6 +188,17 @@ internal static class HostSelfTest
             }
         });
 
+        // preview.maxBytes 的三态：缺省、下限、上限。上界不是拍脑袋 —— 预览文本要装进
+        // 1 MiB 的 IPC 帧（换行密集的 ASCII 转义后翻倍），超过一半就注定装不下。
+        Check("配置：preview 缺省 = 256 KiB", () =>
+            ConfigLoader.Parse("""{"folders":[]}""").Preview.MaxBytes == PreviewSection.DefaultBytes);
+
+        Check("配置：preview.maxBytes 低于 4 KiB 判错", () =>
+            ParseThrows("""{"preview":{"maxBytes":1024},"folders":[]}"""));
+
+        Check("配置：preview.maxBytes 超过 512 KiB 判错（IPC 帧装不下）", () =>
+            ParseThrows("""{"preview":{"maxBytes":1048576},"folders":[]}"""));
+
         Check("索引收件箱：正常两批能收齐", () =>
         {
             var inbox = new IndexInbox();
@@ -207,7 +232,7 @@ internal static class HostSelfTest
         {
             var payload = NdjsonCodec.ToElement(
                 new CommandResultDto(true, "hello"),
-                IpcJsonContext.Default.CommandResultDto);
+                IpcJsonContext.Relaxed.CommandResultDto);
             var line = NdjsonCodec.Serialize(Envelope.Push(IpcProtocol.Events.Status, 7, payload));
             return NdjsonCodec.TryParse(line, out var parsed)
                    && parsed is not null
@@ -233,6 +258,42 @@ internal static class HostSelfTest
         }
 
         Check("帧：超限即拒绝", () => oversizedRejected);
+
+        // ───────── 线路编码与写侧帧守卫（preview.maxBytes 的两道前置约束）─────────
+        // 预览文本要作为 NDJSON 帧发给界面。默认 JSON 编码器把每个中文字符写成 \uXXXX
+        // （UTF-8 3 字节 → 6 字节），两个 256 KiB 中文文件的"比较"响应就会撞上 1 MiB
+        // 帧上限 —— 内容没超限，是编码翻倍把它顶爆的。线路统一走 Relaxed 编码。
+        const int cjkChars = 4_000;
+        var cjk = new string('中', cjkChars);
+        var cjkLine = NdjsonCodec.Serialize(Envelope.Push(
+            IpcProtocol.Events.Status, 1,
+            NdjsonCodec.ToElement(new CommandResultDto(true, cjk), IpcJsonContext.Relaxed.CommandResultDto)));
+
+        Check("编码：中文按 UTF-8 原样上线（不做 \\uXXXX 翻倍）", () =>
+            cjkLine.Length <= Encoding.UTF8.GetByteCount(cjk) * 3 / 2);
+
+        // 读侧早就有 1 MiB 上限，但写侧一直没有：超限帧会真的写出去，
+        // 对端读到一半抛 FrameTooLarge，把整条连接当成坏连接断开 ——
+        // 一次过大的预览/比较让所有页面一起失联。写侧必须在出门前拒收。
+        var huge = new string('a', IpcProtocol.MaxFrameBytes + 1024);
+        var hugeEnvelope = Envelope.Push(
+            IpcProtocol.Events.Status, 2,
+            NdjsonCodec.ToElement(new CommandResultDto(true, huge), IpcJsonContext.Relaxed.CommandResultDto));
+        var writeRejected = false;
+        using (var sink = new MemoryStream())
+        using (var gate = new SemaphoreSlim(1, 1))
+        {
+            try
+            {
+                await NdjsonCodec.WriteAsync(sink, hugeEnvelope, gate, CancellationToken.None);
+            }
+            catch (IpcFrameTooLargeException)
+            {
+                writeRejected = true;
+            }
+        }
+
+        Check("帧：写侧同样拒收超限（不让坏帧流到对端）", () => writeRejected);
 
         // ───────── 索引切批：按字节，不按条数（P1-2）─────────
         // 5000 个"各 64 块"的条目 ≈ 每个 1.2 KB（块表占大头）。按条数切（2 万条/批）

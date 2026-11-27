@@ -22,9 +22,6 @@ internal static class RemoteBrowser
     /// <summary>目录树最多回多少条：够浏览，又不至于把几十万条索引塞进一帧 IPC。</summary>
     private const int ListLimit = 2000;
 
-    /// <summary>预览读取上限，与本地预览一致（256 KB）。</summary>
-    private const int PreviewMaxBytes = 256 * 1024;
-
     private static readonly TimeSpan IndexTimeout = TimeSpan.FromSeconds(15);
 
     /// <summary>
@@ -125,7 +122,7 @@ internal static class RemoteBrowser
 
         var connection = dial.Connection!;
         var pipeline = new BlockPipeline(connection, credits: 16, timeout: TimeSpan.FromSeconds(30));
-        var session = new Session(identity, connector, connection, pipeline);
+        var session = new Session(identity, connector, connection, pipeline, config.Preview.MaxBytes);
 
         try
         {
@@ -163,16 +160,21 @@ internal static class RemoteBrowser
         private readonly PeerConnection _connection;
         private readonly BlockPipeline _pipeline;
 
+        /// <summary>预览读取上限（<c>preview.maxBytes</c>），与本地预览共用同一个配置值。</summary>
+        private readonly int _previewMaxBytes;
+
         public Session(
             DeviceIdentity identity,
             PeerConnector connector,
             PeerConnection connection,
-            BlockPipeline pipeline)
+            BlockPipeline pipeline,
+            int previewMaxBytes)
         {
             _identity = identity;
             _connector = connector;
             _connection = connection;
             _pipeline = pipeline;
+            _previewMaxBytes = previewMaxBytes;
         }
 
         /// <summary>对端索引里的文件夹 ID；为空表示还没收到索引。</summary>
@@ -329,7 +331,7 @@ internal static class RemoteBrowser
                 ShareLevel == ShareAccess.Read ? ShareAccesses.Read : ShareAccesses.None);
         }
 
-        /// <summary>按块的顺序取前缀，最多 <see cref="PreviewMaxBytes"/>；含 NUL 判二进制。</summary>
+        /// <summary>按块的顺序取前缀，最多 <see cref="_previewMaxBytes"/>（<c>preview.maxBytes</c>）；含 NUL 判二进制。</summary>
         public async ValueTask<FilePreviewDto> PreviewAsync(string relativePath, CancellationToken ct)
         {
             var rel = (relativePath ?? string.Empty).Replace('\\', '/').TrimStart('/');
@@ -347,7 +349,7 @@ internal static class RemoteBrowser
             // 顶过上限（4 MiB 块 → 约 4.25 MiB），ToArray() 再复制一次、切片又是第三次 ——
             // 为了显示 256 KB 峰值要 8 MB 以上，而且次次进 LOH（M1-07）。
             // 现在按 size 精确预分配、写入时截断到剩余空间，全程只有一份缓冲。
-            var capacity = (int)Math.Min(Math.Max(file.Size, 0), PreviewMaxBytes);
+            var capacity = (int)Math.Min(Math.Max(file.Size, 0), _previewMaxBytes);
             var bytes = new byte[capacity];
             var filled = 0;
 
@@ -372,7 +374,7 @@ internal static class RemoteBrowser
                 var payload = result.Payload!;
                 try
                 {
-                    // 块比剩余空间大时只取前缀：预览本来就是"前 256 KB"，不承诺块边界。
+                    // 块比剩余空间大时只取前缀：预览本来就是"前 maxBytes 字节"，不承诺块边界。
                     var take = Math.Min(payload.Data.Length, bytes.Length - filled);
                     payload.Data.Span[..take].CopyTo(bytes.AsSpan(filled));
                     filled += take;

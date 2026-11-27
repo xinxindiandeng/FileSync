@@ -256,6 +256,7 @@ public static class ConfigLoader
         var server = cfg.Server ?? new ServerSection();
         var index = cfg.Index ?? new IndexSection();
         var limits = cfg.Limits ?? new LimitSection();
+        var preview = cfg.Preview ?? new PreviewSection();
         var versioning = cfg.Versioning ?? new VersioningSection();
 
         // 数组在 JSON 里写 null 是合法的（"folders": null），非空类型拦不住；这里统一折成空数组。
@@ -270,6 +271,14 @@ public static class ConfigLoader
         if (limits.Connections is <= 0 or > 64)
         {
             throw new ConfigException($"并发连接数 {limits.Connections} 不在 1–64 之间", ErrorCode.ConfigInvalid);
+        }
+
+        if (preview.MaxBytes is < PreviewSection.MinBytes or > PreviewSection.UpperBytes)
+        {
+            throw new ConfigException(
+                $"预览上限 {preview.MaxBytes} 不在 {PreviewSection.MinBytes}–{PreviewSection.UpperBytes} 之间"
+                + "（上界是 IPC 帧上限的一半：预览文本要装进一帧发给界面）",
+                ErrorCode.ConfigInvalid);
         }
 
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -486,6 +495,7 @@ public static class ConfigLoader
             Server = server,
             Index = index,
             Limits = limits,
+            Preview = preview,
             Versioning = versioning,
             Folders = folders,
             Peers = peers,

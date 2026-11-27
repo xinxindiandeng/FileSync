@@ -96,6 +96,11 @@ case "$scan_a" in
   *) bad "首次扫描应写入配置" "$scan_a" ;;
 esac
 
+case "$(cat "$CFG")" in
+  *'"maxBytes": 262144'*) ok "生成的配置带 preview 默认值（256 KiB）" ;;
+  *) bad "生成配置应含 preview.maxBytes 默认值" "$(grep -o 'preview.*' "$CFG" | head -1)" ;;
+esac
+
 if grep -q 'folder-alpha' "$CFG"; then
   ok "配置里出现派生 id（folder-alpha）"
 else
@@ -166,6 +171,27 @@ if [ "$rel_code" -eq 5 ] && printf '%s' "$rel_out" | grep -q '绝对路径'; the
   ok "相对路径的同步根被判错"
 else
   bad "相对路径应返回 5" "exit=$rel_code｜$rel_out"
+fi
+
+# ── 4b. preview.maxBytes 的边界（预览文本要装进 1 MiB 的 IPC 帧，上界=帧的一半）──
+TINY_PREVIEW="$WORK/tiny-preview.json"
+printf '{ "preview": { "maxBytes": 1024 }, "folders": [] }' > "$TINY_PREVIEW"
+tiny_out="$(host --folders --config "$(to_win "$TINY_PREVIEW")")"
+tiny_code=$?
+if [ "$tiny_code" -eq 5 ] && printf '%s' "$tiny_out" | grep -q '预览上限'; then
+  ok "预览上限低于 4 KiB 判错"
+else
+  bad "预览下限应返回 5" "exit=$tiny_code｜$tiny_out"
+fi
+
+HUGE_PREVIEW="$WORK/huge-preview.json"
+printf '{ "preview": { "maxBytes": 1048576 }, "folders": [] }' > "$HUGE_PREVIEW"
+huge_out="$(host --folders --config "$(to_win "$HUGE_PREVIEW")")"
+huge_code=$?
+if [ "$huge_code" -eq 5 ] && printf '%s' "$huge_out" | grep -q '预览上限'; then
+  ok "预览上限超过 512 KiB 判错（帧装不下）"
+else
+  bad "预览上限应返回 5" "exit=$huge_code｜$huge_out"
 fi
 
 # ── 5. 离线模式（--db 且无 --config）不许碰用户配置 ──

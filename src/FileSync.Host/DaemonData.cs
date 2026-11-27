@@ -198,8 +198,12 @@ public sealed class DaemonData : IAsyncDisposable
     /// <summary>文件页一次最多 500 行：够看，又不至于把整棵树塞进一帧 IPC。</summary>
     private const int FileListLimit = 500;
 
-    /// <summary>预览/比较的读取上限；超出只标记截断，不把几十 MB 内容塞进 IPC 帧。</summary>
-    private const int PreviewMaxBytes = 256 * 1024;
+    /// <summary>
+    /// 预览/比较的读取上限（<c>preview.maxBytes</c>，默认 256 KiB，可配）；
+    /// 本地读盘与远端拉块用同一个值。超出只标记截断，不把几十 MB 内容塞进 IPC 帧。
+    /// 上界受 IPC 帧上限约束（1 MiB 的一半，见 <see cref="PreviewSection.UpperBytes"/>）。
+    /// </summary>
+    private int PreviewMaxBytes => _config.Preview.MaxBytes;
 
     public async ValueTask<FileListResultDto> FilesAsync(string id, CancellationToken ct)
     {
@@ -316,7 +320,7 @@ public sealed class DaemonData : IAsyncDisposable
             old.Message);
     }
 
-    private static async ValueTask<FilePreviewDto> ReadPreviewAsync(
+    private async ValueTask<FilePreviewDto> ReadPreviewAsync(
         FolderSection folder,
         string relativePath,
         CancellationToken ct)
@@ -335,7 +339,7 @@ public sealed class DaemonData : IAsyncDisposable
     /// 最多读 <see cref="PreviewMaxBytes"/>；含 NUL 就当二进制（不猜编码、不塞乱码）。
     /// 打开时带 ReadWrite/Delete 共享，避免和正在跑的全量扫描抢文件。
     /// </summary>
-    private static async ValueTask<(string? Text, bool Binary, bool Truncated, long Size,
+    private async ValueTask<(string? Text, bool Binary, bool Truncated, long Size,
         DateTimeOffset MtimeUtc, string? Message)> ReadTextAsync(string fullPath, CancellationToken ct)
     {
         try

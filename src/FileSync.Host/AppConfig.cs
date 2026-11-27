@@ -36,8 +36,35 @@ public sealed record AppConfig
     /// <summary>限速与并发。</summary>
     public LimitSection Limits { get; init; } = new();
 
+    /// <summary>预览/比较的读取上限。</summary>
+    public PreviewSection Preview { get; init; } = new();
+
     /// <summary>版本库策略。</summary>
     public VersioningSection Versioning { get; init; } = new();
+}
+
+/// <summary>
+/// 文件页"预览 / 比较"一次最多读多少字节（本地读盘与远端拉块用同一个值）。
+/// 这是**用户会按文件类型调的**：源码目录想要更大，日志/数据目录保持默认 ——
+/// 所以它属于配置，而块大小、信用窗口那些协议常量不属于（见本文件头注释）。
+/// </summary>
+public sealed record PreviewSection
+{
+    /// <summary>默认 256 KiB：够看清一个源码文件的开头，且 LOH 分配可控。</summary>
+    public const int DefaultBytes = 256 * 1024;
+
+    /// <summary>下限。再小预览就没有信息量了，只是白花一次 IPC 往返。</summary>
+    public const int MinBytes = 4 * 1024;
+
+    /// <summary>
+    /// 上限 = <b>IPC 帧上限（1 MiB）的一半</b>。这不是随手取整：
+    /// 预览文本要作为 NDJSON 帧发给界面，内容最坏情形（换行密集的 ASCII，换行 1→2 字节）会翻倍，
+    /// 超过一半就注定装不下 —— 那样的配置不是"调大预览"，是"让预览稳定变成报错"。
+    /// 装不下时的行为见 <c>IpcServer</c> 的降级：单条请求回明确错误，**不**断开整条界面连接。
+    /// </summary>
+    public const int UpperBytes = 512 * 1024;
+
+    public int MaxBytes { get; init; } = DefaultBytes;
 }
 
 /// <summary>本机设备身份。`Id` 是 Base32 指纹文本（56 字符，见 <c>DeviceId</c>）。</summary>

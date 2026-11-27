@@ -169,7 +169,7 @@ public sealed class StateStore
 
     private void ApplyStatus(System.Text.Json.JsonElement? payload)
     {
-        var dto = Read<StatusDto>(payload, IpcJsonContext.Default.StatusDto);
+        var dto = Read<StatusDto>(payload, IpcJsonContext.Relaxed.StatusDto);
         if (dto is not null)
         {
             _status = dto;
@@ -178,7 +178,7 @@ public sealed class StateStore
 
     private void ApplyFolder(System.Text.Json.JsonElement? payload)
     {
-        var dto = Read<FolderDto>(payload, IpcJsonContext.Default.FolderDto);
+        var dto = Read<FolderDto>(payload, IpcJsonContext.Relaxed.FolderDto);
         if (dto is not null)
         {
             _folders[dto.Id] = dto;
@@ -188,7 +188,7 @@ public sealed class StateStore
     /// <summary>folder.removed 只带 id：进度推送是"存在即推"，缺席不带信息，删除必须显式说。</summary>
     private void ApplyFolderRemoved(System.Text.Json.JsonElement? payload)
     {
-        var dto = Read<FolderRefDto>(payload, IpcJsonContext.Default.FolderRefDto);
+        var dto = Read<FolderRefDto>(payload, IpcJsonContext.Relaxed.FolderRefDto);
         if (dto is not null)
         {
             _folders.Remove(dto.Id);
@@ -197,7 +197,7 @@ public sealed class StateStore
 
     private void ApplyConflicts(System.Text.Json.JsonElement? payload)
     {
-        var list = Read<ConflictDto[]>(payload, IpcJsonContext.Default.ConflictDtoArray);
+        var list = Read<ConflictDto[]>(payload, IpcJsonContext.Relaxed.ConflictDtoArray);
         if (list is null)
         {
             return;
@@ -212,7 +212,7 @@ public sealed class StateStore
 
     private void ApplyPeer(System.Text.Json.JsonElement? payload)
     {
-        var dto = Read<PeerDto>(payload, IpcJsonContext.Default.PeerDto);
+        var dto = Read<PeerDto>(payload, IpcJsonContext.Relaxed.PeerDto);
         if (dto is not null)
         {
             _peers[dto.DeviceId] = dto;
@@ -221,7 +221,7 @@ public sealed class StateStore
 
     private void ApplyEvent(System.Text.Json.JsonElement? payload)
     {
-        var dto = Read<EventDto>(payload, IpcJsonContext.Default.EventDto);
+        var dto = Read<EventDto>(payload, IpcJsonContext.Relaxed.EventDto);
         if (dto is null)
         {
             return;

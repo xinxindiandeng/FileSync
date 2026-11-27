@@ -914,7 +914,7 @@ public sealed class FilesViewModel : PageViewModel
             HasPreview = preview.Text is not null;
             PreviewMessage = preview.Message
                 ?? (preview.Binary ? "二进制文件，不做文本预览"
-                    : preview.Truncated ? "内容较大，只显示前 256 KB" : string.Empty);
+                    : preview.Truncated ? "内容较大，只显示了开头一部分（上限可在配置 preview.maxBytes 调整）" : string.Empty);
         }
         catch (Exception ex)
         {
@@ -960,7 +960,7 @@ public sealed class FilesViewModel : PageViewModel
             }
 
             DiffHeader = $"{node.RelativePath} · 历史版本 {compare.VersionLabel}";
-            DiffMessage = compare.Truncated ? "内容较大，只比较了前 256 KB" : $"共 {lines.Count} 行";
+            DiffMessage = compare.Truncated ? "内容较大，只比较了开头一部分（上限可在配置 preview.maxBytes 调整）" : $"共 {lines.Count} 行";
         }
         catch (Exception ex)
         {

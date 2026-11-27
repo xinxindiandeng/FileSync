@@ -29,6 +29,7 @@ namespace FileSync.Host;
 [JsonSerializable(typeof(PeerSection))]
 [JsonSerializable(typeof(PeerSection[]))]
 [JsonSerializable(typeof(LimitSection))]
+[JsonSerializable(typeof(PreviewSection))]
 [JsonSerializable(typeof(VersioningSection))]
 public partial class AppConfigJsonContext : JsonSerializerContext
 {
