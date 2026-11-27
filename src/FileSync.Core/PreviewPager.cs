@@ -31,6 +31,29 @@ public static class PreviewPager
     }
 
     /// <summary>
+    /// 把「用户随手给的一个字节位置」推到下一行行首，返回需要向后跳过的字节数。
+    /// <para>
+    /// 只在**新的预览起点**上用（跳到末尾、按行定位）：用户给的位置多半落在一行中间，
+    /// 从半行开始读，界面第一行就是残缺的。翻页续读**不能**用它 ——
+    /// 超大单行文件的下一页起点本来就在行中间（<c>Cut</c> 的 <c>AtLineStart=false</c>），
+    /// 对齐会把中间那几十万字节整段跳过，拼回去就少了一块。
+    /// </para>
+    /// <para>
+    /// 返回 -1 表示窗口里没有换行（超大单行）：调用方应原地不动、把 <c>AtLineStart</c> 置 false。
+    /// </para>
+    /// </summary>
+    public static int AlignToLineStart(ReadOnlySpan<byte> window, bool alreadyAtLineStart)
+    {
+        if (alreadyAtLineStart || window.IsEmpty)
+        {
+            return 0;
+        }
+
+        var newline = window.IndexOf((byte)'\n');
+        return newline < 0 ? -1 : newline + 1;
+    }
+
+    /// <summary>
     /// 决定本页消费多少字节、下一页起点是否落在行首。
     /// <para>
     /// 规则（按序）：① 窗口内最后一个换行且位置过半 → 切在换行**之后**（界面能把两页当连续文本拼）；

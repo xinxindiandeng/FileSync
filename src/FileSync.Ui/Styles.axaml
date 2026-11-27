@@ -225,6 +225,9 @@
             <x:Double x:Key="FieldWidth">320</x:Double>
             <!-- 设置页右侧控件统一 180：一列对齐比"每个控件刚好包住文字"更像产品。 -->
             <x:Double x:Key="SettingFieldWidth">180</x:Double>
+
+            <!-- 预览工具条里的行号输入框：够放 7 位数字（千万行），再宽会把「跳转」按钮挤出可视区。 -->
+            <x:Double x:Key="JumpLineWidth">88</x:Double>
             <x:Double x:Key="CardItemWidth">288</x:Double>
             <x:Double x:Key="ProgressInlineWidth">240</x:Double>
             <x:Double x:Key="ProseMaxWidth">480</x:Double>

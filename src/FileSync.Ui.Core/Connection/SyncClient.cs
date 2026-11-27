@@ -146,13 +146,32 @@ public sealed class SyncClient : IAsyncDisposable
         string relativePath,
         long offset,
         string token,
-        CancellationToken ct) =>
+        CancellationToken ct,
+        bool alignToLine = false,
+        long windowStart = -1) =>
         _ipc.RequestAsync(
             IpcProtocol.Methods.FilesPreviewPage,
             Param(
-                new PreviewPageRequestDto(folderId, relativePath, offset, 0, token ?? string.Empty),
+                new PreviewPageRequestDto(folderId, relativePath, offset, 0, token ?? string.Empty, alignToLine, windowStart),
                 IpcJsonContext.Relaxed.PreviewPageRequestDto),
             IpcJsonContext.Relaxed.PreviewPageDto,
+            ct);
+
+    /// <summary>
+    /// 按行定位（1 基）。只返回偏移与指纹，内容仍走 <see cref="PreviewPageAsync"/> ——
+    /// 定位一次、读多页，不会因为"再定位一次"把已读的拼接作废。
+    /// </summary>
+    public Task<PreviewSeekDto> PreviewSeekAsync(
+        string folderId,
+        string relativePath,
+        long line,
+        CancellationToken ct) =>
+        _ipc.RequestAsync(
+            IpcProtocol.Methods.FilesPreviewSeek,
+            Param(
+                new PreviewSeekRequestDto(folderId, relativePath, line),
+                IpcJsonContext.Relaxed.PreviewSeekRequestDto),
+            IpcJsonContext.Relaxed.PreviewSeekDto,
             ct);
 
     /// <summary>与最近一份历史版本比较。</summary>

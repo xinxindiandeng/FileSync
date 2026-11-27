@@ -34,6 +34,7 @@ public static class IpcProtocol
         public const string FilesList = "files.list";
         public const string FilesPreview = "files.preview";
         public const string FilesPreviewPage = "files.preview.page";
+        public const string FilesPreviewSeek = "files.preview.seek";
         public const string FilesCompare = "files.compare";
         public const string FilesRemoteList = "files.remote.list";
         public const string FilesRemotePreview = "files.remote.preview";
@@ -74,6 +75,13 @@ public static class IpcProtocol
         public const string FoldersShare = "folders.share";
         public const string FilesRead = "files.read";
         public const string FilesPreviewPage = "files.preview.page";
+
+        /// <summary>
+        /// 预览可定位：按行定位（<c>files.preview.seek</c>）+ 起点对齐行首（<c>align_to_line</c>）。
+        /// 两者绑一位，因为界面的「跳到末尾/跳到行」是两个按钮同一条路径：
+        /// 缺这一位就整体不显示，而不是显示一个点了没反应的按钮。
+        /// </summary>
+        public const string FilesPreviewLocate = "files.preview.locate";
         public const string FilesRemote = "files.remote";
         public const string SyncPlan = "sync.plan";
         public const string ConflictsResolve = "conflicts.resolve";
@@ -91,6 +99,7 @@ public static class IpcProtocol
         Caps.FoldersShare,
         Caps.FilesRead,
         Caps.FilesPreviewPage,
+        Caps.FilesPreviewLocate,
         Caps.FilesRemote,
         Caps.SyncPlan,
         Caps.ConflictsResolve,

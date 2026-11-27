@@ -1,18 +1,22 @@
 #!/usr/bin/env bash
-# check-preview.sh —— 分页预览（P0）的端到端门禁。
+# check-preview.sh —— 分页预览与定位的端到端门禁。
 #
-# 验的不是"有个分页函数"，而是三个只能量、算不出来的性质：
-#   1. 8 MiB 真实文件逐页读完，**消费的字节数恰好等于文件大小**（拼得回去，不多不少）；
+# 验的不是"有个分页函数"，而是只能量、算不出来的性质：
+#   1. 9 MiB 真实文件逐页读完，**消费的字节数恰好等于文件大小**（拼得回去，不多不少）；
 #   2. 每一页单独序列化成信封后仍 < 1 MiB —— 包括"全换行"这个最坏转义情形（1 字节 → \n 两字节）；
-#   3. 两页之间文件被改 → 第二页判 FS-4090，而不是把两份内容缝成一份。
+#   3. 两页之间文件被改 → 第二页判 FS-4090，而不是把两份内容缝成一份；
+#   4. 按行定位的偏移与 awk 独立扫一遍算出的值逐字节一致（双实现对照），
+#      且定位后能读到文件末尾、行中间起点会被推到行首、越界行号报实际总行数。
 #
-# 为什么用 --preview-probe 而不是起 daemon 走管道：探针驱动的是 PreviewReader 本身
-# （生产代码路径），而"所有页拼回去"这件事必须看到整份文件才判得出来。
+# 为什么用 --preview-probe 而不是起 daemon 走管道：探针驱动的是 PreviewReader / PreviewLocator
+# 本身（生产代码路径），而"所有页拼回去"这件事必须看到整份文件才判得出来。
 # 管道那一层由 IpcServer 的写侧帧守卫覆盖，两条合起来才是完整证据链。
 #
-# 负向对照（docs/门禁说明.md 第 48 条）：
+# 负向对照（docs/门禁说明.md）：
 #   48. 把 PreviewPager 的换行优先分支去掉（只按 UTF-8 边界切）→ 第 2 项仍绿，
 #       但把页预算从 480 KiB 改成 512 KiB → 第 2 项立刻红（帧装不下）。这就是"为什么是 480"。
+#   49. 把 PreviewPager.AlignToLineStart 改成恒返回 -1 → 只有"行中间起点应对齐"那一项红，
+#       其余 11 项仍绿 —— 证明这条断言只盯对齐，不是靠"定位整体能用"顺带绿的。
 set -u
 . "$(dirname "$0")/lib.sh"
 
@@ -22,7 +26,7 @@ fi
 
 printf '== check-preview ==\n'
 
-MIN_CHECKS=7
+MIN_CHECKS=12
 
 # run-all 会导 MSYS_NO_PATHCONV=1：POSIX 绝对路径不再自动转成 Windows 路径，
 # 直接拼给 dotnet 会变成 "dotnet-/g/..."（既不是 dll 也不是命令）。统一用 to_win。
@@ -128,6 +132,56 @@ if [ "$missing_code" -eq 2 ]; then
   ok "探针自身会红：不存在的文件返回 2"
 else
   bad "不存在的文件应返回 2" "exit=$missing_code｜$missing_out"
+fi
+
+# ── 7~11. 定位：按行算偏移、起点对齐行首、跳末尾、行号越界 ──
+# 期望偏移用 awk 独立扫一遍算出来（期望值必须来自文件本身，不能引实现里的算式）。
+line_offset() {
+  LC_ALL=C awk -v want="$2" 'BEGIN{o=0;n=1} { if (n==want) { print o; exit } o += length($0)+1; n++ }' "$1"
+}
+json_num() { printf '%s' "$1" | grep -o "\"$2\":[0-9]*" | cut -d: -f2; }
+
+line1000="$(line_offset "$BIG" 1000)"
+line1001="$(line_offset "$BIG" 1001)"
+total_lines="$(wc -l < "$BIG" | tr -d ' ')"
+
+seek_json="$(probe "$BIG" 16777216 --line 1000)"
+if [ -n "$line1000" ] && [ "$(json_num "$seek_json" offset)" -eq "$line1000" ] \
+   && printf '%s' "$seek_json" | grep -q '"seekExact":true'; then
+  ok "按行定位：第 1000 行偏移与 awk 独立计算一致（${line1000} B）"
+else
+  bad "第 1000 行偏移应等于 awk 算出的值" "期望 ${line1000:-?}｜$seek_json"
+fi
+
+if printf '%s' "$seek_json" | grep -q '"ok":true' \
+   && [ "$(json_num "$seek_json" bytes)" -eq "$((BIG_BYTES - line1000))" ]; then
+  ok "按行定位后读到底：字节数 = 文件大小 − 起点（预算不再夹住 offset）"
+else
+  bad "从第 1000 行读到底应覆盖剩余全部字节" "$seek_json"
+fi
+
+mid_json="$(probe "$BIG" 16777216 --at "$((line1000 + 7))")"
+if [ "$(json_num "$mid_json" offset)" -eq "$line1001" ] \
+   && printf '%s' "$mid_json" | grep -q '"atLineStart":true'; then
+  ok "起点落在行中间 → 对齐到下一行行首（${line1001} B）"
+else
+  bad "行中间起点应被推到下一行行首" "期望 ${line1001:-?}｜$mid_json"
+fi
+
+beyond_json="$(probe "$BIG" 16777216 --line 999999)"
+if printf '%s' "$beyond_json" | grep -q '"seekExact":false' \
+   && [ "$(json_num "$beyond_json" seekLine)" -eq "$total_lines" ]; then
+  ok "行号超总行数 → 标注实际总行数（${total_lines} 行），不假装跳到了第 999999 行"
+else
+  bad "越界行号应报实际总行数" "期望 ${total_lines}｜$beyond_json"
+fi
+
+over_out="$(dotnet "$DLL_REL" --preview-probe "$(to_win "$BIG")" --at "$((BIG_BYTES + 1))" --json 2>&1)"
+over_code=$?
+if [ "$over_code" -eq 1 ]; then
+  ok "负向对照：偏移超出文件 → 失败（不返回空页蒙混）"
+else
+  bad "越界偏移应失败" "exit=$over_code｜$over_out"
 fi
 
 summary

@@ -324,6 +324,14 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
                         IpcJsonContext.Relaxed.PreviewPageDto);
                 }
 
+                case IpcProtocol.Methods.FilesPreviewSeek:
+                {
+                    var body = Read(request, IpcJsonContext.Relaxed.PreviewSeekRequestDto)
+                               ?? throw new IpcFaultException("FS-5001", "参数缺失");
+                    return D(await data.PreviewSeekAsync(body, ct).ConfigureAwait(false),
+                        IpcJsonContext.Relaxed.PreviewSeekDto);
+                }
+
                 case IpcProtocol.Methods.FilesCompare:
                 {
                     var body = Read(request, IpcJsonContext.Relaxed.FileReadDto)

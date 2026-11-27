@@ -248,21 +248,42 @@ public sealed class DaemonData : IAsyncDisposable
     /// </summary>
     public ValueTask<PreviewPageDto> PreviewPageAsync(PreviewPageRequestDto request, CancellationToken ct)
     {
-        var folder = FindFolder(request.FolderId);
-        var rel = (request.RelativePath ?? string.Empty).Replace('\\', '/');
+        var (full, rel) = ResolvePreviewTarget(request.FolderId, request.RelativePath);
+
+        return PreviewReader.ReadPageAsync(
+            new PreviewReadRequest(
+                full,
+                rel,
+                request.Offset,
+                request.Length,
+                PreviewMaxBytes,
+                request.Token ?? string.Empty,
+                request.AlignToLine,
+                request.WindowStart),
+            ct);
+    }
+
+    /// <summary>
+    /// 按行定位：只算偏移，不读内容。界面拿到 <c>Offset</c> 后再走 <see cref="PreviewPageAsync"/>，
+    /// 两条路共用同一份路径校验（<see cref="ResolvePreviewTarget"/>），不会一处放了行、另一处漏。
+    /// </summary>
+    public ValueTask<PreviewSeekDto> PreviewSeekAsync(PreviewSeekRequestDto request, CancellationToken ct)
+    {
+        var (full, rel) = ResolvePreviewTarget(request.FolderId, request.RelativePath);
+        return PreviewLocator.SeekAsync(full, rel, request.Line, ct);
+    }
+
+    /// <summary>把"文件夹 + 相对路径"解析成一个可以打开的绝对路径。越界/非法一律 FS-4004。</summary>
+    private (string Full, string Rel) ResolvePreviewTarget(string folderId, string relativePath)
+    {
+        var folder = FindFolder(folderId);
+        var rel = (relativePath ?? string.Empty).Replace('\\', '/');
         if (PathGuard.Check(rel) != PathCheck.Ok)
         {
             throw new IpcFaultException("FS-4004", "相对路径不合法");
         }
 
-        return PreviewReader.ReadPageAsync(
-            PathGuard.Join(folder.Path, rel),
-            rel,
-            request.Offset,
-            request.Length,
-            PreviewMaxBytes,
-            request.Token ?? string.Empty,
-            ct);
+        return (PathGuard.Join(folder.Path, rel), rel);
     }
 
     /// <summary>

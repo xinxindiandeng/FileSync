@@ -333,6 +333,7 @@ public sealed class FileNodeViewModel : ObservableObject
     {
         RelativePath = relativePath;
         IsDirectory = isDirectory;
+        Size = size;
         Name = relativePath[(relativePath.LastIndexOf('/') + 1)..];
         SizeText = isDirectory ? string.Empty : Formatters.Bytes(size);
         ModifiedText = isDirectory || modifiedAt == DateTimeOffset.MinValue
@@ -347,6 +348,9 @@ public sealed class FileNodeViewModel : ObservableObject
     public string Name { get; }
     public bool IsDirectory { get; }
     public bool IsFile => !IsDirectory;
+
+    /// <summary>字节大小。「跳到文件末尾」要拿它算偏移，只有 <see cref="SizeText"/> 是格式化过的，算不了。</summary>
+    public long Size { get; }
     public string SizeText { get; }
     public string ModifiedText { get; }
     public string Language { get; }

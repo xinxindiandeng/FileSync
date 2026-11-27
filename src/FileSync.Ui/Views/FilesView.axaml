@@ -121,10 +121,28 @@
                         <Grid ColumnDefinitions="*,Auto">
                             <TextBlock Text="{Binding PreviewMessage}" Classes="muted" TextWrapping="Wrap"
                                        Margin="0,0,0,8" />
-                            <Button Grid.Column="1" Content="继续加载" Classes="ghost"
-                                    Command="{Binding LoadMoreCommand}"
-                                    IsVisible="{Binding CanLoadMore}"
-                                    Margin="8,0,0,8" VerticalAlignment="Top" />
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8"
+                                        VerticalAlignment="Top" Margin="8,0,0,8">
+                                <!--
+                                    定位工具条：只在 daemon 报 files.preview.locate 且是本地文件时出现。
+                                    老 daemon 缺这一位时整组隐藏，而不是给一个点了报错的按钮。
+                                -->
+                                <StackPanel Orientation="Horizontal" Spacing="8"
+                                            IsVisible="{Binding CanLocate}">
+                                    <TextBox Text="{Binding JumpLineText}" PlaceholderText="行号"
+                                             Width="{DynamicResource JumpLineWidth}"
+                                             VerticalAlignment="Center" />
+                                    <Button Content="跳转" Classes="ghost"
+                                            Command="{Binding JumpToLineCommand}" />
+                                    <Button Content="末尾" Classes="ghost"
+                                            Command="{Binding JumpToEndCommand}" />
+                                    <Button Content="开头" Classes="ghost"
+                                            Command="{Binding JumpToStartCommand}" />
+                                </StackPanel>
+                                <Button Content="继续加载" Classes="ghost"
+                                        Command="{Binding LoadMoreCommand}"
+                                        IsVisible="{Binding CanLoadMore}" />
+                            </StackPanel>
                         </Grid>
                         <Border Grid.Row="1" IsVisible="{Binding HasPreview}"
                                 Background="{DynamicResource SurfaceAltBrush}"

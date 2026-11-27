@@ -70,15 +70,21 @@ try
     }
 
     // 分页预览探针（离线命令，只读）：把真实文件逐页读完，报告页数/字节数/最大帧字节。
-    //   fsyncd --preview-probe <文件> [--max-bytes N] [--mutate] [--json]
+    //   fsyncd --preview-probe <文件> [--max-bytes N] [--mutate] [--line N | --at <字节>] [--json]
     // --mutate 在第一页后改动文件，用来验证"跨页内容变了会被判 FS-4090"。
+    // --line 先从第 N 行定位再读到本段结束（验 seek）；--at 直接给字节位置（验行首对齐）。
     var probePath = ArgValue(args, "--preview-probe");
     if (probePath is not null)
     {
         return await PreviewProbe.RunAsync(
-            probePath,
-            int.TryParse(ArgValue(args, "--max-bytes"), out var probeMax) ? probeMax : PreviewSection.DefaultBytes,
-            args.Contains("--mutate"),
+            new PreviewProbeRequest(
+                probePath,
+                int.TryParse(ArgValue(args, "--max-bytes"), out var probeMax)
+                    ? probeMax
+                    : PreviewSection.DefaultBytes,
+                long.TryParse(ArgValue(args, "--line"), out var probeLine) ? probeLine : 0,
+                long.TryParse(ArgValue(args, "--at"), out var probeAt) ? probeAt : -1,
+                args.Contains("--mutate")),
             json,
             CancellationToken.None);
     }

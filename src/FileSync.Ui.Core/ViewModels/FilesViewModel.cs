@@ -53,6 +53,18 @@ public sealed class FilesViewModel : PageViewModel
     private string _previewToken = string.Empty;
 
     /// <summary>
+    /// 本次预览窗口的起点。预算（<c>preview.maxBytes</c>）从这里往后算：跳到 8 MB 处之后
+    /// 仍能读 8 MB 往后的一段，而不是被判"已经超出 256 KiB"。
+    /// </summary>
+    private long _previewWindowStart;
+
+    /// <summary>当前预览文件的大小。跳到末尾要靠它算偏移（节点里的 Size 可能是索引时的旧值）。</summary>
+    private long _previewSize;
+
+    private string _jumpLineText = string.Empty;
+    private bool _canLocate;
+
+    /// <summary>
     /// 预览代次。翻页/切文件/刷新都会自增：任何一页回来时代次不符就丢弃，
     /// 避免"用户已经点了别的文件，上一份的第 3 页才飞回来"把内容拼错。
     /// </summary>
@@ -101,6 +113,11 @@ public sealed class FilesViewModel : PageViewModel
         ApplyShareCommand = new AsyncRelayCommand(ApplyShareAsync, () => SelectedLocation is { IsRemote: false });
         ApplyAuthorityCommand = new AsyncRelayCommand(ApplyAuthorityAsync, CanApplyAuthority);
         LoadMoreCommand = new AsyncRelayCommand(LoadMoreAsync, () => CanLoadMore);
+        JumpToLineCommand = new AsyncRelayCommand(JumpToLineAsync, () => CanLocate);
+        JumpToEndCommand = new AsyncRelayCommand(JumpToEndAsync, () => CanLocate);
+        JumpToStartCommand = new AsyncRelayCommand(
+            () => LocateAsync(0, 0, string.Empty),
+            () => CanLocate);
         CloseDiffCommand = new RelayCommand(() =>
         {
             IsDiffVisible = false;
@@ -134,6 +151,11 @@ public sealed class FilesViewModel : PageViewModel
     /// <summary>取下一页（只在 daemon 支持分页、且本页还没到总量上限时可执行）。</summary>
     public AsyncRelayCommand LoadMoreCommand { get; }
 
+    /// <summary>跳到指定行 / 文件末尾 / 回到开头。老 daemon 没有定位能力时整组隐藏。</summary>
+    public AsyncRelayCommand JumpToLineCommand { get; }
+    public AsyncRelayCommand JumpToEndCommand { get; }
+    public AsyncRelayCommand JumpToStartCommand { get; }
+
     public IReadOnlyList<ShareChoice> ShareOptions => ShareChoices;
 
     public string StatusText { get => _statusText; private set => SetProperty(ref _statusText, value); }
@@ -146,6 +168,16 @@ public sealed class FilesViewModel : PageViewModel
 
     /// <summary>还有下一页（视图据此显示「继续加载」）。</summary>
     public bool CanLoadMore { get => _canLoadMore; private set => SetProperty(ref _canLoadMore, value); }
+
+    /// <summary>daemon 支持按行定位、且当前是本地文件时才显示定位工具条。</summary>
+    public bool CanLocate { get => _canLocate; private set => SetProperty(ref _canLocate, value); }
+
+    /// <summary>行号输入框（1 基）。空串 = 还没打算跳。</summary>
+    public string JumpLineText
+    {
+        get => _jumpLineText;
+        set => SetProperty(ref _jumpLineText, value);
+    }
 
     /// <summary>当前位置是不是远端设备（视图据此显示"只读"提示、隐藏比较按钮）。</summary>
     public bool IsRemote => SelectedLocation?.IsRemote == true;
@@ -900,6 +932,8 @@ public sealed class FilesViewModel : PageViewModel
         _previewBuffer.Clear();
         _previewNext = 0;
         _previewToken = string.Empty;
+        _previewWindowStart = 0;
+        _previewSize = 0;
         PreviewTitle = "选择一个文件预览";
         PreviewMeta = string.Empty;
         PreviewText = string.Empty;
@@ -907,9 +941,64 @@ public sealed class FilesViewModel : PageViewModel
         PreviewLanguage = "text";
         HasPreview = false;
         CanLoadMore = false;
+        CanLocate = false;
+        JumpLineText = string.Empty;
     }
 
-    private async Task LoadPreviewAsync(FileNodeViewModel node)
+    private Task LoadPreviewAsync(FileNodeViewModel node) => StartPreviewAsync(node, 0, 0, string.Empty);
+
+    /// <summary>跳到第 N 行（1 基）。空/非数字只提示，不发请求。</summary>
+    private async Task JumpToLineAsync()
+    {
+        var text = (JumpLineText ?? string.Empty).Trim();
+        if (!long.TryParse(text, out var line) || line < 1)
+        {
+            PreviewMessage = "行号要填正整数（从 1 开始）";
+            return;
+        }
+
+        await LocateAsync(0, line, string.Empty).ConfigureAwait(true);
+    }
+
+    /// <summary>
+    /// 跳到文件末尾。留 4 KiB 上下文是有意的：日志最后一行往往很长，
+    /// 直接从 <c>size</c> 起读只会得到空页，用户看到"跳了但什么都没有"。
+    /// </summary>
+    private Task JumpToEndAsync()
+    {
+        var node = SelectedNode;
+        var location = SelectedLocation;
+        if (node is null || location is null || location.IsRemote)
+        {
+            return Task.CompletedTask;
+        }
+
+        var size = _previewSize > 0 ? _previewSize : node.Size;
+        if (size <= 0)
+        {
+            PreviewMessage = "文件是空的，没有末尾可跳";
+            return Task.CompletedTask;
+        }
+
+        return LocateAsync(Math.Max(0, size - 4096), 0, "已跳到末尾");
+    }
+
+    /// <summary>
+    /// 在当前位置开一个新的预览窗口。<paramref name="line"/> &gt; 0 时先按行定位拿偏移。
+    /// 每次定位都清空已加载内容：预算按窗口算，不清空的话连跳 5 次就是 5 份 256 KiB。
+    /// </summary>
+    private async Task LocateAsync(long offset, long line, string hint)
+    {
+        var node = SelectedNode;
+        if (node is null || node.IsDirectory)
+        {
+            return;
+        }
+
+        await StartPreviewAsync(node, offset, line, hint).ConfigureAwait(true);
+    }
+
+    private async Task StartPreviewAsync(FileNodeViewModel node, long offset, long line, string hint)
     {
         var location = SelectedLocation;
         if (location is null)
@@ -923,18 +1012,30 @@ public sealed class FilesViewModel : PageViewModel
         PreviewLanguage = node.Language;
         HasPreview = false;
         CanLoadMore = false;
+        CanLocate = !location.IsRemote && SupportsPaging && SupportsLocate && node.IsFile;
         PreviewText = string.Empty;
         PreviewMessage = "正在读取…";
         _previewBuffer.Clear();
         _previewNext = 0;
         _previewToken = string.Empty;
+        _previewWindowStart = 0;
+        _previewSize = node.Size;
 
         try
         {
-            // 远端预览仍是一次性整份（对端每次拨号 + 整份索索引，分页会把成本乘上页数）；
+            // 远端预览仍是一次性整份（对端每次拨号 + 整份索引，分页会把成本乘上页数）；
             // 老 daemon 没有分页能力位，同样退回整份预览 —— 不猜、不降级成"看起来能用"。
             if (location.IsRemote || !SupportsPaging)
             {
+                if (offset > 0 || line > 0)
+                {
+                    PreviewMessage = location.IsRemote
+                        ? "远端预览不支持定位：每次定位都要重新拨号，成本落在于对端，暂不做"
+                        : "当前 daemon 不支持定位，请升级后再试";
+                    CanLocate = false;
+                    return;
+                }
+
                 var preview = location.IsRemote
                     ? await Client.PreviewRemoteFileAsync(location.Id, node.RelativePath, CancellationToken.None)
                         .ConfigureAwait(true)
@@ -954,8 +1055,30 @@ public sealed class FilesViewModel : PageViewModel
                 return;
             }
 
+            var token = string.Empty;
+            var start = offset;
+            var notice = hint;
+            if (line > 0)
+            {
+                var seek = await Client
+                    .PreviewSeekAsync(location.Id, node.RelativePath, line, CancellationToken.None)
+                    .ConfigureAwait(true);
+
+                if (generation != _previewGeneration)
+                {
+                    return;
+                }
+
+                start = seek.Offset;
+                token = seek.Token;
+                notice = seek.Exact
+                    ? $"已跳到第 {seek.Line} 行"
+                    : $"文件只有 {seek.Line} 行，已停在最后一行";
+            }
+
             var page = await Client
-                .PreviewPageAsync(location.Id, node.RelativePath, 0, string.Empty, CancellationToken.None)
+                .PreviewPageAsync(location.Id, node.RelativePath, start, token, CancellationToken.None,
+                    alignToLine: start > 0, windowStart: start)
                 .ConfigureAwait(true);
 
             if (generation != _previewGeneration)
@@ -963,7 +1086,8 @@ public sealed class FilesViewModel : PageViewModel
                 return;
             }
 
-            ApplyPage(page);
+            _previewWindowStart = start;
+            ApplyPage(page, notice);
         }
         catch (Exception ex)
         {
@@ -972,8 +1096,11 @@ public sealed class FilesViewModel : PageViewModel
                 return;
             }
 
-            HasPreview = false;
-            PreviewMessage = $"预览失败：{ex.Message}";
+            // FS-4091（扫超上界）/ FS-4004（位置越界）/ FS-4090（文件被改）都是用户能自己处理的，
+            // 原样给原因；其余异常加前缀，免得把内部故障读成操作提示。
+            PreviewMessage = ex is IpcCommandException { Code: "FS-4091" or "FS-4004" or "FS-4090" }
+                ? ex.Message
+                : $"预览失败：{ex.Message}";
         }
     }
 
@@ -981,15 +1108,21 @@ public sealed class FilesViewModel : PageViewModel
     private bool SupportsPaging =>
         Array.IndexOf(Client.Caps, IpcProtocol.Caps.FilesPreviewPage) >= 0;
 
-    private void ApplyPage(PreviewPageDto page)
+    /// <summary>daemon 是否支持按行定位 / 起点对齐行首（两者绑同一个能力位）。</summary>
+    private bool SupportsLocate =>
+        Array.IndexOf(Client.Caps, IpcProtocol.Caps.FilesPreviewLocate) >= 0;
+
+    private void ApplyPage(PreviewPageDto page, string notice = "")
     {
         _previewNext = page.Next;
         _previewToken = page.Token;
+        _previewSize = page.Size;
 
         if (page.Binary)
         {
             HasPreview = false;
             CanLoadMore = false;
+            CanLocate = false;
             PreviewMessage = page.Message ?? "二进制文件，不做文本预览";
             LoadMoreCommand.RaiseCanExecuteChanged();
             return;
@@ -1003,13 +1136,30 @@ public sealed class FilesViewModel : PageViewModel
 
         HasPreview = _previewBuffer.Length > 0;
         CanLoadMore = !page.Truncated && page.Next < page.Size;
-
-        PreviewMessage = page.Message
-            ?? (CanLoadMore
-                ? $"已显示 {FormatBytes(_previewNext)} / {FormatBytes(page.Size)}"
-                : page.Truncated ? "已到预览上限（配置 preview.maxBytes），后面的内容未加载" : string.Empty);
+        PreviewMessage = BuildPreviewMessage(page, notice);
 
         LoadMoreCommand.RaiseCanExecuteChanged();
+    }
+
+    /// <summary>
+    /// 预览状态文案。要说清三件事：<b>跳到哪了</b>（notice）、<b>这一段读了多久</b>（窗口内字节）、
+    /// <b>还在文件的什么位置</b>（绝对偏移 / 总大小）。只有"已显示 x/y"时，从 8 MB 处跳进去
+    /// 会显示"已显示 256 KB / 9 MB"，读起来像从头读了 256 KB。
+    /// </summary>
+    private string BuildPreviewMessage(PreviewPageDto page, string notice)
+    {
+        if (page.Message is { Length: > 0 })
+        {
+            return page.Message;
+        }
+
+        var inWindow = Math.Max(0, _previewNext - _previewWindowStart);
+        var position = $"位置 {FormatBytes(_previewWindowStart)}–{FormatBytes(_previewNext)} / 共 {FormatBytes(page.Size)}";
+        var tail = page.Truncated
+            ? $"已读本段 {FormatBytes(inWindow)}，继续加载会从当前位置再读一段"
+            : $"已读本段 {FormatBytes(inWindow)}";
+
+        return string.IsNullOrEmpty(notice) ? $"{position}（{tail}）" : $"{notice} · {position}（{tail}）";
     }
 
     private async Task LoadMoreAsync()
@@ -1029,7 +1179,8 @@ public sealed class FilesViewModel : PageViewModel
         try
         {
             var page = await Client
-                .PreviewPageAsync(location.Id, node.RelativePath, _previewNext, _previewToken, CancellationToken.None)
+                .PreviewPageAsync(location.Id, node.RelativePath, _previewNext, _previewToken, CancellationToken.None,
+                    alignToLine: false, windowStart: _previewWindowStart)
                 .ConfigureAwait(true);
 
             if (generation != _previewGeneration)

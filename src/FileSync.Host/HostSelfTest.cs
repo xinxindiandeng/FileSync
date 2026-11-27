@@ -267,10 +267,12 @@ internal static class HostSelfTest
         var pageDir = Path.Join(Path.GetTempPath(), "fsync-preview-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(pageDir);
         var pageFile = Path.Join(pageDir, "big.log");
+        // 无 BOM 的 UTF-8：日志文件的实际形态。写 BOM 的话"第 2 行偏移 = 第一行字节数"会差 3 字节，
+        // 而那是夹具的问题不是定位的问题 —— 断言必须量的是被测逻辑。
         await File.WriteAllTextAsync(
             pageFile,
             string.Concat(Enumerable.Repeat("2026-11-27T10:00:00 INFO 同步 abcdefghijklmnopqrstuvwxyz\n", 20000)),
-            Encoding.UTF8);
+            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
 
         var pageSize = new FileInfo(pageFile).Length;
         var pageBudget = (int)Math.Min(pageSize, PreviewSection.TotalUpperBytes);
@@ -282,7 +284,9 @@ internal static class HostSelfTest
         while (pageOffset < pageSize)
         {
             var page = await PreviewReader
-                .ReadPageAsync(pageFile, "big.log", pageOffset, 0, pageBudget, pageToken, CancellationToken.None)
+                .ReadPageAsync(
+                    new PreviewReadRequest(pageFile, "big.log", pageOffset, 0, pageBudget, pageToken, false, 0),
+                    CancellationToken.None)
                 .ConfigureAwait(false);
 
             pageToken = page.Token;
@@ -303,14 +307,18 @@ internal static class HostSelfTest
         Check("分页：每页序列化后装得进一帧", () => framePeak < IpcProtocol.MaxFrameBytes);
 
         var head = await PreviewReader
-            .ReadPageAsync(pageFile, "big.log", 0, 0, pageBudget, string.Empty, CancellationToken.None)
+            .ReadPageAsync(
+                new PreviewReadRequest(pageFile, "big.log", 0, 0, pageBudget, string.Empty, false, 0),
+                CancellationToken.None)
             .ConfigureAwait(false);
         await File.AppendAllTextAsync(pageFile, "changed\n", Encoding.UTF8);
         var staleCode = string.Empty;
         try
         {
             _ = await PreviewReader
-                .ReadPageAsync(pageFile, "big.log", head.Next, 0, pageBudget, head.Token, CancellationToken.None)
+                .ReadPageAsync(
+                    new PreviewReadRequest(pageFile, "big.log", head.Next, 0, pageBudget, head.Token, false, 0),
+                    CancellationToken.None)
                 .ConfigureAwait(false);
         }
         catch (IpcFaultException ex)
@@ -319,6 +327,44 @@ internal static class HostSelfTest
         }
 
         Check("分页：跨页内容变了判 FS-4090（不缝两份内容）", () => staleCode == "FS-4090");
+
+        // ───────── 定位：按行算偏移 + 起点对齐行首（只能在真文件上验）─────────
+        // 期望值全部从"文件内容本身"算出来，不引实现里的常量：写成 firstLineBytes * 3 才是双实现对照，
+        // 抄 PreviewLocator 里的算式等于让它自己给自己判卷。
+        const string sampleLine = "2026-11-27T10:00:00 INFO 同步 abcdefghijklmnopqrstuvwxyz\n";
+        var firstLineBytes = Encoding.UTF8.GetByteCount(sampleLine);
+
+        var line2 = await PreviewLocator
+            .SeekAsync(pageFile, "big.log", 2, CancellationToken.None)
+            .ConfigureAwait(false);
+        Check("定位：第 2 行偏移 = 第一行字节数", () => line2.Exact && line2.Offset == firstLineBytes);
+
+        var beyond = await PreviewLocator
+            .SeekAsync(pageFile, "big.log", 999_999, CancellationToken.None)
+            .ConfigureAwait(false);
+        Check("定位：行号超总行数 → 不精确，停在最后一行",
+            () => !beyond.Exact && beyond.Offset == new FileInfo(pageFile).Length - "changed\n".Length);
+
+        // 刻意落在第 4 行中间（+5 字节）：对齐必须推到第 5 行行首，而不是从半个行号开始读。
+        var midOffset = (firstLineBytes * 3) + 5;
+        var aligned = await PreviewReader
+            .ReadPageAsync(
+                new PreviewReadRequest(pageFile, "big.log", midOffset, 0, pageBudget, string.Empty, true, midOffset),
+                CancellationToken.None)
+            .ConfigureAwait(false);
+        Check("定位：起点在行中间 → 对齐到下一行行首",
+            () => aligned.AtLineStart && aligned.Offset == firstLineBytes * 4);
+
+        // 跳到末尾：预算从窗口起点算，所以能读到文件最后一段 —— 旧实现会把 offset 夹到前缀预算上，得到空页。
+        var tailSize = new FileInfo(pageFile).Length;
+        var tail = await PreviewReader
+            .ReadPageAsync(
+                new PreviewReadRequest(pageFile, "big.log", tailSize - 16, 0, pageBudget, string.Empty, true, tailSize - 16),
+                CancellationToken.None)
+            .ConfigureAwait(false);
+        Check("定位：跳到末尾 → 读到最后一行的完整文本",
+            () => tail.AtLineStart && tail.Text == "changed\n" && tail.Offset == tailSize - "changed\n".Length);
+
         Directory.Delete(pageDir, recursive: true);
 
         // ───────── 线路编码与写侧帧守卫（preview.maxBytes 的两道前置约束）─────────

@@ -217,13 +217,36 @@ public sealed record FilePreviewDto(
 /// <summary>
 /// 分页预览请求。Offset 是本页起点（字节），Length 为 0 表示"由服务端按帧预算决定"；
 /// Token 是上一页带回的内容指纹，跨页不一致时服务端拒发（文件在两页之间被改了）。
+/// <para>
+/// <c>AlignToLine</c> 只用于**新的预览起点**：把 Offset 推到下一行行首再读（用户给的位置多半在行中间）。
+/// 翻页续读必须保持 false —— 超大单行文件的下一页起点本来就在行中间，对齐会把中间那段整段跳过。
+/// 老 daemon 不认识这个字段，反序列化时按默认 false 处理，行为与升级前一致。
+/// </para>
 /// </summary>
 public sealed record PreviewPageRequestDto(
     string FolderId,
     string RelativePath,
     long Offset,
     int Length = 0,
-    string Token = "");
+    string Token = "",
+    bool AlignToLine = false,
+    long WindowStart = -1);
+
+/// <summary>按行定位请求。<c>Line</c> 从 1 开始（与界面行号一致）。</summary>
+public sealed record PreviewSeekRequestDto(string FolderId, string RelativePath, long Line);
+
+/// <summary>
+/// 按行定位结果。<c>Offset</c> 是该行起始字节，可直接作为分页请求的起点；
+/// <c>Exact=false</c> 表示文件没有这么多行（Offset 落在最后一行，<c>Line</c> 是**实际总行数**），
+/// 界面应提示"文件只有 N 行"而不是假装跳到了第 M 行。
+/// </summary>
+public sealed record PreviewSeekDto(
+    string RelativePath,
+    long Size,
+    long Offset,
+    long Line,
+    bool Exact,
+    string Token);
 
 /// <summary>
 /// 分页预览的一页。<c>Next == Size</c> 表示到底；<c>Truncated</c> 表示命中总量上限

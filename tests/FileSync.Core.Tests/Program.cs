@@ -1069,6 +1069,14 @@ Check("分页：指纹随大小/时间变化",
     PreviewPager.Token(10, 5, stamp) != PreviewPager.Token(11, 5, stamp)
     && PreviewPager.Token(10, 5, stamp) != PreviewPager.Token(10, 6, stamp));
 
+// ⑦ 起点对齐：只在"新起点落在行中间"时推，已在行首必须原地不动。
+Check("定位：已在行首 → 不跳过整行",
+    PreviewPager.AlignToLineStart("abc\ndef\n"u8, alreadyAtLineStart: true) == 0);
+Check("定位：行中间 → 推到下一行行首",
+    PreviewPager.AlignToLineStart("bc\ndef\n"u8, alreadyAtLineStart: false) == 3);
+Check("定位：整窗无换行 → 返回 -1（超大单行，调用方自己退字符边界）",
+    PreviewPager.AlignToLineStart("abcdef"u8, alreadyAtLineStart: false) == -1);
+
 Console.WriteLine();
 Console.WriteLine(failures == 0 ? $"全部通过：{checks} 项检查" : $"失败 {failures} / {checks} 项");
 return failures == 0 ? 0 : 1;
