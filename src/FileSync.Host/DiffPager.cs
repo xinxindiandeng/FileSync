@@ -17,6 +17,17 @@ internal readonly record struct DiffPage(IReadOnlyList<DiffHunkDto> Hunks, int N
 /// </summary>
 internal static class DiffPager
 {
+    /// <summary>
+    /// 一个片段单侧最多多少行（**上限**，不是固定值）。真正切多细由预算推：见 <see cref="Segments"/>。
+    /// </summary>
+    public const int MaxSegmentLines = 2000;
+
+    /// <summary>
+    /// 一个片段至少多少行。防止"预算极小 + 单行极长"把一块切成上百段 ——
+    /// 那时候段数已经失去参考意义，宁可让 <see cref="Page"/> 的截断兜底。
+    /// </summary>
+    public const int MinSegmentLines = 32;
+
     /// <summary>只挑出改动块。相同的块不发给界面：它不占预算，也不显示。</summary>
     public static List<DiffBlock> Changed(IReadOnlyList<DiffBlock> blocks)
     {
@@ -26,6 +37,77 @@ internal static class DiffPager
             if (block.Kind == DiffBlockKind.Changed)
             {
                 list.Add(block);
+            }
+        }
+
+        return list;
+    }
+
+    /// <summary>
+    /// 把改动块按**预算**切成连续片段，让每一段自己就能装进一帧。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 为什么必须切：整段重写（重新生成的文件、<c>gave_up</c> 的碎片段）会产出几万行的单块。
+    /// 不切的话 <see cref="Page"/> 只能"给前面一部分 + <c>clipped</c>"——内容看不全，
+    /// 而且块头只出现一次，读者滚到第 1 万行时没有行号参照。
+    /// </para>
+    /// <para>
+    /// 段大小不能写死：写 2000 行的话，默认 256 KiB 预算是够的（2000 × 2 × 约 53 B ≈ 212 KB），
+    /// 但用户把 <c>preview.maxBytes</c> 调到 64 KiB 之后每段又开始被截断 —— 等于白切。
+    /// 所以按「这一块每行平均占多少字节」反推：<c>maxLines = budget / 每行字节</c>，
+    /// 再夹在 [<see cref="MinSegmentLines"/>, <see cref="MaxSegmentLines"/>] 之间。
+    /// 同一个块、同一份预算算出来的段边界是确定的，翻页不会漂移。
+    /// </para>
+    /// <para>
+    /// 切出来的片段在协议上就是普通 hunk：行号连续、内容不重不漏，客户端不需要知道它是切出来的。
+    /// 代价是 <see cref="FileHunksDto.TotalHunks"/> 的语义从「改动处数」变成「片段数」——
+    /// 一处大改动会显示成多段，界面文案跟着改成「段」。
+    /// </para>
+    /// <para>
+    /// 按比例切（<c>count * k / pieces</c>）而不是"每段固定行数"：后者在两侧行数不等时
+    /// （旧 1 行 → 新 5000 行）会把旧行全塞进第一段、后面全是纯新增，行号对得上但语义更难读。
+    /// </para>
+    /// </remarks>
+    public static List<DiffBlock> Segments(
+        string[] oldLines,
+        string[] newLines,
+        IReadOnlyList<DiffBlock> changed,
+        int budget)
+    {
+        var list = new List<DiffBlock>(changed.Count);
+        foreach (var block in changed)
+        {
+            var rows = Math.Max(block.OldCount, block.NewCount);
+            var pieces = 1;
+            if (rows > 0)
+            {
+                var bytes = Encoding.UTF8.GetByteCount(JoinLines(oldLines, block.OldStart, block.OldCount))
+                    + Encoding.UTF8.GetByteCount(JoinLines(newLines, block.NewStart, block.NewCount));
+                // 向上取整：这里若向下取整，每行平均会少算 1 B，段就被算大 1~2 行，
+                // 于是"刚好装下"变成"刚好超 30 字节"—— 整块退回截断，切了等于白切。
+                var perRow = Math.Max(1, (bytes + rows - 1) / rows);
+                var maxLines = Math.Clamp(budget / perRow, MinSegmentLines, MaxSegmentLines);
+                pieces = Math.Clamp((rows + maxLines - 1) / maxLines, 1, rows);
+            }
+
+            if (pieces == 1)
+            {
+                list.Add(block);
+                continue;
+            }
+
+            for (var k = 0; k < pieces; k++)
+            {
+                // 各段加起来精确等于原块行数：上界用 (k+1)/pieces 的整数除法，不用累加余数。
+                var oldFrom = block.OldCount * k / pieces;
+                var oldTo = block.OldCount * (k + 1) / pieces;
+                var newFrom = block.NewCount * k / pieces;
+                var newTo = block.NewCount * (k + 1) / pieces;
+                list.Add(new DiffBlock(
+                    DiffBlockKind.Changed,
+                    block.OldStart + oldFrom, oldTo - oldFrom,
+                    block.NewStart + newFrom, newTo - newFrom));
             }
         }
 
@@ -112,8 +194,14 @@ internal static class DiffPager
         string[] oldLines, string[] newLines, DiffBlock block, int budget)
     {
         var half = Math.Max(2 * 1024, budget / 2);
-        var (oldText, oldClipped) = TakeLines(oldLines, block.OldStart, block.OldCount, half);
-        var (newText, newClipped) = TakeLines(newLines, block.NewStart, block.NewCount, half);
+
+        // 预算按两侧实际内容分：纯新增/纯删除把**全部**预算给有内容的那侧。
+        // 固定对半分会让「旧 0 行 → 新 5000 行」只拿到半份预算，页数白翻一倍，
+        // 而且刚好卡在边界上时立刻退回截断。
+        var oldBudget = block.NewCount == 0 ? budget : half;
+        var newBudget = block.OldCount == 0 ? budget : half;
+        var (oldText, oldClipped) = TakeLines(oldLines, block.OldStart, block.OldCount, oldBudget);
+        var (newText, newClipped) = TakeLines(newLines, block.NewStart, block.NewCount, newBudget);
         return (oldText, newText, oldClipped || newClipped);
     }
 

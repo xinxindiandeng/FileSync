@@ -6,15 +6,18 @@
 #   2. 每个块的文本逐行等于源文件对应行（行号整体错位、块错切都在这里失败）；
 #   3. 逐页翻完 sent == totalHunks（分页不漏块、next 单调前进）；
 #   4. 每一页序列化后 < 1 MiB —— 预算算得对不对，只有真序列化一次才知道；
-#   5. 单块超预算时按行截断(clipped)但仍返回一块（否则 next 不前进，界面卡死）。
+#   5. 极大的单块按**预算**切成多段，段段自己装得下（clipped=0，内容完整）——
+#      段大小不是写死的常数，换预算段数就变（3 / 9 / 132）。
 #
 # 为什么用 --diff-probe 而不是起 daemon 走管道：探针驱动的是 BlockDiff + DiffPager
 # 本身（生产代码路径），而"块的每一行是否等于源文件"必须看到两侧全文才判得出来。
 # 管道那一层由 IpcServer 的写侧帧守卫覆盖，两条合起来才是完整证据链。
 #
 # 负向对照（docs/门禁说明.md 第 50 条）：
-#   把 DiffPager.Page 的 `if (hunks.Count > 0) break;` 改成无条件 `break`，
-#   第 9 项（clipped）立刻红 —— 单块超预算时一页都发不出来，sent 停在 0。
+#   ① 把 DiffPager.Page 的 `if (hunks.Count > 0) break;` 改成无条件 `break`，
+#      「超预算的片段应被截断返回」立刻红 —— 一页都发不出来，sent 停在 0；
+#   ② 把 DiffPager.Segments 的 pieces 恒设为 1（等于不切），
+#      「5000 行单块 + 4 KiB → 多段且 clipped=0」立刻红（会退回"1 段 + 截断"）。
 set -u
 . "$(dirname "$0")/lib.sh"
 
@@ -24,7 +27,7 @@ fi
 
 printf '== check-compare ==\n'
 
-MIN_CHECKS=11
+MIN_CHECKS=12
 
 # run-all 会导 MSYS_NO_PATHCONV=1：POSIX 绝对路径不再自动转 Windows 路径，统一用 to_win。
 to_win() {
@@ -139,7 +142,8 @@ else
   bad "插入 40 行应报 1 处改动 / 40 行" "$ins_json"
 fi
 
-# ── 夹具 4：单块超预算 → 必须截断后仍给一块（否则 next 不前进）──
+# ── 夹具 4：极大的单块 → 按预算切成多段，每段自己装得下（不是"截断后丢内容"）──
+# 5000 行纯新增是一整块（没有唯一行可锚），正是"整段重写"的形状。
 WIDE_OLD="$RUN/wide-old.log"
 WIDE_NEW="$RUN/wide-new.log"
 printf 'header\n' > "$WIDE_OLD"
@@ -147,13 +151,28 @@ awk 'BEGIN { print "header"; for (i = 0; i < 5000; i++) printf "新增行 %05d a
 
 clip_json="$(probe "$WIDE_OLD" "$WIDE_NEW" 4096)"
 clip_code=$?
+clip_hunks="$(json_num "$clip_json" totalHunks)"
 if [ "$clip_code" -eq 0 ] \
-   && [ "$(json_num "$clip_json" totalHunks)" -eq 1 ] \
-   && [ "$(json_num "$clip_json" sent)" -eq 1 ] \
-   && [ "$(json_num "$clip_json" clipped)" -eq 1 ]; then
-  ok "单块超预算 → 截断但仍返回（clipped=1，next 前进）"
+   && printf '%s' "$clip_json" | grep -q '"ok":true' \
+   && [ "${clip_hunks:-0}" -gt 1 ] \
+   && [ "$(json_num "$clip_json" clipped)" -eq 0 ]; then
+  ok "5000 行单块 + 4 KiB 预算 → 切成 ${clip_hunks} 段，段段装得下（clipped=0）"
 else
-  bad "超预算的单块应被截断后返回" "exit=$clip_code｜$clip_json"
+  bad "大块应按预算切段且不截断" "exit=$clip_code｜$clip_json"
+fi
+
+# ── 夹具 4b：段大小由预算推出来，不是写死的常数 ──
+# 写死 2000 行的话，三档预算会得到同一个段数；按预算推则是"预算越小段越多"。
+h256="$(json_num "$(probe "$WIDE_OLD" "$WIDE_NEW" 262144)" totalHunks)"
+h64="$(json_num "$(probe "$WIDE_OLD" "$WIDE_NEW" 65536)" totalHunks)"
+h4="$(json_num "$(probe "$WIDE_OLD" "$WIDE_NEW" 4096)" totalHunks)"
+c256="$(json_num "$(probe "$WIDE_OLD" "$WIDE_NEW" 262144)" clipped)"
+c64="$(json_num "$(probe "$WIDE_OLD" "$WIDE_NEW" 65536)" clipped)"
+if [ "${h256:-0}" -ge 2 ] && [ "${h256:-0}" -lt "${h64:-0}" ] && [ "${h64:-0}" -lt "${h4:-0}" ] \
+   && [ "${c256:-1}" -eq 0 ] && [ "${c64:-1}" -eq 0 ]; then
+  ok "段数随预算变小而变多且都不截断（256K→${h256} 段 / 64K→${h64} 段 / 4K→${h4} 段）"
+else
+  bad "段大小应由预算推导（预算越小段越多）" "h256=${h256:-?} h64=${h64:-?} h4=${h4:-?} c256=${c256:-?} c64=${c64:-?}"
 fi
 
 # ── 夹具 5：200 处改动 + 小预算 → 必须翻多页，且总共不漏 ──

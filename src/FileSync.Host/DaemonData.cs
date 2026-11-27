@@ -440,7 +440,10 @@ public sealed class DaemonData : IAsyncDisposable
                 $"行数超过比较上限（{DiffLimit.Default.MaxLines:N0} 行）：当前 {newLines.Length:N0} 行、历史 {oldLines.Length:N0} 行");
         }
 
-        var changed = DiffPager.Changed(diff.Blocks);
+        // 先切片再分页：切片把大块拆到「一帧装得下」的大小，分页把若干段凑成一页。
+        // 顺序不能反 —— 反了就是"先按预算装一页，装不下再截断"，内容看不全。
+        var budget = Math.Max(4 * 1024, PreviewMaxBytes);
+        var changed = DiffPager.Segments(oldLines, newLines, DiffPager.Changed(diff.Blocks), budget);
         var total = changed.Count;
         var from = Math.Clamp(request.From, 0, total);
         var page = DiffPager.Page(
@@ -449,7 +452,7 @@ public sealed class DaemonData : IAsyncDisposable
             changed,
             from,
             request.Count > 0 ? request.Count : int.MaxValue,
-            Math.Max(4 * 1024, PreviewMaxBytes));
+            budget);
 
         return new FileHunksDto(
             rel,

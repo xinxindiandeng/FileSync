@@ -1412,12 +1412,14 @@ public sealed class FilesViewModel : PageViewModel
             ? $"{_diffPath} · 历史版本 {page.VersionLabel}"
             : _diffPath;
 
+        // 「段」不是「处」：超长改动块会在服务端按行切成连续几段（一段最多 2000 行），
+        // 所以一处大改动可能显示成两三段。这里如实说"段"，不拿段数冒充改动处数。
         var summary = page.TotalHunks == 0
             ? "两侧内容相同"
-            : $"共 {page.TotalHunks} 处改动 / {page.ChangedLines} 行（旧 {page.OldLines:N0} 行 · 新 {page.NewLines:N0} 行）";
+            : $"共 {page.TotalHunks} 段改动 / {page.ChangedLines} 行（旧 {page.OldLines:N0} 行 · 新 {page.NewLines:N0} 行）";
         if (CanLoadMoreDiff)
         {
-            summary += $"，已显示 {_diffNext} 处";
+            summary += $"，已显示 {_diffNext} 段";
         }
 
         if (page.GaveUp)

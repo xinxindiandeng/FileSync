@@ -38,7 +38,9 @@ internal static class DiffProbe
             return 2;
         }
 
-        var changed = DiffPager.Changed(diff.Blocks);
+        // 探针走的是生产路径：先切片再分页，和 DaemonData 用同一组上限。
+        var blocks = DiffPager.Changed(diff.Blocks);
+        var changed = DiffPager.Segments(oldLines, newLines, blocks, budget);
         var problems = new List<string>();
         var pages = 0;
         var sent = 0;
@@ -58,6 +60,12 @@ internal static class DiffProbe
 
             foreach (var hunk in page.Hunks)
             {
+                if (hunk.OldCount > DiffPager.MaxSegmentLines || hunk.NewCount > DiffPager.MaxSegmentLines)
+                {
+                    problems.Add($"片段超过单段行数上界：旧 {hunk.OldCount} / 新 {hunk.NewCount}"
+                        + $"（上界 {DiffPager.MaxSegmentLines}）");
+                }
+
                 var partOld = Part(hunk.OldText, hunk.OldCount);
                 var partNew = Part(hunk.NewText, hunk.NewCount);
                 Check(partOld, oldLines, hunk.OldLine, hunk.OldCount, "旧", hunk.Clipped, problems);
@@ -106,6 +114,7 @@ internal static class DiffProbe
                 .Append(",\"oldLines\":").Append(oldLines.Length)
                 .Append(",\"newLines\":").Append(newLines.Length)
                 .Append(",\"changedLines\":").Append(diff.ChangedLines)
+                .Append(",\"blocks\":").Append(blocks.Count)
                 .Append(",\"totalHunks\":").Append(changed.Count)
                 .Append(",\"sent\":").Append(sent)
                 .Append(",\"pages\":").Append(pages)
@@ -119,7 +128,7 @@ internal static class DiffProbe
         }
         else
         {
-            ConsoleOut.Line($"改 {changed.Count} 处 / {diff.ChangedLines} 行；{pages} 页，"
+            ConsoleOut.Line($"改 {blocks.Count} 处 → {changed.Count} 段 / {diff.ChangedLines} 行；{pages} 页，"
                 + $"最大帧 {maxFrame:N0} B，最大块 {maxHunkBytes:N0} B"
                 + (diff.GaveUp ? "（有段落退化成整段替换）" : string.Empty));
         }
