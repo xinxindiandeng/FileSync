@@ -288,6 +288,18 @@ Check("合并页：选中文件时右栏是预览", filesVm.IsPreviewVisible && 
 Shot(new Window { Width = 1100, Height = 700, Content = new FilesView { DataContext = filesVm } },
     "page-files-preview-light-blue");
 
+// 第三屏：差异面板。5000 行如果逐行建控件，就是 5000 个 Border + 10000 个 TextBlock ——
+// 用户实际只看得到最上面几十行。这条断言直接数**真实建出来的** diffrow 节点，
+// 虚拟化一旦被改回普通 StackPanel 就会红（数字会跳到 5000）。
+filesVm.SelectForTests(filesVm.Locations[0], FirstFile(filesVm));
+filesVm.ShowDiffForTests(5000);
+var diffRows = 0;
+Shot(new Window { Width = 1100, Height = 700, Content = new FilesView { DataContext = filesVm } },
+    "page-files-diff-light-blue",
+    inspect: w => diffRows = w.GetVisualDescendants().OfType<Border>()
+        .Count(b => b.Classes.Contains("diffrow")));
+Check("差异面板：5000 行只建视口内的行（虚拟化生效）", diffRows is > 0 and < 200, $"diffrow={diffRows}");
+
 // 深色 + 非默认强调色：合并页里「共享与权限」卡片、"不共享"徽标、失败表头都吃语义槽，
 // 只看浅色会漏掉对比度问题（上一轮侧栏「冲突」就是这么漏的）。
 Accent("violet", ThemeVariant.Dark);

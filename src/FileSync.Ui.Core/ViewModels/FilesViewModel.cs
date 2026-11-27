@@ -148,7 +148,11 @@ public sealed class FilesViewModel : PageViewModel
     /// <summary>左侧位置列表：本地文件夹 + 已配对设备。</summary>
     public ObservableCollection<LocationItemViewModel> Locations { get; } = [];
     public ObservableCollection<FileNodeViewModel> Roots { get; } = [];
-    public ObservableCollection<DiffLineViewModel> DiffLines { get; } = [];
+    /// <summary>
+    /// 差异行。用范围集合是必要的：一页改动动辄几千行，<see cref="ObservableCollection{T}"/>
+    /// 逐条 Add 会把每一次都变成一次列表通知 + 一次布局。
+    /// </summary>
+    public RangeObservableCollection<DiffLineViewModel> DiffLines { get; } = [];
     public ObservableCollection<FailureItemViewModel> Failures { get; } = [];
 
     /// <summary>共享白名单的勾选项：已配对设备。一个都不勾 = 收窄到"所有已配对设备"。</summary>
@@ -672,6 +676,31 @@ public sealed class FilesViewModel : PageViewModel
         SelectedLocation = location;
         _refreshing = false;
         SelectedNode = node;
+    }
+
+    /// <summary>
+    /// 渲染接缝：直接摆好差异面板（正常路径要先发 IPC 取块，离屏环境没有 daemon）。
+    /// 行数由调用方给，是给「一次渲染多少个节点」那条断言用的。
+    /// </summary>
+    internal void ShowDiffForTests(int lines)
+    {
+        var batch = new List<DiffLineViewModel>(lines);
+        for (var i = 0; i < lines; i++)
+        {
+            // 每 100 行插一个块头：真实使用里没有块头就没有行号参照，截图要能评到它。
+            if (i % 100 == 0)
+            {
+                batch.Add(DiffLineViewModel.Note($"@@ 第 {i + 1} 行起改写 10 行 @@"));
+            }
+
+            var kind = i % 3 == 0 ? DiffKind.Removed : DiffKind.Added;
+            batch.Add(new DiffLineViewModel(new DiffLine(kind, $"2026-11-27T23:40:{i % 60:00} INFO  sync chunk {i}")));
+        }
+
+        DiffLines.AddRange(batch);
+        DiffHeader = "big.log · 历史版本 2026-11-27 23:40";
+        DiffMessage = $"共 {lines} 行";
+        IsDiffVisible = true;
     }
 
     /// <summary>
@@ -1322,10 +1351,8 @@ public sealed class FilesViewModel : PageViewModel
             return;
         }
 
-        foreach (var line in lines)
-        {
-            DiffLines.Add(new DiffLineViewModel(line));
-        }
+        // 老 daemon 的整份对比：最多 LineDiff.MaxLines 行，仍然一次追加完，不逐条通知。
+        DiffLines.AddRange(lines.Select(line => new DiffLineViewModel(line)).ToList());
 
         DiffHeader = $"{_diffPath} · 历史版本 {compare.VersionLabel}";
         DiffMessage = compare.Truncated
@@ -1368,10 +1395,14 @@ public sealed class FilesViewModel : PageViewModel
             return;
         }
 
+        // 先在这边攒齐，再一次性追加：整页一条通知，而不是每行一条。
+        var batch = new List<DiffLineViewModel>(page.Hunks.Length * 4);
         foreach (var hunk in page.Hunks)
         {
-            AppendHunk(hunk);
+            AppendHunk(hunk, batch);
         }
+
+        DiffLines.AddRange(batch);
 
         _diffTotal = page.TotalHunks;
         _diffNext = page.Next;
@@ -1399,10 +1430,14 @@ public sealed class FilesViewModel : PageViewModel
     }
 
     /// <summary>
-    /// 把一处改动渲染成"块头 + 旧侧行 + 新侧行"。
+    /// 把一处改动渲染成"块头 + 旧侧行 + 新侧行"，追加到本批的临时列表。
     /// 块头把行号说清楚是必要的：不显示未改动的行之后，读者唯一的定位依据就是它。
     /// </summary>
-    private void AppendHunk(DiffHunkDto hunk)
+    /// <remarks>
+    /// 收集到 <paramref name="batch"/> 而不是直接写 <c>DiffLines</c>：一页几千行，
+    /// 逐条 Add 会让列表收到几千次通知，整页一次 <c>AddRange</c> 只发一条。
+    /// </remarks>
+    private static void AppendHunk(DiffHunkDto hunk, List<DiffLineViewModel> batch)
     {
         var head = hunk.OldCount == 0
             ? $"@@ 在第 {hunk.OldLine} 行前新增 {hunk.NewCount} 行 @@"
@@ -1411,21 +1446,21 @@ public sealed class FilesViewModel : PageViewModel
                 : hunk.OldCount == hunk.NewCount
                     ? $"@@ 第 {hunk.OldLine} 行起改写 {hunk.OldCount} 行 @@"
                     : $"@@ 第 {hunk.OldLine} 行起 {hunk.OldCount} 行 → 第 {hunk.NewLine} 行起 {hunk.NewCount} 行 @@";
-        DiffLines.Add(DiffLineViewModel.Note(head));
+        batch.Add(DiffLineViewModel.Note(head));
 
         foreach (var line in SplitPart(hunk.OldText, hunk.OldCount))
         {
-            DiffLines.Add(new DiffLineViewModel(new DiffLine(DiffKind.Removed, line)));
+            batch.Add(new DiffLineViewModel(new DiffLine(DiffKind.Removed, line)));
         }
 
         foreach (var line in SplitPart(hunk.NewText, hunk.NewCount))
         {
-            DiffLines.Add(new DiffLineViewModel(new DiffLine(DiffKind.Added, line)));
+            batch.Add(new DiffLineViewModel(new DiffLine(DiffKind.Added, line)));
         }
 
         if (hunk.Clipped)
         {
-            DiffLines.Add(DiffLineViewModel.Note("…（该块过大，只显示了一部分；完整内容请看「预览」）"));
+            batch.Add(DiffLineViewModel.Note("…（该块过大，只显示了一部分；完整内容请看「预览」）"));
         }
     }
 

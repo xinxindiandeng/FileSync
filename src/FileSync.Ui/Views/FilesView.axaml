@@ -178,7 +178,18 @@
                             BorderBrush="{DynamicResource BorderBrushSoft}" BorderThickness="1"
                             CornerRadius="{DynamicResource RadiusMd}" ClipToBounds="True">
                         <ScrollViewer HorizontalScrollBarVisibility="Auto">
+                            <!--
+                                虚拟化是必需的：一页改动可能有几千行，普通 StackPanel 会把每一行都建成
+                                Border + 2 个 TextBlock（4000 行 ≈ 12000 个控件），光创建就够卡一下。
+                                差异行是 NoWrap 单行、高度一致，正好满足虚拟化对"等高"的前提。
+                                渲染门禁里有一条断言直接数 diffrow 的实际节点数，防止这里被改回 StackPanel。
+                            -->
                             <ItemsControl ItemsSource="{Binding DiffLines}" Margin="8,8">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                        <VirtualizingStackPanel />
+                                    </ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate x:DataType="vm:DiffLineViewModel">
                                         <Border Classes="diffrow"

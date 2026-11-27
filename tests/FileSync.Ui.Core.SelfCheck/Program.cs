@@ -303,6 +303,41 @@ listStore.Apply(Envelope.Push("folder.progress", 2, NdjsonCodec.ToElement(
 listVm.Refresh();
 Check("内容变化时位置行会更新", listVm.Locations[0].Failures == 3 && listVm.Locations[0].HasFailures);
 
+Console.WriteLine("== 差异行批量追加：一页只发一条通知 ==");
+// 一次对比的改动可以有几千行。ObservableCollection 的 Add 每条发一次 CollectionChanged，
+// 列表控件收到一次就插一次 + 布局一次 —— 4000 行就是 4000 轮。这里同时跑朴素集合做对照，
+// 证明"只发一条"不是因为集合本来就不发通知。
+const int Rows = 4000;
+var naive = new System.Collections.ObjectModel.ObservableCollection<int>();
+var naiveNotifications = 0;
+naive.CollectionChanged += (_, _) => naiveNotifications++;
+for (var i = 0; i < Rows; i++)
+{
+    naive.Add(i);
+}
+
+var ranged = new FileSync.Ui.Core.Mvvm.RangeObservableCollection<int>();
+var rangedNotifications = 0;
+var rangedSpan = -1;
+ranged.CollectionChanged += (_, e) =>
+{
+    rangedNotifications++;
+    if (e.Action == System.Collections.Specialized.NotifyCollectionChangedAction.Add)
+    {
+        rangedSpan = e.NewItems?.Count ?? -1;
+    }
+};
+
+ranged.AddRange(Enumerable.Range(0, Rows).ToList());
+Check($"朴素集合逐条 Add 发 {naiveNotifications} 次通知（对照，应为 {Rows}）", naiveNotifications == Rows);
+Check($"批量追加只发 {rangedNotifications} 条通知（应为 1）", rangedNotifications == 1);
+Check($"这条通知带的是全量范围（NewItems={rangedSpan}，应为 {Rows}）", rangedSpan == Rows);
+Check("内容与顺序不变", ranged.Count == Rows && ranged[0] == 0 && ranged[Rows - 1] == Rows - 1);
+
+// 续取时行为必须是"追加"而不是"重建"：重建会让视口跳回顶部，也会让已渲染的行全部重做。
+ranged.AddRange([Rows]);
+Check("续取是追加，不重置已有行", ranged.Count == Rows + 1 && rangedNotifications == 2 && ranged[0] == 0);
+
 Console.WriteLine("== 设置防抖：第二次改设置不能崩 ==");
 // QueueApply 每次都 Cancel 上一个防抖句柄。若上一次防抖已经到期并把 CTS 释放了，
 // Cancel() 会抛 ObjectDisposedException —— 而且是从属性 setter 里抛出来的，
