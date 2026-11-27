@@ -199,11 +199,24 @@ public sealed class DaemonData : IAsyncDisposable
     private const int FileListLimit = 500;
 
     /// <summary>
-    /// 预览/比较的读取上限（<c>preview.maxBytes</c>，默认 256 KiB，可配）；
-    /// 本地读盘与远端拉块用同一个值。超出只标记截断，不把几十 MB 内容塞进 IPC 帧。
-    /// 上界受 IPC 帧上限约束（1 MiB 的一半，见 <see cref="PreviewSection.UpperBytes"/>）。
+    /// 预览的**总量**预算（<c>preview.maxBytes</c>，默认 256 KiB，可配）。
+    /// 单页装多少由帧约束决定（<see cref="PreviewPager.MaxPageBytes"/>），界面按页续取。
     /// </summary>
     private int PreviewMaxBytes => _config.Preview.MaxBytes;
+
+    /// <summary>
+    /// 单页的上限：老接口（整份返回）不能超过一帧，所以按单页预算收口。
+    /// 新接口（<c>files.preview.page</c>）逐页取，不受这条限制。
+    /// </summary>
+    private int PreviewFirstPageBytes => Math.Min(PreviewMaxBytes, PreviewPager.MaxPageBytes);
+
+    /// <summary>
+    /// 比较的两侧共用一个响应帧，所以每侧只能拿"整帧预算的一半再打点折"：
+    /// 最坏转义 2× 时 240 KiB × 2 侧 × 2 = 960 KiB，仍在一帧之内。
+    /// 拿 <see cref="PreviewMaxBytes"/> 直接当每侧上限，两个 256 KiB 的换行密集文件就会被
+    /// 判成"超过帧上限"——那是配置说得太大，不是文件有问题。
+    /// </summary>
+    private int CompareSideBytes => Math.Min(PreviewMaxBytes, 240 * 1024);
 
     public async ValueTask<FileListResultDto> FilesAsync(string id, CancellationToken ct)
     {
@@ -227,7 +240,30 @@ public sealed class DaemonData : IAsyncDisposable
     }
 
     public ValueTask<FilePreviewDto> PreviewFileAsync(FileReadDto request, CancellationToken ct) =>
-        ReadPreviewAsync(FindFolder(request.FolderId), request.RelativePath, ct);
+        ReadPreviewAsync(FindFolder(request.FolderId), request.RelativePath, PreviewFirstPageBytes, ct);
+
+    /// <summary>
+    /// 分页预览：界面按 <c>Next</c> 续取，直到 <c>Next == Size</c> 或 <c>Truncated</c>。
+    /// 只读，不进索引、不生成版本快照（与整份预览语义一致）。
+    /// </summary>
+    public ValueTask<PreviewPageDto> PreviewPageAsync(PreviewPageRequestDto request, CancellationToken ct)
+    {
+        var folder = FindFolder(request.FolderId);
+        var rel = (request.RelativePath ?? string.Empty).Replace('\\', '/');
+        if (PathGuard.Check(rel) != PathCheck.Ok)
+        {
+            throw new IpcFaultException("FS-4004", "相对路径不合法");
+        }
+
+        return PreviewReader.ReadPageAsync(
+            PathGuard.Join(folder.Path, rel),
+            rel,
+            request.Offset,
+            request.Length,
+            PreviewMaxBytes,
+            request.Token ?? string.Empty,
+            ct);
+    }
 
     /// <summary>
     /// 远端目录树：按需拨号到已配对设备的 --serve，读一份索引就关。
@@ -287,7 +323,7 @@ public sealed class DaemonData : IAsyncDisposable
     public async ValueTask<FileCompareDto> CompareFileAsync(FileReadDto request, CancellationToken ct)
     {
         var folder = FindFolder(request.FolderId);
-        var local = await ReadPreviewAsync(folder, request.RelativePath, ct).ConfigureAwait(false);
+        var local = await ReadPreviewAsync(folder, request.RelativePath, CompareSideBytes, ct).ConfigureAwait(false);
         if (local.Message is not null)
         {
             return new FileCompareDto(request.RelativePath, null, null, null, false, false, local.Message);
@@ -309,7 +345,7 @@ public sealed class DaemonData : IAsyncDisposable
         }
 
         var latest = versions[0];
-        var old = await ReadTextAsync(latest.FullPath, ct).ConfigureAwait(false);
+        var old = await ReadTextAsync(latest.FullPath, CompareSideBytes, ct).ConfigureAwait(false);
         return new FileCompareDto(
             request.RelativePath,
             local.Text,
@@ -323,6 +359,7 @@ public sealed class DaemonData : IAsyncDisposable
     private async ValueTask<FilePreviewDto> ReadPreviewAsync(
         FolderSection folder,
         string relativePath,
+        int maxBytes,
         CancellationToken ct)
     {
         var rel = (relativePath ?? string.Empty).Replace('\\', '/');
@@ -331,23 +368,23 @@ public sealed class DaemonData : IAsyncDisposable
             return new FilePreviewDto(rel, 0, DateTimeOffset.MinValue, null, false, false, "相对路径不合法");
         }
 
-        var read = await ReadTextAsync(PathGuard.Join(folder.Path, rel), ct).ConfigureAwait(false);
+        var read = await ReadTextAsync(PathGuard.Join(folder.Path, rel), maxBytes, ct).ConfigureAwait(false);
         return new FilePreviewDto(rel, read.Size, read.MtimeUtc, read.Text, read.Binary, read.Truncated, read.Message);
     }
 
     /// <summary>
-    /// 最多读 <see cref="PreviewMaxBytes"/>；含 NUL 就当二进制（不猜编码、不塞乱码）。
+    /// 最多读 <paramref name="maxBytes"/>；含 NUL 就当二进制（不猜编码、不塞乱码）。
     /// 打开时带 ReadWrite/Delete 共享，避免和正在跑的全量扫描抢文件。
     /// </summary>
     private async ValueTask<(string? Text, bool Binary, bool Truncated, long Size,
-        DateTimeOffset MtimeUtc, string? Message)> ReadTextAsync(string fullPath, CancellationToken ct)
+        DateTimeOffset MtimeUtc, string? Message)> ReadTextAsync(string fullPath, int maxBytes, CancellationToken ct)
     {
         try
         {
             await using var stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read,
                 FileShare.ReadWrite | FileShare.Delete, 81920, useAsync: true);
             var size = stream.Length;
-            var count = (int)Math.Min(size, PreviewMaxBytes);
+            var count = (int)Math.Min(size, maxBytes);
 
             // 256 KB 会直接进 LOH；预览每点一次都新分配就等于给 GC 送 Gen2（M1-07）。
             // 缓冲是请求内短命的，池化后归还即可，不需要动生命周期。

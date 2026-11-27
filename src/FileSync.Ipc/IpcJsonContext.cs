@@ -48,6 +48,8 @@ namespace FileSync.Ipc;
 [JsonSerializable(typeof(FileListResultDto))]
 [JsonSerializable(typeof(FileReadDto))]
 [JsonSerializable(typeof(FilePreviewDto))]
+[JsonSerializable(typeof(PreviewPageRequestDto))]
+[JsonSerializable(typeof(PreviewPageDto))]
 [JsonSerializable(typeof(FileCompareDto))]
 [JsonSerializable(typeof(RemoteDeviceRefDto))]
 [JsonSerializable(typeof(RemoteReadDto))]

@@ -273,11 +273,11 @@ public static class ConfigLoader
             throw new ConfigException($"并发连接数 {limits.Connections} 不在 1–64 之间", ErrorCode.ConfigInvalid);
         }
 
-        if (preview.MaxBytes is < PreviewSection.MinBytes or > PreviewSection.UpperBytes)
+        if (preview.MaxBytes is < PreviewSection.MinBytes or > PreviewSection.TotalUpperBytes)
         {
             throw new ConfigException(
-                $"预览上限 {preview.MaxBytes} 不在 {PreviewSection.MinBytes}–{PreviewSection.UpperBytes} 之间"
-                + "（上界是 IPC 帧上限的一半：预览文本要装进一帧发给界面）",
+                $"预览上限 {preview.MaxBytes} 不在 {PreviewSection.MinBytes}–{PreviewSection.TotalUpperBytes} 之间"
+                + "（这是**总量**：界面按页续取，单页受 IPC 帧约束自动切分）",
                 ErrorCode.ConfigInvalid);
         }
 

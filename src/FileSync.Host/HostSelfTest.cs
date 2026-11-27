@@ -188,16 +188,19 @@ internal static class HostSelfTest
             }
         });
 
-        // preview.maxBytes 的三态：缺省、下限、上限。上界不是拍脑袋 —— 预览文本要装进
-        // 1 MiB 的 IPC 帧（换行密集的 ASCII 转义后翻倍），超过一半就注定装不下。
+        // preview.maxBytes 现在是**总量**（界面按页续取），所以一帧装不下不再是它的天条：
+        // 1 MiB 合法（默认 256 KiB 的 4 倍），超过 16 MiB 才是"读不动"的产品上限。
         Check("配置：preview 缺省 = 256 KiB", () =>
             ConfigLoader.Parse("""{"folders":[]}""").Preview.MaxBytes == PreviewSection.DefaultBytes);
 
         Check("配置：preview.maxBytes 低于 4 KiB 判错", () =>
             ParseThrows("""{"preview":{"maxBytes":1024},"folders":[]}"""));
 
-        Check("配置：preview.maxBytes 超过 512 KiB 判错（IPC 帧装不下）", () =>
-            ParseThrows("""{"preview":{"maxBytes":1048576},"folders":[]}"""));
+        Check("配置：preview.maxBytes 1 MiB 合法（分页后不再受单帧限制）", () =>
+            ConfigLoader.Parse("""{"preview":{"maxBytes":1048576},"folders":[]}""").Preview.MaxBytes == 1048576);
+
+        Check("配置：preview.maxBytes 超过 16 MiB 判错", () =>
+            ParseThrows("""{"preview":{"maxBytes":16777217},"folders":[]}"""));
 
         Check("索引收件箱：正常两批能收齐", () =>
         {
@@ -258,6 +261,65 @@ internal static class HostSelfTest
         }
 
         Check("帧：超限即拒绝", () => oversizedRejected);
+
+        // ───────── 分页预览：真实文件、走 PreviewReader 本身 ─────────
+        // 这里验三件"算不出来只能量"的事：拼得回去、每页装得进帧、跨页改了会被判死。
+        var pageDir = Path.Join(Path.GetTempPath(), "fsync-preview-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(pageDir);
+        var pageFile = Path.Join(pageDir, "big.log");
+        await File.WriteAllTextAsync(
+            pageFile,
+            string.Concat(Enumerable.Repeat("2026-11-27T10:00:00 INFO 同步 abcdefghijklmnopqrstuvwxyz\n", 20000)),
+            Encoding.UTF8);
+
+        var pageSize = new FileInfo(pageFile).Length;
+        var pageBudget = (int)Math.Min(pageSize, PreviewSection.TotalUpperBytes);
+        var assembled = 0L;
+        var pageCount = 0;
+        var framePeak = 0;
+        var pageToken = string.Empty;
+        var pageOffset = 0L;
+        while (pageOffset < pageSize)
+        {
+            var page = await PreviewReader
+                .ReadPageAsync(pageFile, "big.log", pageOffset, 0, pageBudget, pageToken, CancellationToken.None)
+                .ConfigureAwait(false);
+
+            pageToken = page.Token;
+            assembled += page.Next - page.Offset;
+            pageOffset = page.Next;
+            pageCount++;
+
+            framePeak = Math.Max(framePeak, NdjsonCodec.Serialize(
+                Envelope.Reply(1, NdjsonCodec.ToElement(page, IpcJsonContext.Relaxed.PreviewPageDto))).Length);
+
+            if (pageCount > 100)
+            {
+                break; // 切点没前进就会在这里停住，而不是把自检挂死
+            }
+        }
+
+        Check("分页：逐页读完的总字节 = 文件大小", () => assembled == pageSize && pageCount > 1);
+        Check("分页：每页序列化后装得进一帧", () => framePeak < IpcProtocol.MaxFrameBytes);
+
+        var head = await PreviewReader
+            .ReadPageAsync(pageFile, "big.log", 0, 0, pageBudget, string.Empty, CancellationToken.None)
+            .ConfigureAwait(false);
+        await File.AppendAllTextAsync(pageFile, "changed\n", Encoding.UTF8);
+        var staleCode = string.Empty;
+        try
+        {
+            _ = await PreviewReader
+                .ReadPageAsync(pageFile, "big.log", head.Next, 0, pageBudget, head.Token, CancellationToken.None)
+                .ConfigureAwait(false);
+        }
+        catch (IpcFaultException ex)
+        {
+            staleCode = ex.Code;
+        }
+
+        Check("分页：跨页内容变了判 FS-4090（不缝两份内容）", () => staleCode == "FS-4090");
+        Directory.Delete(pageDir, recursive: true);
 
         // ───────── 线路编码与写侧帧守卫（preview.maxBytes 的两道前置约束）─────────
         // 预览文本要作为 NDJSON 帧发给界面。默认 JSON 编码器把每个中文字符写成 \uXXXX

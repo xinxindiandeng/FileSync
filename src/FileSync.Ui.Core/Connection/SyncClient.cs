@@ -137,6 +137,24 @@ public sealed class SyncClient : IAsyncDisposable
             IpcJsonContext.Relaxed.FilePreviewDto,
             ct);
 
+    /// <summary>
+    /// 分页预览的一页。daemon 支持 <c>files.preview.page</c> 时界面才走这条路
+    /// （能力位缺失说明是老 daemon，退回整份预览，不猜测）。
+    /// </summary>
+    public Task<PreviewPageDto> PreviewPageAsync(
+        string folderId,
+        string relativePath,
+        long offset,
+        string token,
+        CancellationToken ct) =>
+        _ipc.RequestAsync(
+            IpcProtocol.Methods.FilesPreviewPage,
+            Param(
+                new PreviewPageRequestDto(folderId, relativePath, offset, 0, token ?? string.Empty),
+                IpcJsonContext.Relaxed.PreviewPageRequestDto),
+            IpcJsonContext.Relaxed.PreviewPageDto,
+            ct);
+
     /// <summary>与最近一份历史版本比较。</summary>
     public Task<FileCompareDto> CompareFileAsync(string folderId, string relativePath, CancellationToken ct) =>
         _ipc.RequestAsync(

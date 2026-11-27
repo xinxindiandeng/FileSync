@@ -122,7 +122,10 @@ internal static class RemoteBrowser
 
         var connection = dial.Connection!;
         var pipeline = new BlockPipeline(connection, credits: 16, timeout: TimeSpan.FromSeconds(30));
-        var session = new Session(identity, connector, connection, pipeline, config.Preview.MaxBytes);
+        // 远端预览仍是"整份返回"，所以只能取单页预算：配置里的 maxBytes 现在是总量，
+        // 直接拿来当缓冲上限会让 16 MiB 的配置把响应撑爆一帧（远端分页尚未接，见 docs 记录）。
+        var session = new Session(identity, connector, connection, pipeline,
+            Math.Min(config.Preview.MaxBytes, PreviewPager.MaxPageBytes));
 
         try
         {

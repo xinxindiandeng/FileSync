@@ -69,6 +69,20 @@ try
         return await IndexerCommand.ListFoldersAsync(configPath, ArgValue(args, "--db"), json, CancellationToken.None);
     }
 
+    // 分页预览探针（离线命令，只读）：把真实文件逐页读完，报告页数/字节数/最大帧字节。
+    //   fsyncd --preview-probe <文件> [--max-bytes N] [--mutate] [--json]
+    // --mutate 在第一页后改动文件，用来验证"跨页内容变了会被判 FS-4090"。
+    var probePath = ArgValue(args, "--preview-probe");
+    if (probePath is not null)
+    {
+        return await PreviewProbe.RunAsync(
+            probePath,
+            int.TryParse(ArgValue(args, "--max-bytes"), out var probeMax) ? probeMax : PreviewSection.DefaultBytes,
+            args.Contains("--mutate"),
+            json,
+            CancellationToken.None);
+    }
+
     // 冲突证据查询（只读）：未解决冲突 + 两侧设备/大小/时间/全文哈希。
     //   fsyncd --conflicts [--folder <id>] [--db] [--config] [--json]
     if (args.Contains("--conflicts"))

@@ -118,8 +118,14 @@
                                Margin="0,8,0,0" TextTrimming="CharacterEllipsis" />
 
                     <Grid Grid.Row="2" RowDefinitions="Auto,*" Margin="0,8,0,0">
-                        <TextBlock Text="{Binding PreviewMessage}" Classes="muted" TextWrapping="Wrap"
-                                   Margin="0,0,0,8" />
+                        <Grid ColumnDefinitions="*,Auto">
+                            <TextBlock Text="{Binding PreviewMessage}" Classes="muted" TextWrapping="Wrap"
+                                       Margin="0,0,0,8" />
+                            <Button Grid.Column="1" Content="继续加载" Classes="ghost"
+                                    Command="{Binding LoadMoreCommand}"
+                                    IsVisible="{Binding CanLoadMore}"
+                                    Margin="8,0,0,8" VerticalAlignment="Top" />
+                        </Grid>
                         <Border Grid.Row="1" IsVisible="{Binding HasPreview}"
                                 Background="{DynamicResource SurfaceAltBrush}"
                                 BorderBrush="{DynamicResource BorderBrushSoft}" BorderThickness="1"

@@ -1019,6 +1019,56 @@ Check(
         && Redaction.HashPath("a/b.txt").Length == 8
         && Redaction.HashPath("a/b.txt").All(c => char.IsAsciiDigit(c) || (c >= 'A' && c <= 'F')));
 
+Console.WriteLine("== 预览分页切点 ==");
+
+// ① 行边界优先：窗口后半段有换行就切在换行之后。
+Check("分页：切在最后一个换行之后",
+    PreviewPager.Cut("aaa\nbbb\n"u8) is (8, true));
+
+// ② 换行太靠前（切了只前进一点点）不接受，退到字符边界。
+Check("分页：过早的换行不采用（避免每页只前进几字节）",
+    PreviewPager.Cut(("\n" + new string('a', 100)).Select(c => (byte)c).ToArray()) is (101, false));
+
+// ③ 单行超长：切点必须落在完整字符上，不能把三字节字符劈开。
+var singleLine = new List<byte>();
+singleLine.AddRange(Enumerable.Repeat((byte)'a', 100));
+singleLine.AddRange(System.Text.Encoding.UTF8.GetBytes("中"));
+singleLine.Add(0xE4); // 下一个"中"的首字节，故意不给完
+var cut1 = PreviewPager.Cut(singleLine.ToArray());
+var head1 = System.Text.Encoding.UTF8.GetString(singleLine.Take(cut1.Consumed).ToArray());
+Check("分页：切点不含半个字符（回退到 UTF-8 边界）",
+    cut1.Consumed == 103 && !head1.Contains('\uFFFD') && head1.EndsWith('中'));
+
+// ④ 完整字符留在本页，不被无谓回退。
+var wholeChar = singleLine.Take(103).ToArray();
+var cut2 = PreviewPager.Cut(wholeChar);
+Check("分页：完整字符不被推迟到下一页", cut2.Consumed == 103 && !cut2.AtLineStart);
+
+// ⑤ 逐页拼回去必须逐字节等于原文（分页唯一不可让步的性质）。
+var source = string.Join("\n", Enumerable.Range(0, 200).Select(i => $"第 {i} 行：内容 abcdefg"));
+var bytes = System.Text.Encoding.UTF8.GetBytes(source);
+var rebuilt = new List<byte>();
+var offset = 0;
+var pages = 0;
+while (offset < bytes.Length && pages < 1000)
+{
+    var take = Math.Min(97, bytes.Length - offset);
+    var (step, _) = PreviewPager.Cut(bytes.AsSpan(offset, take));
+    rebuilt.AddRange(bytes.AsSpan(offset, step).ToArray());
+    offset += step;
+    pages++;
+}
+
+Check("分页：所有页拼回与原文逐字节一致",
+    offset == bytes.Length && rebuilt.SequenceEqual(bytes) && pages > 1);
+
+// ⑥ 内容指纹：同内容同指纹，大小或时间变了就变。
+var stamp = new byte[] { 1, 2, 3 };
+Check("分页：指纹稳定", PreviewPager.Token(10, 5, stamp) == PreviewPager.Token(10, 5, stamp));
+Check("分页：指纹随大小/时间变化",
+    PreviewPager.Token(10, 5, stamp) != PreviewPager.Token(11, 5, stamp)
+    && PreviewPager.Token(10, 5, stamp) != PreviewPager.Token(10, 6, stamp));
+
 Console.WriteLine();
 Console.WriteLine(failures == 0 ? $"全部通过：{checks} 项检查" : $"失败 {failures} / {checks} 项");
 return failures == 0 ? 0 : 1;

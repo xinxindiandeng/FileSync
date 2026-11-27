@@ -10,7 +10,7 @@ src/FileSync.Host/DaemonData.cs	15
 src/FileSync.Host/DiagnosticsBundle.cs	7
 src/FileSync.Host/FailureCommands.cs	2
 src/FileSync.Host/FileLogSink.cs	3
-src/FileSync.Host/HostSelfTest.cs	17
+src/FileSync.Host/HostSelfTest.cs	18
 src/FileSync.Host/IndexerCommand.cs	5
 src/FileSync.Host/IpcServer.cs	18
 src/FileSync.Host/PeerCommand.cs	15
@@ -52,9 +52,10 @@ src/FileSync.Ui.Core/Mvvm/RelayCommand.cs	2
 src/FileSync.Ui.Core/State/AppearanceStore.cs	4
 src/FileSync.Ui.Core/ViewModels/ActivityViewModel.cs	1
 src/FileSync.Ui.Core/ViewModels/ConflictsViewModel.cs	1
-src/FileSync.Ui.Core/ViewModels/FilesViewModel.cs	5
+src/FileSync.Ui.Core/ViewModels/FilesViewModel.cs	7
 src/FileSync.Ui.Core/ViewModels/PeersViewModel.cs	2
 src/FileSync.Ui.Core/ViewModels/PermissionsViewModel.cs	1
 src/FileSync.Ui.Core/ViewModels/SettingsViewModel.cs	4
 src/FileSync.Ui.Core/ViewModels/ShellViewModel.cs	1
 src/FileSync.Ui.Core/ViewModels/SyncPlanViewModel.cs	1
+src/FileSync.Host/PreviewProbe.cs	2

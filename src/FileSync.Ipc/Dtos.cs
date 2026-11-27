@@ -214,6 +214,35 @@ public sealed record FilePreviewDto(
     bool Truncated,
     string? Message);
 
+/// <summary>
+/// 分页预览请求。Offset 是本页起点（字节），Length 为 0 表示"由服务端按帧预算决定"；
+/// Token 是上一页带回的内容指纹，跨页不一致时服务端拒发（文件在两页之间被改了）。
+/// </summary>
+public sealed record PreviewPageRequestDto(
+    string FolderId,
+    string RelativePath,
+    long Offset,
+    int Length = 0,
+    string Token = "");
+
+/// <summary>
+/// 分页预览的一页。<c>Next == Size</c> 表示到底；<c>Truncated</c> 表示命中总量上限
+/// （<c>preview.maxBytes</c>），两者不是一回事：前者"文件没了"，后者"按设置不再给"。
+/// <c>AtLineStart=false</c> 表示本页首字符不是行首（上一页把一行切断了，超大单行文件才会出现）。
+/// </summary>
+public sealed record PreviewPageDto(
+    string RelativePath,
+    long Size,
+    DateTimeOffset ModifiedAt,
+    long Offset,
+    long Next,
+    string Token,
+    string? Text,
+    bool AtLineStart,
+    bool Truncated,
+    bool Binary,
+    string? Message);
+
 /// <summary>远端浏览：按设备 ID 读取该设备 --serve 暴露的那一份索引。</summary>
 public sealed record RemoteDeviceRefDto(string DeviceId);
 

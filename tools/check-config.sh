@@ -185,13 +185,24 @@ else
 fi
 
 HUGE_PREVIEW="$WORK/huge-preview.json"
-printf '{ "preview": { "maxBytes": 1048576 }, "folders": [] }' > "$HUGE_PREVIEW"
+printf '{ "preview": { "maxBytes": 16777217 }, "folders": [] }' > "$HUGE_PREVIEW"
 huge_out="$(host --folders --config "$(to_win "$HUGE_PREVIEW")")"
 huge_code=$?
 if [ "$huge_code" -eq 5 ] && printf '%s' "$huge_out" | grep -q '预览上限'; then
-  ok "预览上限超过 512 KiB 判错（帧装不下）"
+  ok "预览上限超过 16 MiB 判错（这是产品上限，不是帧上限）"
 else
   bad "预览上限应返回 5" "exit=$huge_code｜$huge_out"
+fi
+
+# 分页之后 1 MiB 是合法的（以前它会撞 1 MiB 的 IPC 帧，现在按页续取）。
+BIG_PREVIEW="$WORK/big-preview.json"
+printf '{ "preview": { "maxBytes": 1048576 }, "folders": [] }' > "$BIG_PREVIEW"
+big_out="$(host --folders --config "$(to_win "$BIG_PREVIEW")")"
+big_code=$?
+if [ "$big_code" -eq 0 ]; then
+  ok "预览上限 1 MiB 合法（分页后不再受单帧限制）"
+else
+  bad "1 MiB 应当合法" "exit=$big_code｜$big_out"
 fi
 
 # ── 5. 离线模式（--db 且无 --config）不许碰用户配置 ──

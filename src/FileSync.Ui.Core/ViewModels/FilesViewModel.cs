@@ -42,6 +42,21 @@ public sealed class FilesViewModel : PageViewModel
     private string _previewMessage = string.Empty;
     private string _previewLanguage = "text";
     private bool _hasPreview;
+    private bool _canLoadMore;
+
+    /// <summary>
+    /// 已加载的预览文本。分页时按页追加 —— 用 StringBuilder 累加，
+    /// 每页只做一次 ToString（拼接字符串会让 16 MiB 预算变成 O(n²) 次拷贝）。
+    /// </summary>
+    private readonly System.Text.StringBuilder _previewBuffer = new();
+    private long _previewNext;
+    private string _previewToken = string.Empty;
+
+    /// <summary>
+    /// 预览代次。翻页/切文件/刷新都会自增：任何一页回来时代次不符就丢弃，
+    /// 避免"用户已经点了别的文件，上一份的第 3 页才飞回来"把内容拼错。
+    /// </summary>
+    private int _previewGeneration;
     private bool _isDiffVisible;
     private string _diffHeader = string.Empty;
     private string _diffMessage = string.Empty;
@@ -85,6 +100,7 @@ public sealed class FilesViewModel : PageViewModel
         CancelRemoveCommand = new RelayCommand(() => RemovePending = false);
         ApplyShareCommand = new AsyncRelayCommand(ApplyShareAsync, () => SelectedLocation is { IsRemote: false });
         ApplyAuthorityCommand = new AsyncRelayCommand(ApplyAuthorityAsync, CanApplyAuthority);
+        LoadMoreCommand = new AsyncRelayCommand(LoadMoreAsync, () => CanLoadMore);
         CloseDiffCommand = new RelayCommand(() =>
         {
             IsDiffVisible = false;
@@ -115,6 +131,9 @@ public sealed class FilesViewModel : PageViewModel
     public AsyncRelayCommand ApplyShareCommand { get; }
     public RelayCommand CloseDiffCommand { get; }
 
+    /// <summary>取下一页（只在 daemon 支持分页、且本页还没到总量上限时可执行）。</summary>
+    public AsyncRelayCommand LoadMoreCommand { get; }
+
     public IReadOnlyList<ShareChoice> ShareOptions => ShareChoices;
 
     public string StatusText { get => _statusText; private set => SetProperty(ref _statusText, value); }
@@ -124,6 +143,9 @@ public sealed class FilesViewModel : PageViewModel
     public string PreviewMessage { get => _previewMessage; private set => SetProperty(ref _previewMessage, value); }
     public string PreviewLanguage { get => _previewLanguage; private set => SetProperty(ref _previewLanguage, value); }
     public bool HasPreview { get => _hasPreview; private set => SetProperty(ref _hasPreview, value); }
+
+    /// <summary>还有下一页（视图据此显示「继续加载」）。</summary>
+    public bool CanLoadMore { get => _canLoadMore; private set => SetProperty(ref _canLoadMore, value); }
 
     /// <summary>当前位置是不是远端设备（视图据此显示"只读"提示、隐藏比较按钮）。</summary>
     public bool IsRemote => SelectedLocation?.IsRemote == true;
@@ -874,12 +896,17 @@ public sealed class FilesViewModel : PageViewModel
 
     private void ResetPreview()
     {
+        _previewGeneration++; // 作废在途的翻页请求，否则它们回来会把内容写进"已清空"的预览
+        _previewBuffer.Clear();
+        _previewNext = 0;
+        _previewToken = string.Empty;
         PreviewTitle = "选择一个文件预览";
         PreviewMeta = string.Empty;
         PreviewText = string.Empty;
         PreviewMessage = string.Empty;
         PreviewLanguage = "text";
         HasPreview = false;
+        CanLoadMore = false;
     }
 
     private async Task LoadPreviewAsync(FileNodeViewModel node)
@@ -890,38 +917,154 @@ public sealed class FilesViewModel : PageViewModel
             return;
         }
 
+        var generation = ++_previewGeneration;
         PreviewTitle = node.RelativePath;
         PreviewMeta = node.ModifiedText.Length > 0 ? $"{node.SizeText} · {node.ModifiedText}" : node.SizeText;
         PreviewLanguage = node.Language;
         HasPreview = false;
+        CanLoadMore = false;
         PreviewText = string.Empty;
         PreviewMessage = "正在读取…";
+        _previewBuffer.Clear();
+        _previewNext = 0;
+        _previewToken = string.Empty;
 
         try
         {
-            var preview = location.IsRemote
-                ? await Client.PreviewRemoteFileAsync(location.Id, node.RelativePath, CancellationToken.None)
-                    .ConfigureAwait(true)
-                : await Client.PreviewFileAsync(location.Id, node.RelativePath, CancellationToken.None)
-                    .ConfigureAwait(true);
+            // 远端预览仍是一次性整份（对端每次拨号 + 整份索索引，分页会把成本乘上页数）；
+            // 老 daemon 没有分页能力位，同样退回整份预览 —— 不猜、不降级成"看起来能用"。
+            if (location.IsRemote || !SupportsPaging)
+            {
+                var preview = location.IsRemote
+                    ? await Client.PreviewRemoteFileAsync(location.Id, node.RelativePath, CancellationToken.None)
+                        .ConfigureAwait(true)
+                    : await Client.PreviewFileAsync(location.Id, node.RelativePath, CancellationToken.None)
+                        .ConfigureAwait(true);
 
-            if (!ReferenceEquals(SelectedNode, node))
+                if (generation != _previewGeneration)
+                {
+                    return;
+                }
+
+                PreviewText = preview.Text ?? string.Empty;
+                HasPreview = preview.Text is not null;
+                PreviewMessage = preview.Message
+                    ?? (preview.Binary ? "二进制文件，不做文本预览"
+                        : preview.Truncated ? "内容较大，只显示了开头一部分（上限可在配置 preview.maxBytes 调整）" : string.Empty);
+                return;
+            }
+
+            var page = await Client
+                .PreviewPageAsync(location.Id, node.RelativePath, 0, string.Empty, CancellationToken.None)
+                .ConfigureAwait(true);
+
+            if (generation != _previewGeneration)
             {
                 return;
             }
 
-            PreviewText = preview.Text ?? string.Empty;
-            HasPreview = preview.Text is not null;
-            PreviewMessage = preview.Message
-                ?? (preview.Binary ? "二进制文件，不做文本预览"
-                    : preview.Truncated ? "内容较大，只显示了开头一部分（上限可在配置 preview.maxBytes 调整）" : string.Empty);
+            ApplyPage(page);
         }
         catch (Exception ex)
         {
+            if (generation != _previewGeneration)
+            {
+                return;
+            }
+
             HasPreview = false;
             PreviewMessage = $"预览失败：{ex.Message}";
         }
     }
+
+    /// <summary>daemon 是否支持分页预览。缺失即老 daemon：整份预览，不显示「继续加载」。</summary>
+    private bool SupportsPaging =>
+        Array.IndexOf(Client.Caps, IpcProtocol.Caps.FilesPreviewPage) >= 0;
+
+    private void ApplyPage(PreviewPageDto page)
+    {
+        _previewNext = page.Next;
+        _previewToken = page.Token;
+
+        if (page.Binary)
+        {
+            HasPreview = false;
+            CanLoadMore = false;
+            PreviewMessage = page.Message ?? "二进制文件，不做文本预览";
+            LoadMoreCommand.RaiseCanExecuteChanged();
+            return;
+        }
+
+        if (page.Text is { Length: > 0 })
+        {
+            _previewBuffer.Append(page.Text);
+            PreviewText = _previewBuffer.ToString();
+        }
+
+        HasPreview = _previewBuffer.Length > 0;
+        CanLoadMore = !page.Truncated && page.Next < page.Size;
+
+        PreviewMessage = page.Message
+            ?? (CanLoadMore
+                ? $"已显示 {FormatBytes(_previewNext)} / {FormatBytes(page.Size)}"
+                : page.Truncated ? "已到预览上限（配置 preview.maxBytes），后面的内容未加载" : string.Empty);
+
+        LoadMoreCommand.RaiseCanExecuteChanged();
+    }
+
+    private async Task LoadMoreAsync()
+    {
+        var location = SelectedLocation;
+        var node = SelectedNode;
+        if (location is null || node is null || location.IsRemote || !CanLoadMore)
+        {
+            return;
+        }
+
+        var generation = _previewGeneration;
+        CanLoadMore = false;
+        LoadMoreCommand.RaiseCanExecuteChanged();
+        PreviewMessage = "正在读取…";
+
+        try
+        {
+            var page = await Client
+                .PreviewPageAsync(location.Id, node.RelativePath, _previewNext, _previewToken, CancellationToken.None)
+                .ConfigureAwait(true);
+
+            if (generation != _previewGeneration)
+            {
+                return;
+            }
+
+            ApplyPage(page);
+        }
+        catch (IpcCommandException ex) when (ex.Code == "FS-4090")
+        {
+            // 两页之间文件被改了：已拼的内容不再是同一份文件，整份重来（一次）。
+            if (generation != _previewGeneration)
+            {
+                return;
+            }
+
+            await LoadPreviewAsync(node).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            if (generation != _previewGeneration)
+            {
+                return;
+            }
+
+            PreviewMessage = $"加载失败：{ex.Message}";
+            CanLoadMore = true;
+            LoadMoreCommand.RaiseCanExecuteChanged();
+        }
+    }
+
+    private static string FormatBytes(long bytes) => bytes >= 1024 * 1024
+        ? $"{bytes / (1024.0 * 1024.0):F1} MB"
+        : $"{bytes / 1024.0:F0} KB";
 
     private async Task CompareAsync()
     {

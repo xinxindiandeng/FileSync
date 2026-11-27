@@ -44,9 +44,14 @@ public sealed record AppConfig
 }
 
 /// <summary>
-/// 文件页"预览 / 比较"一次最多读多少字节（本地读盘与远端拉块用同一个值）。
+/// 预览/比较的**总量**预算（<c>preview.maxBytes</c>）。本地读盘与远端拉块用同一个值。
 /// 这是**用户会按文件类型调的**：源码目录想要更大，日志/数据目录保持默认 ——
 /// 所以它属于配置，而块大小、信用窗口那些协议常量不属于（见本文件头注释）。
+/// <para>
+/// 注意语义：它是"一次预览最多给界面多少"，**不是"一帧装多少"**。单页装多少由
+/// <see cref="FileSync.Core.PreviewPager.MaxPageBytes"/> 决定（480 KiB，受 1 MiB IPC 帧约束），
+/// 超出部分按页续取 —— 所以这里可以比一帧大得多。
+/// </para>
 /// </summary>
 public sealed record PreviewSection
 {
@@ -57,12 +62,10 @@ public sealed record PreviewSection
     public const int MinBytes = 4 * 1024;
 
     /// <summary>
-    /// 上限 = <b>IPC 帧上限（1 MiB）的一半</b>。这不是随手取整：
-    /// 预览文本要作为 NDJSON 帧发给界面，内容最坏情形（换行密集的 ASCII，换行 1→2 字节）会翻倍，
-    /// 超过一半就注定装不下 —— 那样的配置不是"调大预览"，是"让预览稳定变成报错"。
-    /// 装不下时的行为见 <c>IpcServer</c> 的降级：单条请求回明确错误，**不**断开整条界面连接。
+    /// 总量上限 16 MiB。这是**产品上限**而不是协议上限：再大界面也读不动，
+    /// 而且每次"继续加载"都要重新读盘 + 重新编码一帧，收益递减。
     /// </summary>
-    public const int UpperBytes = 512 * 1024;
+    public const int TotalUpperBytes = 16 * 1024 * 1024;
 
     public int MaxBytes { get; init; } = DefaultBytes;
 }
