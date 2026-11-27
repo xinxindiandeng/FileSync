@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Text;
 using FileSync.Core;
@@ -343,18 +344,29 @@ public sealed class DaemonData : IAsyncDisposable
                 FileShare.ReadWrite | FileShare.Delete, 81920, useAsync: true);
             var size = stream.Length;
             var count = (int)Math.Min(size, PreviewMaxBytes);
-            var buffer = new byte[count];
-            await stream.ReadExactlyAsync(buffer, ct).ConfigureAwait(false);
 
-            var binary = buffer.AsSpan(0, Math.Min(count, 8 * 1024)).IndexOf((byte)0) >= 0;
-            var text = binary ? null : Encoding.UTF8.GetString(buffer);
-            if (text is not null && text.Length > 0 && text[0] == '\uFEFF')
+            // 256 KB 会直接进 LOH；预览每点一次都新分配就等于给 GC 送 Gen2（M1-07）。
+            // 缓冲是请求内短命的，池化后归还即可，不需要动生命周期。
+            var buffer = ArrayPool<byte>.Shared.Rent(count);
+            try
             {
-                text = text[1..];
-            }
+                await stream.ReadExactlyAsync(buffer.AsMemory(0, count), ct).ConfigureAwait(false);
 
-            return (text, binary, size > count, size,
-                new DateTimeOffset(File.GetLastWriteTimeUtc(fullPath), TimeSpan.Zero), null);
+                var span = buffer.AsSpan(0, count);
+                var binary = span[..Math.Min(count, 8 * 1024)].IndexOf((byte)0) >= 0;
+                var text = binary ? null : Encoding.UTF8.GetString(span);
+                if (text is not null && text.Length > 0 && text[0] == '\uFEFF')
+                {
+                    text = text[1..];
+                }
+
+                return (text, binary, size > count, size,
+                    new DateTimeOffset(File.GetLastWriteTimeUtc(fullPath), TimeSpan.Zero), null);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException
             or System.Security.SecurityException or ArgumentException)

@@ -20,5 +20,6 @@
   -->
   <ItemGroup>
     <InternalsVisibleTo Include="FileSync.Ui.Render" />
+    <InternalsVisibleTo Include="FileSync.Ui.Core.SelfCheck" />
   </ItemGroup>
 </Project>

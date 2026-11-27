@@ -62,8 +62,8 @@ FaultInjection|tests/FileSync.FaultInjection/bin/Debug/net11.0/FileSync.FaultInj
 Protocol|tests/FileSync.Protocol.Tests/bin/Debug/net11.0/FileSync.Protocol.Tests.dll|46
 Scanner|tests/FileSync.Scanner.Tests/bin/Debug/net11.0/FileSync.Scanner.Tests.dll|59
 Storage|tests/FileSync.Storage.Tests/bin/Debug/net11.0/FileSync.Storage.Tests.dll|218
-Transport|tests/FileSync.Transport.Tests/bin/Debug/net11.0/FileSync.Transport.Tests.dll|60
-Ui.Core|tests/FileSync.Ui.Core.SelfCheck/bin/Debug/net11.0/FileSync.Ui.Core.SelfCheck.dll|48
+Transport|tests/FileSync.Transport.Tests/bin/Debug/net11.0/FileSync.Transport.Tests.dll|64
+Ui.Core|tests/FileSync.Ui.Core.SelfCheck/bin/Debug/net11.0/FileSync.Ui.Core.SelfCheck.dll|60
 "
 
 for row in $TESTS; do
@@ -93,10 +93,10 @@ SELF_LOG="$ROOT/out/test-host-selftest.log"
 dotnet "src/FileSync.Host/bin/Debug/net11.0/FileSync.Host.dll" --selftest > "$SELF_LOG" 2>&1
 self_code=$?
 self_pass="$(grep -c '^PASS' "$SELF_LOG" || true)"
-if [ "$self_code" -eq 0 ] && [ "$self_pass" -ge 83 ]; then
+if [ "$self_code" -eq 0 ] && [ "$self_pass" -ge 84 ]; then
   ok "daemon --selftest：$self_pass 项通过"
 else
-  bad "daemon --selftest：exit=$self_code PASS=$self_pass（下限 83）" "$(grep '^FAIL' "$SELF_LOG" | head -2 | tr '\n' ' ')"
+  bad "daemon --selftest：exit=$self_code PASS=$self_pass（下限 84）" "$(grep '^FAIL' "$SELF_LOG" | head -2 | tr '\n' ' ')"
 fi
 
 # 静态门禁（依赖边/禁用 API/UI 令牌/异常冻结清单等 10 项）已收敛到 gate.ps1；

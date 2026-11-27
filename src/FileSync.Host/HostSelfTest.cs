@@ -140,6 +140,69 @@ internal static class HostSelfTest
         Check("版本协商：同版本可连", () => IpcVersion.Negotiate([1], [1]) == 1);
         Check("版本协商：无交集拒绝", () => IpcVersion.Negotiate([1], [2]) is null);
 
+        // 热重载走 ConfigLoader.Parse（解析已读到的文本），不走 LoadAsync（会再读一次文件）。
+        // 两条路径必须同一套校验与文案，否则"文件加载能过、热重载判死"只会在改配置时暴露。
+        Check("配置：文本解析与文件读取同一套校验", () =>
+            ConfigLoader.Parse(
+                    """{"folders":[{"id":"f1","path":"C:/data","mode":"sendReceive"}]}""")
+                .Folders is [{ Id: "f1" }]);
+
+        Check("配置：文本解析同样执行语义校验（重复 id 判死）", () =>
+        {
+            try
+            {
+                ConfigLoader.Parse(
+                    """{"folders":[{"id":"dup","path":"C:/a"},{"id":"dup","path":"C:/b"}]}""");
+                return false;
+            }
+            catch (ConfigException)
+            {
+                return true;
+            }
+        });
+
+        Check("配置：语法错给出行列号（不是一句 ToString）", () =>
+        {
+            try
+            {
+                ConfigLoader.Parse("""{"folders":[}""");
+                return false;
+            }
+            catch (ConfigException ex)
+            {
+                return ex.Message.Contains("第 1 行", StringComparison.Ordinal);
+            }
+        });
+
+        Check("索引收件箱：正常两批能收齐", () =>
+        {
+            var inbox = new IndexInbox();
+            inbox.Accept(new IndexMessage { Folder = "f", Batch = 0, BatchCount = 2 });
+            inbox.Accept(new IndexMessage { Folder = "f", Batch = 1, BatchCount = 2 });
+            return inbox.Completion.Task.IsCompletedSuccessfully;
+        });
+
+        Check("索引收件箱：超上限时明确失败（而不是无限吃内存）", () =>
+        {
+            // 上限缩到 1 KiB，让两批各 900 字节的条目必然越界；真实默认值是 1 GiB。
+            var inbox = new IndexInbox(maxBytes: 1024);
+
+            var first = new IndexMessage { Folder = "f", Batch = 0, BatchCount = 2 };
+            first.Entries.Add(new WireFileEntry { Path = new string('a', 900) });
+            var second = new IndexMessage { Folder = "f", Batch = 1, BatchCount = 2 };
+            second.Entries.Add(new WireFileEntry { Path = new string('b', 900) });
+
+            inbox.Accept(first);
+            var notFaultedAfterFirst = !inbox.Completion.Task.IsFaulted;
+            var keptSecond = inbox.Accept(second);
+
+            // 第一条正常收下；第二条越界后必须：拒收 + 把已收的丢掉 + 用协议错误结束等待。
+            return notFaultedAfterFirst
+                   && !keptSecond
+                   && inbox.Completion.Task.IsFaulted
+                   && inbox.Completion.Task.Exception?.InnerException is ProtocolException;
+        });
+
         Check("信封：NDJSON 往返", () =>
         {
             var payload = NdjsonCodec.ToElement(

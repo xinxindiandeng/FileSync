@@ -574,7 +574,7 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
                         return;
                     }
 
-                    DropOldestProgressLocked();
+                    DropAllProgressLocked();
 
                     // ponytail: 队列里全是事件时宁可超出上限也不丢；
                     // 真遇到事件洪水再改成"按 seq 合并同源事件"。
@@ -587,8 +587,8 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
             _outboxSignal.Release();
         }
 
-        /// <summary>把最老的进度帧挤出去，给必须送达的事件让位。</summary>
-        private void DropOldestProgressLocked()
+        /// <summary>把**所有**进度帧挤出去，给必须送达的事件让位（不是只挤最老的一条）。</summary>
+        private void DropAllProgressLocked()
         {
             if (!_outbox.Any(e => e.Event == IpcProtocol.Events.FolderProgress))
             {

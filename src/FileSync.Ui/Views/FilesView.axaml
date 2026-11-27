@@ -192,7 +192,7 @@
                             <Button Content="暂停" Classes="ghost" Command="{Binding PauseCommand}" />
                             <Button Content="继续" Classes="ghost" Command="{Binding ResumeCommand}" />
                             <Button Content="重新扫描" Classes="ghost" Command="{Binding RescanCommand}" />
-                            <Button Content="移除" Classes="ghost" Command="{Binding RemoveCommand}" />
+                            <Button Content="移除" Classes="danger" Command="{Binding RemoveCommand}" />
                         </StackPanel>
                         <StackPanel Orientation="Horizontal" Spacing="8" IsVisible="{Binding RemovePending}">
                             <TextBlock Text="移除只会停止同步，磁盘上的文件不动。" Classes="muted"
@@ -200,6 +200,55 @@
                             <Button Content="确认移除" Classes="primary" Command="{Binding ConfirmRemoveCommand}" />
                             <Button Content="取消" Classes="ghost" Command="{Binding CancelRemoveCommand}" />
                         </StackPanel>
+
+                        <!-- 主从（权威）：回答"并发时谁说了算"。与共享是两条独立的轴。 -->
+                        <Border Classes="compare">
+                            <StackPanel Spacing="8">
+                                <Grid ColumnDefinitions="*,Auto">
+                                    <TextBlock Text="主从与裁决" Classes="h3" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="1" Text="{Binding AuthoritySummary}" Classes="micro"
+                                               VerticalAlignment="Center" />
+                                </Grid>
+
+                                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8">
+                                    <TextBlock Text="权威" Classes="muted" VerticalAlignment="Center" />
+                                    <ComboBox Grid.Column="1" HorizontalAlignment="Stretch"
+                                              ItemsSource="{Binding AuthorityOptions}"
+                                              SelectedItem="{Binding SelectedAuthority, Mode=TwoWay}">
+                                        <!-- 收起态只留标题：两行会顶到边框，说明本来就在卡片下方写了一遍。 -->
+                                        <ComboBox.SelectionBoxItemTemplate>
+                                            <DataTemplate x:DataType="vm:AuthorityChoice">
+                                                <TextBlock Text="{Binding Label}" VerticalAlignment="Center" />
+                                            </DataTemplate>
+                                        </ComboBox.SelectionBoxItemTemplate>
+                                        <ComboBox.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:AuthorityChoice">
+                                                <StackPanel Spacing="4">
+                                                    <TextBlock Text="{Binding Label}" />
+                                                    <TextBlock Text="{Binding Hint}" Classes="micro" />
+                                                </StackPanel>
+                                            </DataTemplate>
+                                        </ComboBox.ItemTemplate>
+                                    </ComboBox>
+                                    <Button Grid.Column="2" Content="应用" Classes="primary"
+                                            Command="{Binding ApplyAuthorityCommand}" />
+                                </Grid>
+
+                                <StackPanel Spacing="{DynamicResource Space8}" IsVisible="{Binding NeedsAuthorityPrimary}">
+                                    <TextBlock Text="主端（并发时保留谁的名字）" Classes="muted" />
+                                    <ComboBox ItemsSource="{Binding PrimaryOptions}"
+                                              SelectedItem="{Binding SelectedPrimary, Mode=TwoWay}">
+                                        <ComboBox.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:PrimaryChoice">
+                                                <TextBlock Text="{Binding Label}" />
+                                            </DataTemplate>
+                                        </ComboBox.ItemTemplate>
+                                    </ComboBox>
+                                </StackPanel>
+
+                                <TextBlock Classes="muted" TextWrapping="Wrap" Text="{Binding AuthorityHint}" />
+                            </StackPanel>
+                        </Border>
 
                         <!-- 共享与权限：回答"别的设备能看到这个目录吗、能做什么" -->
                         <Border Classes="compare">
@@ -212,8 +261,14 @@
 
                                 <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8">
                                     <TextBlock Text="访问级别" Classes="muted" VerticalAlignment="Center" />
-                                    <ComboBox Grid.Column="1" ItemsSource="{Binding ShareOptions}"
+                                    <ComboBox Grid.Column="1" HorizontalAlignment="Stretch"
+                                              ItemsSource="{Binding ShareOptions}"
                                               SelectedItem="{Binding SelectedShare, Mode=TwoWay}">
+                                        <ComboBox.SelectionBoxItemTemplate>
+                                            <DataTemplate x:DataType="vm:ShareChoice">
+                                                <TextBlock Text="{Binding Label}" VerticalAlignment="Center" />
+                                            </DataTemplate>
+                                        </ComboBox.SelectionBoxItemTemplate>
                                         <ComboBox.ItemTemplate>
                                             <DataTemplate x:DataType="vm:ShareChoice">
                                                 <StackPanel Spacing="4">
@@ -245,22 +300,19 @@
                                 </StackPanel>
 
                                 <!--
-                                    这句必须一直在：用户最自然的误解是"共享 = 对方能改我的文件"。
-                                    当前协议只有读方向，说清楚比让人自己试出来便宜得多。
+                                    规则说明收进折叠区：默认状态保持信息密度，想追究的人点开。
+                                    这两句不能删 —— 用户最自然的两个误解是"共享 = 对方能改我的文件"
+                                    和"不共享 = 对端连都连不上"。
                                 -->
-                                <!-- micro（TextSubtleBrush）在浅色下只有 2.5:1，别拿它写要读的说明。 -->
-                                <TextBlock Classes="muted" TextWrapping="Wrap"
-                                           Text="共享只开放读取（浏览目录、预览文本、按块取内容）。写入与删除还没有进协议，因此这里没有「可写」这一档 —— 加一档不生效的权限比不加更糟。" />
-
-                                <!--
-                                    准入层（TLS 阶段）在界面上原本完全没有痕迹，于是用户会以为"不共享"
-                                    等于"对端连都连不上"，或者反过来 —— 以为"改了配置还得重启"。
-                                    两句都是会让人做错决定的那种误解，所以写在这里。
-                                    注意别说满：用命令行开关 allow-unpaired 启动的那一次不受这里关闭影响。
-                                    （XML 注释里不能出现两个连续的短横，所以那个开关名不写全。）
-                                -->
-                                <TextBlock Classes="muted" TextWrapping="Wrap"
-                                           Text="只有已配对设备能连上本机：未配对的设备连 TLS 握手都会被拒，拿不到「你不在白名单里」这类原因。这里的改动在服务下一次被连接时生效，不必重启 --serve；但用 --allow-unpaired 启动的那一次不受这里关闭影响。" />
+                                <Expander Header="权限规则与边界" HorizontalAlignment="Stretch">
+                                    <StackPanel Spacing="8" Margin="0,8,0,0">
+                                        <!-- micro（TextSubtleBrush）在浅色下只有 2.5:1，别拿它写要读的说明。 -->
+                                        <TextBlock Classes="muted" TextWrapping="Wrap"
+                                                   Text="共享只开放读取（浏览目录、预览文本、按块取内容）。写入与删除还没有进协议，因此这里没有「可写」这一档 —— 加一档不生效的权限比不加更糟。" />
+                                        <TextBlock Classes="muted" TextWrapping="Wrap"
+                                                   Text="只有已配对设备能连上本机：未配对的设备连 TLS 握手都会被拒，拿不到「你不在白名单里」这类原因。这里的改动在服务下一次被连接时生效，不必重启 --serve；但用 --allow-unpaired 启动的那一次不受这里关闭影响。" />
+                                    </StackPanel>
+                                </Expander>
                             </StackPanel>
                         </Border>
 

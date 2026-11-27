@@ -86,6 +86,19 @@ public static class ConfigLoader
             throw new ConfigException($"读取配置失败：{PathGuard.SanitizeForLog(full)}", ErrorCode.IoFailure, ex);
         }
 
+        return Parse(text);
+    }
+
+    /// <summary>
+    /// 解析配置**文本**（已读到内存的那一份）。与 <see cref="LoadAsync"/> 共用同一套校验与文案 ——
+    /// 热重载那条路径必须能"解析我刚比对过的那份文本"，而不是再读一次文件：
+    /// 再读一次会引入"比对的是 T1、解析的是 T2"的窗口，且同步等待 <c>ReadAllTextAsync</c>
+    /// 会占住 TLS 回调线程。纯函数也让"配置坏了"这件事能直接测。
+    /// </summary>
+    public static AppConfig Parse(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+
         AppConfig? config;
         try
         {

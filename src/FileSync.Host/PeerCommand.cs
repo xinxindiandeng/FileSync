@@ -589,6 +589,13 @@ internal static class PeerCommand
                 ConsoleOut.Error($"等索引超时（{IndexTimeout.TotalSeconds:F0} s）：对端没有推送索引");
                 return 7;
             }
+            catch (ProtocolException ex)
+            {
+                // 对端说了话，但说的东西超出我们能安全接收的规模。这不是"没说话"（7），
+                // 也不是"对方拒绝"（8）—— 归到"会话/协议失败"这一档（6）。
+                ConsoleOut.Error(ex.Message);
+                return 6;
+            }
 
             var remote = IndexInbox.ToRemote(batches, out var dirs, out var dirTombstones, out var remoteEntries);
 
@@ -1859,8 +1866,26 @@ internal sealed record PeerResolveRequest(
 /// </summary>
 internal sealed class IndexInbox
 {
+    /// <summary>
+    /// 一次索引交换默认最多收多少字节。
+    ///
+    /// 这不是"安全上限"，而是**把 OOM 换成一句人能看懂的话**：对端是已配对设备，但
+    /// "已配对"不等于"不会推一份坏索引"——对端有 bug、误共享了整个盘、索引里有几百万条，
+    /// 都会让这里无限累积。1 GiB 约等于 500 万条中等条目，正常库连 100 MiB 都到不了。
+    /// </summary>
+    private const long DefaultMaxBytes = 1L << 30;
+
     private readonly Dictionary<uint, IndexMessage> _batches = [];
+    private readonly long _maxBytes;
     private uint _expected = 1;
+    private long _receivedBytes;
+    private bool _overflowed;
+
+    /// <summary><paramref name="maxBytes"/> 只给自检用：真实调用一律用默认值。</summary>
+    public IndexInbox(long maxBytes = DefaultMaxBytes)
+    {
+        _maxBytes = maxBytes;
+    }
 
     public TaskCompletionSource<IndexMessage[]> Completion { get; } =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1868,6 +1893,25 @@ internal sealed class IndexInbox
     /// <summary>收一批。返回 true 表示"同一批换了内容"（对端重推），调用方据此作废在途请求。</summary>
     public bool Accept(IndexMessage message)
     {
+        if (_overflowed)
+        {
+            return false;
+        }
+
+        // 按"解出来的大小"记账，不按帧长：一帧 8 MiB 可以展开成远超 8 MiB 的对象图。
+        _receivedBytes += message.CalculateSize();
+        if (_receivedBytes > _maxBytes)
+        {
+            _overflowed = true;
+
+            // 先把已收的丢掉再报错：留着它们等于"报完错还占着那份内存"。
+            _batches.Clear();
+            Completion.TrySetException(new ProtocolException(
+                $"对端索引超过 {_maxBytes >> 20} MiB（已收 {_receivedBytes >> 20} MiB，"
+                + $"批 {message.Batch}/{message.BatchCount}）：拒绝继续接收，避免把本机内存吃满"));
+            return false;
+        }
+
         if (message.BatchCount > 0)
         {
             _expected = message.BatchCount;

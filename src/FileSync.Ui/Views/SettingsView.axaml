@@ -8,7 +8,8 @@
              x:Class="FileSync.Ui.Views.SettingsView"
              x:DataType="vm:SettingsViewModel">
 
-    <ScrollViewer VerticalScrollBarVisibility="Auto">
+    <!-- 右侧留 12：覆盖式滚动条会压住贴边内容，这一条也是页面右内边距的一部分。 -->
+    <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,0,12,0">
         <StackPanel Spacing="16">
 
             <Border Classes="banner" IsVisible="{Binding RestartRequired}">
@@ -22,19 +23,22 @@
             <!-- 外观 -->
             <Border Classes="card">
                 <StackPanel>
-                    <TextBlock Text="外观" Classes="h3" Margin="0,0,0,4" />
+                    <StackPanel Spacing="{DynamicResource Space4}" Margin="0,0,0,8">
+                        <TextBlock Text="外观" Classes="h3" />
+                        <TextBlock Text="语言、主题、强调色与动效；改完立刻生效。" Classes="micro" />
+                    </StackPanel>
 
                     <Border Classes="settingrow">
                         <Grid ColumnDefinitions="*,Auto">
                             <TextBlock Text="语言" VerticalAlignment="Center" />
-                            <ComboBox Grid.Column="1" ItemsSource="{Binding Languages}"
+                            <ComboBox Grid.Column="1" Classes="field" ItemsSource="{Binding Languages}"
                                       SelectedItem="{Binding Language, Mode=TwoWay}" />
                         </Grid>
                     </Border>
                     <Border Classes="settingrow">
                         <Grid ColumnDefinitions="*,Auto">
                             <TextBlock Text="主题" VerticalAlignment="Center" />
-                            <ComboBox Grid.Column="1" ItemsSource="{Binding Themes}"
+                            <ComboBox Grid.Column="1" Classes="field" ItemsSource="{Binding Themes}"
                                       SelectedItem="{Binding Theme, Mode=TwoWay}" />
                         </Grid>
                     </Border>
@@ -44,7 +48,7 @@
                                 <TextBlock Text="强调色" />
                                 <TextBlock Text="按钮、选中项与进度条立刻跟随" Classes="micro" />
                             </StackPanel>
-                            <ComboBox Grid.Column="1" ItemsSource="{Binding Accents}"
+                            <ComboBox Grid.Column="1" Classes="field" ItemsSource="{Binding Accents}"
                                       SelectedItem="{Binding Accent, Mode=TwoWay}" />
                         </Grid>
                     </Border>
@@ -54,7 +58,7 @@
                                 <TextBlock Text="动效" />
                                 <TextBlock Text="减弱后只保留淡入，关闭后所有过渡立即完成" Classes="micro" />
                             </StackPanel>
-                            <ComboBox Grid.Column="1" ItemsSource="{Binding Motions}"
+                            <ComboBox Grid.Column="1" Classes="field" ItemsSource="{Binding Motions}"
                                       SelectedItem="{Binding Motion, Mode=TwoWay}" />
                         </Grid>
                     </Border>
@@ -64,7 +68,10 @@
             <!-- 行为 -->
             <Border Classes="card">
                 <StackPanel>
-                    <TextBlock Text="行为" Classes="h3" Margin="0,0,0,4" />
+                    <StackPanel Spacing="{DynamicResource Space4}" Margin="0,0,0,8">
+                        <TextBlock Text="行为" Classes="h3" />
+                        <TextBlock Text="随系统启动，以及关闭窗口后的去向。" Classes="micro" />
+                    </StackPanel>
 
                     <Border Classes="settingrow">
                         <Grid ColumnDefinitions="*,Auto">
@@ -84,12 +91,15 @@
             <!-- 网络 -->
             <Border Classes="card">
                 <StackPanel>
-                    <TextBlock Text="网络" Classes="h3" Margin="0,0,0,4" />
+                    <StackPanel Spacing="{DynamicResource Space4}" Margin="0,0,0,8">
+                        <TextBlock Text="网络" Classes="h3" />
+                        <TextBlock Text="监听端口与吞吐；限速填 0 表示不限速。" Classes="micro" />
+                    </StackPanel>
 
                     <Border Classes="settingrow">
                         <Grid ColumnDefinitions="*,Auto">
                             <TextBlock Text="监听端口" VerticalAlignment="Center" />
-                            <NumericUpDown Grid.Column="1" Minimum="1" Maximum="65535"
+                            <NumericUpDown Grid.Column="1" Classes="field" Minimum="1" Maximum="65535"
                                            Increment="1" Value="{Binding ListenPort, Mode=TwoWay}" />
                         </Grid>
                     </Border>
@@ -99,7 +109,7 @@
                                 <TextBlock Text="上传限速" />
                                 <TextBlock Text="KB/s，0 为不限速" Classes="micro" />
                             </StackPanel>
-                            <NumericUpDown Grid.Column="1" Minimum="0" Maximum="1000000"
+                            <NumericUpDown Grid.Column="1" Classes="field" Minimum="0" Maximum="1000000"
                                            Increment="100" Value="{Binding LimitUpKbps, Mode=TwoWay}" />
                         </Grid>
                     </Border>
@@ -109,14 +119,14 @@
                                 <TextBlock Text="下载限速" />
                                 <TextBlock Text="KB/s，0 为不限速" Classes="micro" />
                             </StackPanel>
-                            <NumericUpDown Grid.Column="1" Minimum="0" Maximum="1000000"
+                            <NumericUpDown Grid.Column="1" Classes="field" Minimum="0" Maximum="1000000"
                                            Increment="100" Value="{Binding LimitDownKbps, Mode=TwoWay}" />
                         </Grid>
                     </Border>
                     <Border Classes="settingrow last">
                         <Grid ColumnDefinitions="*,Auto">
                             <TextBlock Text="并发连接数" VerticalAlignment="Center" />
-                            <NumericUpDown Grid.Column="1" Minimum="1" Maximum="64"
+                            <NumericUpDown Grid.Column="1" Classes="field" Minimum="1" Maximum="64"
                                            Increment="1" Value="{Binding ConcurrentConnections, Mode=TwoWay}" />
                         </Grid>
                     </Border>
@@ -126,7 +136,10 @@
             <!-- 存储与日志 -->
             <Border Classes="card">
                 <StackPanel>
-                    <TextBlock Text="存储与日志" Classes="h3" Margin="0,0,0,4" />
+                    <StackPanel Spacing="{DynamicResource Space4}" Margin="0,0,0,8">
+                        <TextBlock Text="存储与日志" Classes="h3" />
+                        <TextBlock Text="索引位置与日志级别；索引路径改动需重启服务。" Classes="micro" />
+                    </StackPanel>
 
                     <Border Classes="settingrow">
                         <Grid ColumnDefinitions="*,Auto">
@@ -142,7 +155,7 @@
                     <Border Classes="settingrow last">
                         <Grid ColumnDefinitions="*,Auto">
                             <TextBlock Text="日志级别" VerticalAlignment="Center" />
-                            <ComboBox Grid.Column="1" ItemsSource="{Binding LogLevels}"
+                            <ComboBox Grid.Column="1" Classes="field" ItemsSource="{Binding LogLevels}"
                                       SelectedItem="{Binding LogLevel, Mode=TwoWay}" />
                         </Grid>
                     </Border>

@@ -243,9 +243,10 @@ internal sealed class ServeAccess
 
                 try
                 {
-                    // 握手回调是同步的，这里必须同步等：配置只有几 KB，且只在内容真的变过时发生。
-                    fresh = ConfigLoader.LoadAsync(_configPath, CancellationToken.None)
-                        .AsTask().GetAwaiter().GetResult();
+                    // 解析**刚才比对过的那份文本**：不再走 LoadAsync（它会再读一次文件，
+                    // 于是"比对的是 T1、解析的是 T2"，且同步等 ReadAllTextAsync 会占住
+                    // TLS 回调线程）。握手回调本来就是同步的，这里只需要一个纯解析。
+                    fresh = ConfigLoader.Parse(text);
                 }
                 catch (Exception ex)
                 {

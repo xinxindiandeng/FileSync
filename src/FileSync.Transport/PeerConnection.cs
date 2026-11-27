@@ -265,10 +265,35 @@ public sealed class PeerConnection : IAsyncDisposable
                 }
 
                 var header = _frameReader.LastHeader;
-                await onMessage(
-                    header.Type,
-                    header.Flags,
-                    buffer.Memory[..header.Length]).ConfigureAwait(false);
+                try
+                {
+                    await onMessage(
+                        header.Type,
+                        header.Flags,
+                        buffer.Memory[..header.Length]).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException && !ex.IsFatal())
+                {
+                    // 处理一条帧时抛异常（典型：帧内容解不出来）= 这条连接不能再用了，
+                    // 但**只该结束这一条连接**。上层是"接受下一条连接"的循环，让异常穿出去
+                    // 会把常驻的 --serve 一起带走 —— 一条坏帧就能停掉整个服务。
+                    // 不是静默吞掉：错误级日志带异常，返回值也让调用方把这次会话判成 Malformed。
+                    if (_log.IsEnabled(LogLevel.Error))
+                    {
+                        var peer = PeerId.ToBase32()[..16];
+                        _log.Log(
+                            LogEvents.FrameHandlerFailed,
+                            LogLevel.Error,
+                            $"处理帧失败（type={header.Type}，对端 {peer}…），断开该连接",
+                            [
+                                new LogField("type", header.Type.ToString()),
+                                new LogField("peer", peer),
+                            ],
+                            ex);
+                    }
+
+                    return FrameReadResult.Malformed;
+                }
             }
 
             return FrameReadResult.Eof;

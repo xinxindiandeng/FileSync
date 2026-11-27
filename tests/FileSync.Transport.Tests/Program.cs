@@ -240,6 +240,43 @@ Check("关闭后对端仍收到已入队的 Ping", await lateNonce.Task.WaitAsyn
 Check("对端随后才见 EOF", await lateLoop == FrameReadResult.Eof);
 await lateAccepted.Connection.DisposeAsync();
 
+// 处理一条帧时抛异常（典型：帧内容解不出来）**只该结束这条连接**。
+// 以前异常会穿出 RunReceiveLoopAsync —— 服务端是"接受下一条连接"的循环，
+// 于是一条坏帧就能把常驻的 --serve 一起带走。这里同时断言两件事：
+// ① 读循环用 Malformed 收场而不是把异常抛给调用方；② 服务端还能接下一连接。
+using var faultCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+var faultAccept = server.AcceptAsync(_ => true, faultCts.Token).AsTask();
+var faultDial = await client.DialAsync(serverPoint, identityA.Id, faultCts.Token);
+var faultAccepted = await faultAccept;
+
+var faultLoop = faultAccepted.Connection!.RunReceiveLoopAsync(
+    (_, _, _) => { throw new InvalidOperationException("帧内容解不出来"); },
+    faultCts.Token).AsTask();
+
+await faultDial.Connection!.SendAsync(new Ping { Nonce = 1 }, faultCts.Token);
+
+FrameReadResult faultResult;
+try
+{
+    faultResult = await faultLoop;
+}
+catch (InvalidOperationException)
+{
+    // 旧行为：异常穿出读循环。落到这里就是"一条坏帧能停掉服务"的那条路。
+    faultResult = FrameReadResult.Ok;
+}
+
+Check("处理帧抛异常 → 读循环以 Malformed 收场", faultResult == FrameReadResult.Malformed);
+await faultDial.Connection.DisposeAsync();
+
+// 反向证明：不是"连接坏了就不能再用" —— 同一个服务端必须还能接受新连接。
+var afterFaultAccept = server.AcceptAsync(_ => true, faultCts.Token).AsTask();
+var afterFaultDial = await client.DialAsync(serverPoint, identityA.Id, faultCts.Token);
+var afterFaultAccepted = await afterFaultAccept;
+Check("坏帧之后服务端仍能接受新连接", afterFaultDial.IsConnected && afterFaultAccepted.IsConnected);
+await afterFaultDial.Connection!.DisposeAsync();
+await afterFaultAccepted.Connection!.DisposeAsync();
+
 // 指纹不符：拨号侧固定的是错误身份。
 var wrongAccept = server.AcceptAsync(_ => true, timeout.Token).AsTask();
 var wrongDial = await client.DialAsync(serverPoint, identityB.Id, timeout.Token);

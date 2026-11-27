@@ -239,10 +239,16 @@ Accent("blue", ThemeVariant.Light);
 
 // 「文件夹」页已并入「同步与文件」：这里只剩一个 files 页面，
 // 它自己的两屏（文件夹详情 / 文件预览）由下面的独立渲染单独覆盖。
-foreach (var key in new[] { "conflicts", "peers", "activity", "settings" })
+foreach (var key in new[] { "conflicts", "peers", "permissions", "activity", "settings" })
 {
     shell.NavigateCommand.Execute(key);
     Pump();
+    if (key == "permissions")
+    {
+        // 权限页不读 IPC，只吃当前快照；先让它把卡片建出来，截图才有内容。
+        shell.Permissions.Refresh();
+        Pump();
+    }
 
     Check($"页面切换 {key}", shell.CurrentPageKey == key);
     Shot(new ShellWindow { DataContext = shell }, $"shell-{key}-light-blue");
@@ -388,16 +394,34 @@ static StateStore Seed()
             1280, 42, 1238, 0, 12_884_901_888, 8_589_934_592, 2_411_724, now.AddMinutes(-1))
         {
             Authority = "primary", Primary = "self", PrimaryLabel = "本机", PrimaryIsSelf = true,
+            Share = "read", ShareText = "只读共享给 2 台指定设备",
+            ShareTargets =
+            [
+                new ShareTargetDto("LAPTOP-2B9C", "家用笔记本", true),
+                new ShareTargetDto("NAS-01", "客厅 NAS", true),
+            ],
         },
         new FolderDto("design", "设计素材", @"G:\设计\素材", "receiveOnly", "paused",
             8642, 0, 8642, 3, 48_318_382_080, 48_318_382_080, 0, now.AddHours(-5))
         {
             Authority = "mirror", Primary = "NAS-01", PrimaryLabel = "客厅 NAS",
+            Share = "none", ShareText = "不共享（对端看不到这个目录）",
+            ShareTargets =
+            [
+                new ShareTargetDto("LAPTOP-2B9C", "家用笔记本", false),
+                new ShareTargetDto("NAS-01", "客厅 NAS", false),
+            ],
         },
         new FolderDto("notes", "笔记", @"G:\资料\笔记", "receiveOnly", "idle",
             412, 0, 412, 0, 96_468_992, 96_468_992, 0, now.AddSeconds(-30))
         {
             Authority = "backup", Primary = "NAS-01", PrimaryLabel = "客厅 NAS",
+            Share = "read", ShareText = "只读共享给所有已配对设备",
+            ShareTargets =
+            [
+                new ShareTargetDto("LAPTOP-2B9C", "家用笔记本", false),
+                new ShareTargetDto("NAS-01", "客厅 NAS", false),
+            ],
         },
     };
 

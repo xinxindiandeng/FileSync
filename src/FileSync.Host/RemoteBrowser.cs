@@ -268,6 +268,11 @@ internal static class RemoteBrowser
                 // 空文件夹与"对端根本不在 --serve"在协议上都表现为"没有索引帧"，无法区分。
                 return "对端没有推送索引（文件夹为空，或对端未运行 --serve）";
             }
+            catch (ProtocolException ex)
+            {
+                // 索引规模超出收件箱上限：原样把话说清楚，不要变成一句"读取失败"。
+                return ex.Message;
+            }
 
             Folder = batches.Length == 0
                 ? string.Empty
@@ -337,9 +342,16 @@ internal static class RemoteBrowser
             }
 
             var modified = FromTicks(file.MtimeUtcTicks);
-            var buffer = new MemoryStream();
 
-            for (var i = 0; i < file.Blocks.Count && buffer.Length < PreviewMaxBytes; i++)
+            // 只分配"最多要显示这么多"。以前是无容量 MemoryStream 边取边涨：最后一块会把长度
+            // 顶过上限（4 MiB 块 → 约 4.25 MiB），ToArray() 再复制一次、切片又是第三次 ——
+            // 为了显示 256 KB 峰值要 8 MB 以上，而且次次进 LOH（M1-07）。
+            // 现在按 size 精确预分配、写入时截断到剩余空间，全程只有一份缓冲。
+            var capacity = (int)Math.Min(Math.Max(file.Size, 0), PreviewMaxBytes);
+            var bytes = new byte[capacity];
+            var filled = 0;
+
+            for (var i = 0; i < file.Blocks.Count && filled < bytes.Length; i++)
             {
                 var result = await _pipeline.RequestAsync(
                     new BlockRequest
@@ -353,7 +365,6 @@ internal static class RemoteBrowser
 
                 if (!result.IsOk)
                 {
-                    buffer.Dispose();
                     return new FilePreviewDto(rel, file.Size, modified, null, false, false,
                         $"取块失败：{result.Status}");
                 }
@@ -361,7 +372,10 @@ internal static class RemoteBrowser
                 var payload = result.Payload!;
                 try
                 {
-                    buffer.Write(payload.Data.Span);
+                    // 块比剩余空间大时只取前缀：预览本来就是"前 256 KB"，不承诺块边界。
+                    var take = Math.Min(payload.Data.Length, bytes.Length - filled);
+                    payload.Data.Span[..take].CopyTo(bytes.AsSpan(filled));
+                    filled += take;
                 }
                 finally
                 {
@@ -369,18 +383,11 @@ internal static class RemoteBrowser
                 }
             }
 
-            var bytes = buffer.ToArray();
-            buffer.Dispose();
+            var body = bytes.AsSpan(0, filled);
+            var truncated = file.Size > filled;
 
-            var truncated = file.Size > bytes.Length;
-            if (bytes.Length > PreviewMaxBytes)
-            {
-                bytes = bytes[..PreviewMaxBytes];
-                truncated = true;
-            }
-
-            var binary = bytes.AsSpan(0, Math.Min(bytes.Length, 8 * 1024)).IndexOf((byte)0) >= 0;
-            var text = binary ? null : Encoding.UTF8.GetString(bytes);
+            var binary = body[..Math.Min(body.Length, 8 * 1024)].IndexOf((byte)0) >= 0;
+            var text = binary ? null : Encoding.UTF8.GetString(body);
             if (text is not null && text.Length > 0 && text[0] == '\uFEFF')
             {
                 text = text[1..];

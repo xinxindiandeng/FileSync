@@ -178,6 +178,152 @@ Check("在线设备照常显示延迟与速率",
 var emptyShell = new ShellViewModel();
 Check("没有版本号时不显示占位", emptyShell.DaemonVersion.Length == 0 && !emptyShell.HasDaemonVersion);
 
+Console.WriteLine("== 共享设置不被每秒推送覆盖 ==");
+// 每秒一次的 folder.progress 推送会走 Refresh → SyncShareTargets。无条件重建的话，
+// 用户刚勾上的设备/刚选的访问级别会在下一拍被推回旧值，点「应用」发出去的又是旧配置。
+var shareStore = new StateStore();
+var shared = new FolderDto("share", "共享目录", @"C:\Share", "peer", "syncing", 3, 0, 3, 0, 0, 0, 0, now)
+{
+    Share = "read",
+    ShareWith = ["d1"],
+    ShareText = "只读共享（1 台指定设备）",
+    ShareTargets =
+    [
+        new ShareTargetDto("d1", "一号机", true),
+        new ShareTargetDto("d2", "二号机", false),
+    ],
+};
+shareStore.Apply(Envelope.Push(
+    "folder.progress", 1, NdjsonCodec.ToElement(shared, IpcJsonContext.Default.FolderDto)));
+
+var shareVm = new FilesViewModel(new SyncClient(shareStore));
+shareVm.Refresh();
+Check("共享白名单来自服务端",
+    shareVm.ShareTargets.Count == 2 && shareVm.ShareTargets[0].IsChecked && !shareVm.ShareTargets[1].IsChecked);
+
+shareVm.ShareTargets[1].IsChecked = true;                              // 用户勾上「二号机」（还没应用）
+shareVm.SelectedShare = shareVm.ShareOptions.First(o => o.Key == "none"); // 用户改成「不共享」
+shareVm.Refresh();                                                     // 下一秒的推送
+Check("刷新不冲掉用户勾选", shareVm.ShareTargets[1].IsChecked);
+Check("刷新不冲掉用户选的访问级别", shareVm.SelectedShare.Key == "none");
+
+// 服务端状态真的变了（另一台机器改了白名单）：应当对齐到新值，而不是一直保留本地编辑。
+shareStore.Apply(Envelope.Push("folder.progress", 2, NdjsonCodec.ToElement(
+    shared with
+    {
+        ShareTargets =
+        [
+            new ShareTargetDto("d1", "一号机", false),
+            new ShareTargetDto("d2", "二号机", true),
+        ],
+    },
+    IpcJsonContext.Default.FolderDto)));
+shareVm.Refresh();
+Check("服务端变化后对齐",
+    shareVm.SelectedShare.Key == "read" && !shareVm.ShareTargets[0].IsChecked && shareVm.ShareTargets[1].IsChecked);
+
+Console.WriteLine("== 主从设置可编辑且不被推送覆盖 ==");
+// 主从（权威）是共享之外的另一条正交轴。它原来只在「同步计划」页能改，
+// 合并页的文件夹详情现在也能改 —— 两条入口共用 SyncPlanViewModel.AuthorityChoices。
+var authStore = new StateStore();
+authStore.Apply(Envelope.Push("peer.state", 1, NdjsonCodec.ToElement(
+    new PeerDto("d1", "一号机", "online", "10.0.0.2:22000", 5, 0, "v1", now),
+    IpcJsonContext.Default.PeerDto)));
+
+var authFolder = new FolderDto("auth", "镜像目录", @"D:\Mirror", "sendReceive", "idle", 0, 0, 0, 0, 0, 0, 0, now)
+{
+    Authority = "mirror",
+    Primary = "d1",
+    PrimaryLabel = "一号机",
+};
+authStore.Apply(Envelope.Push(
+    "folder.progress", 2, NdjsonCodec.ToElement(authFolder, IpcJsonContext.Default.FolderDto)));
+
+var authVm = new FilesViewModel(new SyncClient(authStore));
+authVm.Refresh();
+Check("主从设置来自服务端",
+    authVm.SelectedAuthority.Key == "mirror" && authVm.NeedsAuthorityPrimary
+    && authVm.SelectedPrimary?.DeviceId == "d1");
+
+authVm.SelectedAuthority = authVm.AuthorityOptions.First(a => a.Key == "peer");
+authVm.Refresh();
+Check("推送不冲掉未提交的主从选择", authVm.SelectedAuthority.Key == "peer");
+
+authStore.Apply(Envelope.Push("folder.progress", 3, NdjsonCodec.ToElement(
+    authFolder with { Authority = "backup", Primary = string.Empty, PrimaryIsSelf = true, PrimaryLabel = "本机" },
+    IpcJsonContext.Default.FolderDto)));
+authVm.Refresh();
+Check("服务端主从变化后对齐",
+    authVm.SelectedAuthority.Key == "backup" && authVm.SelectedPrimary?.DeviceId == "self");
+
+Console.WriteLine("== 权限页不是只读清单 ==");
+var permVm = new PermissionsViewModel(new SyncClient(shareStore));
+permVm.Refresh();
+Check("权限页每个文件夹一张卡", permVm.Folders.Count == 1 && permVm.Folders[0].Targets.Count == 2);
+
+permVm.Folders[0].Targets[1].IsChecked = false; // 用户改动（还没点应用）
+permVm.Refresh();
+Check("推送不冲掉权限页的勾选", !permVm.Folders[0].Targets[1].IsChecked);
+
+// 服务端真的变了（另一台机器回到"只授权一号机"）→ 卡片必须对齐，而不是永远保留本地编辑。
+shareStore.Apply(Envelope.Push("folder.progress", 3, NdjsonCodec.ToElement(
+    shared with
+    {
+        ShareTargets =
+        [
+            new ShareTargetDto("d1", "一号机", true),
+            new ShareTargetDto("d2", "二号机", false),
+        ],
+    },
+    IpcJsonContext.Default.FolderDto)));
+permVm.Refresh();
+Check("服务端变化后权限页对齐",
+    permVm.Folders[0].Targets[0].IsChecked && !permVm.Folders[0].Targets[1].IsChecked);
+
+Console.WriteLine("== 每秒推送不重建位置列表（否则右栏下拉会被反复关闭）==");
+// 无条件 Locations[i] = new 会触发 ListBox 的 Replace，选中项被短暂置空 →
+// 右栏 IsFolderDetailVisible 闪为 false → 正开着的 ComboBox Popup 随宿主隐藏而收回。
+var listStore = new StateStore();
+var listedFolder = new FolderDto("lf", "工作文档", @"G:\工作\文档", "sendReceive", "syncing", 5, 0, 5, 0, 0, 0, 0, now);
+listStore.Apply(Envelope.Push("folder.progress", 1, NdjsonCodec.ToElement(listedFolder, IpcJsonContext.Default.FolderDto)));
+
+var listVm = new FilesViewModel(new SyncClient(listStore));
+listVm.Refresh();
+var selectedBefore = listVm.SelectedLocation;
+var collectionChanges = 0;
+listVm.Locations.CollectionChanged += (_, _) => collectionChanges++;
+
+listVm.Refresh();
+Check("内容未变时不重建位置行（不触发 Replace、选中项身份不变）",
+    collectionChanges == 0 && ReferenceEquals(listVm.SelectedLocation, selectedBefore));
+
+// 反向证明不是"永远不刷新"：内容真变时必须更新。
+listStore.Apply(Envelope.Push("folder.progress", 2, NdjsonCodec.ToElement(
+    listedFolder with { Failures = 3 }, IpcJsonContext.Default.FolderDto)));
+listVm.Refresh();
+Check("内容变化时位置行会更新", listVm.Locations[0].Failures == 3 && listVm.Locations[0].HasFailures);
+
+Console.WriteLine("== 设置防抖：第二次改设置不能崩 ==");
+// QueueApply 每次都 Cancel 上一个防抖句柄。若上一次防抖已经到期并把 CTS 释放了，
+// Cancel() 会抛 ObjectDisposedException —— 而且是从属性 setter 里抛出来的，
+// 表现为"第一次改设置正常，第二次改就崩"。这条断言就是那个场景。
+var settingsVm = new SettingsViewModel(new SyncClient(new StateStore()));
+var themeBefore = settingsVm.Theme;
+settingsVm.Theme = settingsVm.Themes[1];
+await Task.Delay(400);
+
+var secondChangeThrew = false;
+try
+{
+    settingsVm.Theme = themeBefore;
+}
+catch (ObjectDisposedException)
+{
+    secondChangeThrew = true;
+}
+
+Check("防抖到期后再次改设置不抛 ObjectDisposedException", !secondChangeThrew);
+
 Console.WriteLine();
 Console.WriteLine(failures == 0
     ? $"全部通过：{checks} 项检查"

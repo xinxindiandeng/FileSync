@@ -53,6 +53,20 @@ public sealed class FilesViewModel : PageViewModel
     private ShareChoice _selectedShare = ShareChoices[0];
     private string? _detailFolderId;
 
+    /// <summary>上次对齐到界面的服务端共享状态（见 <see cref="SyncShareTargets"/>）。</summary>
+    /// <remarks>
+    /// ponytail: 只比"服务端状态"这一行字符串；用户未提交的勾选/下拉编辑期间不变，
+    /// 所以每秒推送不会把它们冲掉。服务端状态真的变了才重建。
+    /// </remarks>
+    private string? _shareSignature;
+
+    private AuthorityChoice _selectedAuthority = SyncPlanViewModel.AuthorityChoices[0];
+    private PrimaryChoice? _selectedPrimary;
+    private string _authoritySummary = string.Empty;
+
+    /// <summary>主端候选的签名；设备列表没变就不重建，避免每秒把下拉选中项冲掉。</summary>
+    private string _primarySignature = string.Empty;
+
     public FilesViewModel(SyncClient client) : base(client)
     {
         CompareCommand = new AsyncRelayCommand(CompareAsync, () => CanCompare);
@@ -70,6 +84,7 @@ public sealed class FilesViewModel : PageViewModel
         ConfirmRemoveCommand = new AsyncRelayCommand(ConfirmRemoveAsync);
         CancelRemoveCommand = new RelayCommand(() => RemovePending = false);
         ApplyShareCommand = new AsyncRelayCommand(ApplyShareAsync, () => SelectedLocation is { IsRemote: false });
+        ApplyAuthorityCommand = new AsyncRelayCommand(ApplyAuthorityAsync, CanApplyAuthority);
         CloseDiffCommand = new RelayCommand(() =>
         {
             IsDiffVisible = false;
@@ -196,6 +211,53 @@ public sealed class FilesViewModel : PageViewModel
         }
     }
 
+    /// <summary>权威轴（主从）：无主 / 指定主端 / 镜像 / 备份。与「方向」是两条正交的轴。</summary>
+    public IReadOnlyList<AuthorityChoice> AuthorityOptions => SyncPlanViewModel.AuthorityChoices;
+
+    /// <summary>主端候选：本机 + 已配对设备。daemon 用 "self" 解析本机身份。</summary>
+    public ObservableCollection<PrimaryChoice> PrimaryOptions { get; } = [];
+
+    public AsyncRelayCommand ApplyAuthorityCommand { get; }
+
+    public bool NeedsAuthorityPrimary => _selectedAuthority.Key is "primary" or "mirror" or "backup";
+
+    public string AuthorityHint => _selectedAuthority.Hint;
+
+    public string AuthoritySummary => _authoritySummary;
+
+    public AuthorityChoice SelectedAuthority
+    {
+        get => _selectedAuthority;
+        set
+        {
+            // ComboBox 在 ItemsSource 未就绪时会把 null 写回（双向绑定），挡住它。
+            if (value is null || !SetProperty(ref _selectedAuthority, value))
+            {
+                return;
+            }
+
+            OnPropertyChanged(nameof(NeedsAuthorityPrimary));
+            OnPropertyChanged(nameof(AuthorityHint));
+            ApplyAuthorityCommand.RaiseCanExecuteChanged();
+        }
+    }
+
+    public PrimaryChoice? SelectedPrimary
+    {
+        get => _selectedPrimary;
+        set
+        {
+            if (SetProperty(ref _selectedPrimary, value))
+            {
+                ApplyAuthorityCommand.RaiseCanExecuteChanged();
+            }
+        }
+    }
+
+    private bool CanApplyAuthority() =>
+        SelectedLocation is { IsRemote: false }
+        && (!NeedsAuthorityPrimary || _selectedPrimary is not null);
+
     /// <summary>移除二次确认：先亮出后果，再等用户点头。</summary>
     public bool RemovePending
     {
@@ -217,6 +279,15 @@ public sealed class FilesViewModel : PageViewModel
         set
         {
             // 每秒推送会重建列表并写回选中项；那不是用户切换，不能触发目录重载。
+            // 刷新期间 ListBox 的 Replace 还会先把选中项写回 null 再写回新行 —— 认下这个 null
+            // 会让右栏详情（含正在展开的下拉）瞬间隐藏，表现为"下拉点开就收回"。
+            // 空写入在刷新期间一并忽略（列表里还有行时），刷新末尾会按 Key 重新对齐；
+            // 列表真的空了就照常清空选中，不能把已移除的文件夹留在详情里。
+            if (value is null && _refreshing && Locations.Count > 0)
+            {
+                return;
+            }
+
             if (!SetProperty(ref _selectedLocation, value))
             {
                 return;
@@ -231,6 +302,7 @@ public sealed class FilesViewModel : PageViewModel
             ResumeCommand.RaiseCanExecuteChanged();
             RescanCommand.RaiseCanExecuteChanged();
             ApplyShareCommand.RaiseCanExecuteChanged();
+            ApplyAuthorityCommand.RaiseCanExecuteChanged();
             RaisePanelState();
 
             // 换了位置就作废未确认的移除，避免把"确认"点到别的文件夹上。
@@ -319,9 +391,15 @@ public sealed class FilesViewModel : PageViewModel
             else
             {
                 // 就地替换：状态/失败数/共享说明都在项里，只比 Key 会让徽标永远停在首屏。
+                // 但**内容没变的行不替换** —— 每秒都换新对象会触发 ListBox Replace，
+                // 选中项被短暂置空，右栏详情（含下拉）闪一下关闭（"下拉点开就收回"）。
                 for (var i = 0; i < locations.Length; i++)
                 {
-                    Locations[i] = locations[i];
+                    if (!string.Equals(Locations[i].ContentSignature, locations[i].ContentSignature,
+                            StringComparison.Ordinal))
+                    {
+                        Locations[i] = locations[i];
+                    }
                 }
             }
 
@@ -403,24 +481,98 @@ public sealed class FilesViewModel : PageViewModel
         return null;
     }
 
-    /// <summary>把白名单勾选项与当前文件夹的配置对齐（换文件夹、收到新快照都要重来一遍）。</summary>
+    /// <summary>
+    /// 把白名单勾选项与当前文件夹的配置对齐。
+    ///
+    /// 每秒推送都会走到这里。**只有服务端状态真的变了才重建**：无条件重建会把用户
+    /// 刚勾上的设备、刚选的访问级别在下一拍推回旧值 —— 点「应用」时发出去的又是旧配置，
+    /// 表现为"这个页面选了不生效"。编辑期间保持用户输入，服务端确认后再对齐。
+    /// </summary>
     private void SyncShareTargets()
     {
         var snapshot = Client.Snapshot();
+        SyncPrimaryOptions(snapshot.Peers);
+
         var folder = snapshot.Folders.FirstOrDefault(f =>
             string.Equals(f.Id, SelectedLocation?.Id, StringComparison.Ordinal));
 
+        var signature = ShareSignatureOf(folder);
+        if (string.Equals(signature, _shareSignature, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _shareSignature = signature;
+
         // 勾选项由 daemon 算好（短 id 与 Base32 的归一化需要 Core 的 DeviceId，UI 层不引用 Core）。
         ShareTargets.Clear();
-        if (folder is not null)
+        if (folder is null)
         {
-            foreach (var target in folder.ShareTargets)
-            {
-                ShareTargets.Add(new ShareTargetViewModel(target.DeviceId, target.Name, target.Checked));
-            }
-
-            ApplyShareToUi(folder);
+            _authoritySummary = string.Empty;
+            OnPropertyChanged(nameof(AuthoritySummary));
+            return;
         }
+
+        foreach (var target in folder.ShareTargets)
+        {
+            ShareTargets.Add(new ShareTargetViewModel(target.DeviceId, target.Name, target.Checked));
+        }
+
+        ApplyShareToUi(folder);
+        ApplyAuthorityToUi(folder);
+    }
+
+    /// <summary>主端候选：设备列表没变就不重建（每秒推送会抹掉下拉的选中项）。</summary>
+    private void SyncPrimaryOptions(IReadOnlyList<PeerDto> peers)
+    {
+        var signature = string.Join('|', peers.Select(p => p.DeviceId + ":" + p.Name));
+        if (string.Equals(signature, _primarySignature, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _primarySignature = signature;
+        var keep = _selectedPrimary?.DeviceId;
+        PrimaryOptions.Clear();
+        PrimaryOptions.Add(new PrimaryChoice("self", "本机"));
+        foreach (var peer in peers)
+        {
+            PrimaryOptions.Add(new PrimaryChoice(peer.DeviceId, peer.Name));
+        }
+
+        _selectedPrimary = PrimaryOptions.FirstOrDefault(p => p.DeviceId == keep);
+        OnPropertyChanged(nameof(SelectedPrimary));
+    }
+
+    /// <summary>把文件夹当前的权威（主从）设置回填到控件，避免"显示无主但实际是镜像"。</summary>
+    private void ApplyAuthorityToUi(FolderDto folder)
+    {
+        _selectedAuthority = AuthorityOptions.FirstOrDefault(a => a.Key == folder.Authority) ?? AuthorityOptions[0];
+        OnPropertyChanged(nameof(SelectedAuthority));
+        OnPropertyChanged(nameof(NeedsAuthorityPrimary));
+        OnPropertyChanged(nameof(AuthorityHint));
+
+        _selectedPrimary = folder.PrimaryIsSelf
+            ? PrimaryOptions.FirstOrDefault(p => p.DeviceId == "self")
+            : PrimaryOptions.FirstOrDefault(p =>
+                string.Equals(p.DeviceId, folder.Primary, StringComparison.OrdinalIgnoreCase));
+        OnPropertyChanged(nameof(SelectedPrimary));
+
+        _authoritySummary = SyncPlanViewModel.DescribeAuthority(folder.Authority, folder.PrimaryLabel);
+        OnPropertyChanged(nameof(AuthoritySummary));
+        ApplyAuthorityCommand.RaiseCanExecuteChanged();
+    }
+
+    /// <summary>服务端共享状态的一行摘要；文件夹切换或配置变化才会变。</summary>
+    private static string ShareSignatureOf(FolderDto? folder)
+    {
+        if (folder is null)
+        {
+            return "-";
+        }
+
+        var checkedIds = string.Join(',', folder.ShareTargets.Where(t => t.Checked).Select(t => t.DeviceId));
+        return $"{folder.Id}|{folder.Share}|{folder.Authority}|{folder.Primary}|{folder.PrimaryIsSelf}|{checkedIds}";
     }
 
     private void ApplyShareToUi(FolderDto folder)
@@ -582,6 +734,33 @@ public sealed class FilesViewModel : PageViewModel
         }, "更新共享失败");
     }
 
+    /// <summary>
+    /// 应用主从（权威）设置。<c>peer</c> 是无主，不能带主端 —— 配置层会判错，
+    /// 与计划页同一套规则，避免两个入口写出不同语义。
+    /// </summary>
+    private Task ApplyAuthorityAsync()
+    {
+        if (SelectedLocation is not { IsRemote: false } folder)
+        {
+            return Task.CompletedTask;
+        }
+
+        var mode = _selectedAuthority;
+        var primary = mode.Key == "peer" ? null : _selectedPrimary?.DeviceId;
+
+        return TryRunAsync(async () =>
+        {
+            var result = await Client.SetAuthorityAsync(folder.Id, mode.Key, primary, CancellationToken.None);
+            StatusText = result.Message ?? (result.Ok ? "主从设置已更新" : "没有更新成功");
+
+            if (result.Ok)
+            {
+                Refresh();
+                await LoadDetailAsync(SelectedLocation);
+            }
+        }, "更新主从设置失败");
+    }
+
     private async Task LoadTreeAsync()
     {
         var location = SelectedLocation;
@@ -653,6 +832,7 @@ public sealed class FilesViewModel : PageViewModel
         }
         catch (OperationCanceledException)
         {
+            // 换了位置/离开页面 = 正常取消（E2-02 允许的"无动作"：不是失败，不改状态）。
         }
         catch (Exception ex)
         {

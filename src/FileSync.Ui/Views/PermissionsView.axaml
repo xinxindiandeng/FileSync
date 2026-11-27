@@ -1,0 +1,123 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:FileSync.Ui.Core.ViewModels"
+             x:Class="FileSync.Ui.Views.PermissionsView"
+             x:DataType="vm:PermissionsViewModel">
+
+    <!-- 右侧留 12：覆盖式滚动条会压住贴边的计数文字。 -->
+    <ScrollViewer Padding="0,0,12,0">
+        <StackPanel Spacing="16">
+
+            <!-- 准入：谁能连上本机 -->
+            <Border Classes="card">
+                <StackPanel Spacing="12">
+                    <StackPanel Spacing="4">
+                        <TextBlock Text="准入名单" Classes="h2" />
+                        <TextBlock Classes="muted" TextWrapping="Wrap"
+                                   Text="只有已配对设备能建立连接：未配对设备在 TLS 握手阶段就会被拒绝。已配对设备可以浏览你标记为「只读共享」的目录，不能写回。" />
+                    </StackPanel>
+
+                    <ItemsControl ItemsSource="{Binding Peers}" IsVisible="{Binding HasPeers}">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <WrapPanel />
+                            </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="vm:PeerItemViewModel">
+                                <Border Classes="chip" Margin="0,0,8,8">
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Ellipse Classes="dot ok" IsVisible="{Binding IsOnline}" />
+                                        <Ellipse Classes="dot warn" IsVisible="{Binding !IsOnline}" />
+                                        <TextBlock Text="{Binding Name}" />
+                                        <TextBlock Text="{Binding Address}" Classes="micro" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+
+                    <TextBlock Classes="muted" IsVisible="{Binding HasNoPeers}"
+                               Text="还没有已配对设备。到「设备」页完成配对后，这里会出现准入名单。" />
+                </StackPanel>
+            </Border>
+
+            <!-- 共享：谁能看见哪些目录 -->
+            <Grid ColumnDefinitions="*,Auto" Margin="0,4,0,0">
+                <StackPanel Spacing="4">
+                    <TextBlock Text="共享与权限" Classes="h2" />
+                    <TextBlock Classes="muted" TextWrapping="Wrap"
+                               Text="白名单为空表示「所有已配对设备都可读」；一个都不勾与全勾是同一件事，界面不设全选按钮。" />
+                </StackPanel>
+                <TextBlock Grid.Column="1" Classes="label" Text="{Binding FolderCountText}" VerticalAlignment="Bottom" />
+            </Grid>
+
+            <ItemsControl ItemsSource="{Binding Folders}">
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="vm:PermissionCardViewModel">
+                        <Border Classes="card" Margin="0,0,0,12">
+                            <StackPanel Spacing="12">
+                                <Grid ColumnDefinitions="*,Auto">
+                                    <StackPanel Spacing="{DynamicResource Space4}">
+                                        <TextBlock Text="{Binding Name}" Classes="h3" />
+                                        <TextBlock Text="{Binding Path}" Classes="micro"
+                                                   TextTrimming="CharacterEllipsis" />
+                                    </StackPanel>
+                                    <Border Grid.Column="1" Classes="chip" VerticalAlignment="Top">
+                                        <TextBlock Text="{Binding StateText}" Classes="label" />
+                                    </Border>
+                                </Grid>
+
+                                <StackPanel Orientation="Horizontal" Spacing="12">
+                                    <TextBlock Text="访问级别" Classes="label" VerticalAlignment="Center" />
+                                    <ComboBox ItemsSource="{Binding Options}" Classes="field"
+                                              SelectedItem="{Binding SelectedAccess, Mode=TwoWay}">
+                                        <ComboBox.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:ShareChoice">
+                                                <TextBlock Text="{Binding Label}" />
+                                            </DataTemplate>
+                                        </ComboBox.ItemTemplate>
+                                    </ComboBox>
+                                    <Button Classes="primary" Content="应用"
+                                            Command="{Binding ApplyCommand}" />
+                                    <TextBlock Text="{Binding StatusText}" Classes="micro"
+                                               VerticalAlignment="Center" IsVisible="{Binding HasStatus}" />
+                                </StackPanel>
+
+                                <TextBlock Text="{Binding Summary}" Classes="muted" />
+
+                                <Border IsVisible="{Binding HasTargets}">
+                                    <StackPanel Spacing="{DynamicResource Space8}">
+                                        <TextBlock Text="可以访问的设备" Classes="label" />
+                                        <ItemsControl ItemsSource="{Binding Targets}">
+                                            <ItemsControl.ItemsPanel>
+                                                <ItemsPanelTemplate>
+                                                    <WrapPanel />
+                                                </ItemsPanelTemplate>
+                                            </ItemsControl.ItemsPanel>
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate x:DataType="vm:ShareTargetViewModel">
+                                                    <CheckBox Content="{Binding Name}"
+                                                              IsChecked="{Binding IsChecked, Mode=TwoWay}"
+                                                              Margin="0,0,16,8" />
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+                        </Border>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+
+            <Border Classes="card" IsVisible="{Binding HasNoFolders}">
+                <StackPanel Spacing="8">
+                    <TextBlock Text="还没有同步文件夹" Classes="h3" />
+                    <TextBlock Classes="muted" TextWrapping="Wrap"
+                               Text="到「同步与文件」页添加一个文件夹后，这里的权限设置就会出现。" />
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

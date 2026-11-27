@@ -4,7 +4,7 @@
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         xmlns:vm="using:FileSync.Ui.Core.ViewModels"
         mc:Ignorable="d"
-        d:DesignWidth="1180" d:DesignHeight="760"
+        d:DesignWidth="1240" d:DesignHeight="800"
         x:Class="FileSync.Ui.Views.ShellWindow"
         x:DataType="vm:ShellViewModel"
         Title="FSync · 文件同步"
@@ -21,11 +21,20 @@
             <Grid RowDefinitions="Auto,Auto,*,Auto" Margin="{DynamicResource SidebarPadding}">
 
                 <!-- 品牌 -->
-                <StackPanel Spacing="4">
-                    <TextBlock Text="FSync" Foreground="{DynamicResource SidebarTextBrush}"
-                               FontSize="{DynamicResource FontSizeH1}" FontWeight="Bold" />
-                    <TextBlock Text="文件同步控制台" Foreground="{DynamicResource SidebarMutedBrush}"
-                               FontSize="{DynamicResource FontSizeMicro}" />
+                <StackPanel Orientation="Horizontal" Spacing="{DynamicResource Space8}">
+                    <Border Width="{DynamicResource AvatarSize}" Height="{DynamicResource AvatarSize}"
+                            CornerRadius="{DynamicResource RadiusMd}"
+                            Background="{DynamicResource PrimaryBrush}">
+                        <TextBlock Text="F" Foreground="{DynamicResource OnPrimaryBrush}"
+                                   FontSize="{DynamicResource FontSizeH2}" FontWeight="Bold"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                    </Border>
+                    <StackPanel Spacing="{DynamicResource Space4}" VerticalAlignment="Center">
+                        <TextBlock Text="FSync" Foreground="{DynamicResource SidebarTextBrush}"
+                                   FontSize="{DynamicResource FontSizeH2}" FontWeight="Bold" />
+                        <TextBlock Text="文件同步控制台" Foreground="{DynamicResource SidebarMutedBrush}"
+                                   FontSize="{DynamicResource FontSizeMicro}" />
+                    </StackPanel>
                 </StackPanel>
 
                 <Border Grid.Row="1" Classes="divider" Background="{DynamicResource SidebarBorderBrush}"
@@ -34,20 +43,33 @@
                 <!-- 主导航 -->
                 <StackPanel Grid.Row="2" Spacing="4">
                     <Button Classes="nav" Classes.active="{Binding IsOverviewActive}"
-                            Command="{Binding NavigateCommand}" CommandParameter="overview"
-                            Content="概览" />
+                            Command="{Binding NavigateCommand}" CommandParameter="overview">
+                        <StackPanel Orientation="Horizontal" Spacing="{DynamicResource Space8}">
+                            <Path Classes="navicon" Data="{StaticResource NavOverview}" />
+                            <TextBlock Text="概览" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
                     <Button Classes="nav" Classes.active="{Binding IsFilesActive}"
-                            Command="{Binding NavigateCommand}" CommandParameter="files"
-                            Content="同步与文件" />
+                            Command="{Binding NavigateCommand}" CommandParameter="files">
+                        <StackPanel Orientation="Horizontal" Spacing="{DynamicResource Space8}">
+                            <Path Classes="navicon" Data="{StaticResource NavFiles}" />
+                            <TextBlock Text="同步与文件" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
                     <Button Classes="nav" Classes.active="{Binding IsSyncPlanActive}"
-                            Command="{Binding NavigateCommand}" CommandParameter="plan"
-                            Content="同步计划" />
+                            Command="{Binding NavigateCommand}" CommandParameter="plan">
+                        <StackPanel Orientation="Horizontal" Spacing="{DynamicResource Space8}">
+                            <Path Classes="navicon" Data="{StaticResource NavPlan}" />
+                            <TextBlock Text="同步计划" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
                     <Button Classes="nav" Classes.active="{Binding IsConflictsActive}"
                             Command="{Binding NavigateCommand}" CommandParameter="conflicts">
-                        <Grid ColumnDefinitions="*,Auto">
-                            <TextBlock Text="冲突" VerticalAlignment="Center" />
+                        <Grid ColumnDefinitions="Auto,*,Auto">
+                            <Path Classes="navicon" Data="{StaticResource NavConflicts}" />
+                            <TextBlock Grid.Column="1" Text="冲突" VerticalAlignment="Center" Margin="8,0,0,0" />
                             <!-- 文字色由 Border.badge 的样式统一给（深色主题要换成深字），这里不要再写死。 -->
-                            <Border Grid.Column="1" Classes="badge" IsVisible="{Binding HasConflicts}">
+                            <Border Grid.Column="2" Classes="badge" IsVisible="{Binding HasConflicts}">
                                 <TextBlock Text="{Binding ConflictBadge}"
                                            FontSize="{DynamicResource FontSizeMicro}" HorizontalAlignment="Center"
                                            VerticalAlignment="Center" />
@@ -55,32 +77,54 @@
                         </Grid>
                     </Button>
                     <Button Classes="nav" Classes.active="{Binding IsPeersActive}"
-                            Command="{Binding NavigateCommand}" CommandParameter="peers"
-                            Content="设备" />
+                            Command="{Binding NavigateCommand}" CommandParameter="peers">
+                        <StackPanel Orientation="Horizontal" Spacing="{DynamicResource Space8}">
+                            <Path Classes="navicon" Data="{StaticResource NavPeers}" />
+                            <TextBlock Text="设备" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                    <Button Classes="nav" Classes.active="{Binding IsPermissionsActive}"
+                            Command="{Binding NavigateCommand}" CommandParameter="permissions">
+                        <StackPanel Orientation="Horizontal" Spacing="{DynamicResource Space8}">
+                            <Path Classes="navicon" Data="{StaticResource NavPermissions}" />
+                            <TextBlock Text="权限" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
                     <Button Classes="nav" Classes.active="{Binding IsActivityActive}"
-                            Command="{Binding NavigateCommand}" CommandParameter="activity"
-                            Content="活动" />
+                            Command="{Binding NavigateCommand}" CommandParameter="activity">
+                        <StackPanel Orientation="Horizontal" Spacing="{DynamicResource Space8}">
+                            <Path Classes="navicon" Data="{StaticResource NavActivity}" />
+                            <TextBlock Text="活动" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
                 </StackPanel>
 
                 <!-- 底部：设置与连接状态（设置与上级导航分组，§4.1） -->
-                <StackPanel Grid.Row="3" Spacing="8">
+                <StackPanel Grid.Row="3" Spacing="{DynamicResource Space8}">
                     <Button Classes="nav" Classes.active="{Binding IsSettingsActive}"
-                            Command="{Binding NavigateCommand}" CommandParameter="settings"
-                            Content="设置" />
+                            Command="{Binding NavigateCommand}" CommandParameter="settings">
+                        <StackPanel Orientation="Horizontal" Spacing="{DynamicResource Space8}">
+                            <Path Classes="navicon" Data="{StaticResource NavSettings}" />
+                            <TextBlock Text="设置" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
                     <Border Classes="divider" Background="{DynamicResource SidebarBorderBrush}" />
-                    <StackPanel Spacing="4">
-                        <StackPanel Orientation="Horizontal" Spacing="8">
-                            <Ellipse Classes="dot ok" IsVisible="{Binding IsServiceOnline}" />
-                            <Ellipse Classes="dot warn" IsVisible="{Binding IsServiceOffline}" />
-                            <TextBlock Text="{Binding StateText}"
-                                       Foreground="{DynamicResource SidebarItemBrush}"
+                    <Border Background="{DynamicResource SidebarHoverBrush}"
+                            CornerRadius="{DynamicResource RadiusMd}" Padding="8,8">
+                        <StackPanel Spacing="{DynamicResource Space4}">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Ellipse Classes="dot ok" IsVisible="{Binding IsServiceOnline}" />
+                                <Ellipse Classes="dot warn" IsVisible="{Binding IsServiceOffline}" />
+                                <TextBlock Text="{Binding StateText}"
+                                           Foreground="{DynamicResource SidebarItemBrush}"
+                                           FontSize="{DynamicResource FontSizeMicro}" />
+                            </StackPanel>
+                            <TextBlock Text="{Binding DaemonVersion}"
+                                       IsVisible="{Binding HasDaemonVersion}"
+                                       Foreground="{DynamicResource SidebarSubtleBrush}"
                                        FontSize="{DynamicResource FontSizeMicro}" />
                         </StackPanel>
-                        <TextBlock Text="{Binding DaemonVersion}"
-                                   IsVisible="{Binding HasDaemonVersion}"
-                                   Foreground="{DynamicResource SidebarSubtleBrush}"
-                                   FontSize="{DynamicResource FontSizeMicro}" />
-                    </StackPanel>
+                    </Border>
                 </StackPanel>
             </Grid>
         </Border>

@@ -34,6 +34,7 @@ public sealed class ShellViewModel : ObservableObject, IAsyncDisposable
         SyncPlan = new SyncPlanViewModel(Client);
         Conflicts = new ConflictsViewModel(Client);
         Peers = new PeersViewModel(Client);
+        Permissions = new PermissionsViewModel(Client);
         Activity = new ActivityViewModel(Client);
         Settings = new SettingsViewModel(Client);
 
@@ -44,6 +45,7 @@ public sealed class ShellViewModel : ObservableObject, IAsyncDisposable
             SyncPlan,
             Conflicts,
             Peers,
+            Permissions,
             Activity,
             Settings,
         }.ToDictionary(p => p.Key, p => p);
@@ -73,6 +75,7 @@ public sealed class ShellViewModel : ObservableObject, IAsyncDisposable
     public SyncPlanViewModel SyncPlan { get; }
     public ConflictsViewModel Conflicts { get; }
     public PeersViewModel Peers { get; }
+    public PermissionsViewModel Permissions { get; }
     public ActivityViewModel Activity { get; }
     public SettingsViewModel Settings { get; }
 
@@ -98,6 +101,7 @@ public sealed class ShellViewModel : ObservableObject, IAsyncDisposable
             OnPropertyChanged(nameof(IsSyncPlanActive));
             OnPropertyChanged(nameof(IsConflictsActive));
             OnPropertyChanged(nameof(IsPeersActive));
+            OnPropertyChanged(nameof(IsPermissionsActive));
             OnPropertyChanged(nameof(IsActivityActive));
             OnPropertyChanged(nameof(IsSettingsActive));
         }
@@ -113,6 +117,7 @@ public sealed class ShellViewModel : ObservableObject, IAsyncDisposable
     public bool IsSyncPlanActive => CurrentPageKey == "plan";
     public bool IsConflictsActive => CurrentPageKey == "conflicts";
     public bool IsPeersActive => CurrentPageKey == "peers";
+    public bool IsPermissionsActive => CurrentPageKey == "permissions";
     public bool IsActivityActive => CurrentPageKey == "activity";
     public bool IsSettingsActive => CurrentPageKey == "settings";
 

@@ -74,6 +74,9 @@ public sealed class SettingsViewModel : PageViewModel
     private string _indexPath = string.Empty;
     private FilterOption _logLevel = AppearanceOptions.LogLevels[2];
 
+    /// <summary>防抖句柄（见 <see cref="QueueApply"/>）；只取消，不并发提交。</summary>
+    private CancellationTokenSource? _applyDebounce;
+
     public FilterOption Language { get => _language; set { if (SetProperty(ref _language, value)) QueueApply(); } }
     public FilterOption Theme { get => _theme; set { if (SetProperty(ref _theme, value)) QueueApply(); } }
     public FilterOption Accent { get => _accent; set { if (SetProperty(ref _accent, value)) QueueApply(); } }
@@ -132,7 +135,10 @@ public sealed class SettingsViewModel : PageViewModel
         }
     }
 
-    /// <summary>把当前所有值作为补丁提交。字段少，整包提交比逐字段 diff 更短。</summary>
+    /// <summary>
+    /// 250ms 防抖。输入框每敲一个键都会提交一次整包补丁 + daemon 原子写配置，
+    /// 打一串路径就是几十次磁盘写入（审计 #6）。合并成"停手后再发"。
+    /// </summary>
     private void QueueApply()
     {
         if (_suppress)
@@ -140,7 +146,33 @@ public sealed class SettingsViewModel : PageViewModel
             return;
         }
 
-        _ = ApplyAsync();
+        // 防抖句柄的所有权约定：**创建者不释放自己，由下一个创建者 Cancel + Dispose**。
+        // 自己 Dispose 自己会留下"字段指向一个已释放的 CTS"，下一次 Cancel() 直接抛
+        // ObjectDisposedException —— 而这是从属性 setter 里抛出去的，用户看到的是
+        // "第一次改设置没事，第二次改就崩"。只留下最后一个未被取代的句柄不释放，
+        // 它没有定时器也没有登记项，随 VM 一起被回收。
+        var cts = new CancellationTokenSource();
+        var previous = _applyDebounce;
+        _applyDebounce = cts;
+        previous?.Cancel();
+        previous?.Dispose();
+
+        _ = ApplyDebouncedAsync(cts);
+    }
+
+    private async Task ApplyDebouncedAsync(CancellationTokenSource cts)
+    {
+        try
+        {
+            await Task.Delay(250, cts.Token).ConfigureAwait(true);
+        }
+        catch (OperationCanceledException)
+        {
+            // 被下一次改动取代：正常退出，不是失败（E2-05 同理，不记错误）。
+            return;
+        }
+
+        await ApplyAsync();
     }
 
     private async Task ApplyAsync()

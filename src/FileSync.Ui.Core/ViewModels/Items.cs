@@ -291,6 +291,14 @@ public sealed class LocationItemViewModel(string id, string name, string detail,
 
     /// <summary>重建列表时用它判断"还是同一个位置"；本地与远端的 ID 空间不同，必须带前缀。</summary>
     public string Key => (IsRemote ? "peer:" : "folder:") + Id;
+
+    /// <summary>
+    /// 该行**显示内容**的签名。每秒推送的 <c>Refresh</c> 只替换签名变化的行：
+    /// 无条件替换会触发 ListBox 的 Replace，选中项被短暂置空，右栏详情（含下拉）随宿主
+    /// 隐藏而关闭 —— 表现就是"下拉点开就收回"。内容没变就不该动列表。
+    /// </summary>
+    public string ContentSignature =>
+        $"{Key}|{Name}|{Detail}|{StateText}|{Failures}|{Paused}|{ShareText}|{IsShared}";
 }
 
 /// <summary>共享级别的下拉项。<see cref="Key"/> 与配置/IPC 的文本一一对应（不翻译键）。</summary>

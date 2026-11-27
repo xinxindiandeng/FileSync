@@ -259,8 +259,16 @@ public static class ShareAccesses
     public const string Read = "read";
 
     /// <summary>
-    /// 解析访问级别。空白视为未配置 → <see cref="ShareAccess.None"/>（最小权限）；
-    /// 认不出的值返回 false，由配置层判死，**不静默退回**（同 mode/authority 的约定）。
+    /// 解析访问级别。空白视为 <see cref="ShareAccess.None"/>（最小权限）；认不出的值返回 false，
+    /// 由配置层判死，**不静默退回**（同 mode/authority 的约定）。
+    ///
+    /// <para>
+    /// 注意"空"在两条入口上不是同一个意思，别按本方法去改默认值：
+    /// <b>配置</b>路径在调用本方法**之前**已把"字段缺失/空白"折成 <c>read</c>
+    /// （老配置只有 path/mode，不该因为新增字段就突然不共享，见 <see cref="SharePolicy.FromConfig"/>）；
+    /// 本方法的 None 只服务于<b>显式传入</b>的场景（IPC 里空串 = 关掉共享）。
+    /// 若把这里的默认改成 read，配置能过、而"显式传空"会从"关闭"悄悄变成"对外只读"。
+    /// </para>
     /// </summary>
     public static bool TryParse(string? text, out ShareAccess access)
     {

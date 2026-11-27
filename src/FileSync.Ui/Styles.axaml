@@ -26,16 +26,16 @@
 
                 <!-- ───────────── 浅色 ───────────── -->
                 <ResourceDictionary x:Key="Light">
-                    <SolidColorBrush x:Key="PageBrush" Color="#F4F6F8" />
+                    <SolidColorBrush x:Key="PageBrush" Color="#F5F7FB" />
                     <SolidColorBrush x:Key="SurfaceBrush" Color="#FFFFFF" />
-                    <SolidColorBrush x:Key="SurfaceAltBrush" Color="#F7F8FA" />
-                    <SolidColorBrush x:Key="BorderBrushSoft" Color="#E4E7EC" />
-                    <SolidColorBrush x:Key="BorderBrushStrong" Color="#D0D5DD" />
-                    <SolidColorBrush x:Key="DividerBrush" Color="#EEF0F3" />
+                    <SolidColorBrush x:Key="SurfaceAltBrush" Color="#F8FAFD" />
+                    <SolidColorBrush x:Key="BorderBrushSoft" Color="#E6EAF2" />
+                    <SolidColorBrush x:Key="BorderBrushStrong" Color="#D2DAE7" />
+                    <SolidColorBrush x:Key="DividerBrush" Color="#EFF2F7" />
 
-                    <SolidColorBrush x:Key="TextPrimaryBrush" Color="#101828" />
-                    <SolidColorBrush x:Key="TextMutedBrush" Color="#667085" />
-                    <SolidColorBrush x:Key="TextSubtleBrush" Color="#98A2B3" />
+                    <SolidColorBrush x:Key="TextPrimaryBrush" Color="#0E1726" />
+                    <SolidColorBrush x:Key="TextMutedBrush" Color="#5D6B82" />
+                    <SolidColorBrush x:Key="TextSubtleBrush" Color="#8C97A9" />
 
                     <!-- 语义强调槽的默认值 = 蓝色，与 AccentBlue 一致；未应用强调色时不会闪别的颜色。 -->
                     <SolidColorBrush x:Key="PrimaryBrush" Color="#2563EB" />
@@ -58,20 +58,21 @@
 
                     <SolidColorBrush x:Key="BannerBrush" Color="#F5F8FF" />
                     <SolidColorBrush x:Key="BannerBorderBrush" Color="#D6E2FB" />
-                    <SolidColorBrush x:Key="ChipBrush" Color="#F2F4F7" />
-                    <SolidColorBrush x:Key="ChipBorderBrush" Color="#E4E7EC" />
-                    <SolidColorBrush x:Key="HoverBrush" Color="#F2F4F7" />
-                    <SolidColorBrush x:Key="PressedBrush" Color="#E9EDF3" />
-                    <SolidColorBrush x:Key="ProgressTrackBrush" Color="#EDF0F4" />
+                    <SolidColorBrush x:Key="ChipBrush" Color="#F3F5FA" />
+                    <SolidColorBrush x:Key="ChipBorderBrush" Color="#E6EAF2" />
+                    <SolidColorBrush x:Key="HoverBrush" Color="#F3F5FA" />
+                    <SolidColorBrush x:Key="PressedBrush" Color="#E9EDF5" />
+                    <SolidColorBrush x:Key="ProgressTrackBrush" Color="#EDF1F7" />
 
                     <!-- 侧栏是深色面，需要独立的一组前景色；不加这组，视图就会直接写 #FFFFFF。 -->
-                    <SolidColorBrush x:Key="SidebarBrush" Color="#0B1524" />
+                    <SolidColorBrush x:Key="SidebarBrush" Color="#0C1626" />
                     <SolidColorBrush x:Key="SidebarTextBrush" Color="#FFFFFF" />
-                    <SolidColorBrush x:Key="SidebarItemBrush" Color="#C3CCDA" />
-                    <SolidColorBrush x:Key="SidebarHoverBrush" Color="#16233A" />
-                    <SolidColorBrush x:Key="SidebarMutedBrush" Color="#8A97AB" />
-                    <SolidColorBrush x:Key="SidebarSubtleBrush" Color="#7C8BA1" />
-                    <SolidColorBrush x:Key="SidebarBorderBrush" Color="#1B2740" />
+                    <SolidColorBrush x:Key="SidebarItemBrush" Color="#C7D2E2" />
+                    <SolidColorBrush x:Key="SidebarHoverBrush" Color="#17253A" />
+                    <SolidColorBrush x:Key="SidebarMutedBrush" Color="#8A99AE" />
+                    <!-- 状态卡底是 SidebarHoverBrush，subtle 必须在这层上也过 WCAG AA（≥4.5）。 -->
+                    <SolidColorBrush x:Key="SidebarSubtleBrush" Color="#7E8EA3" />
+                    <SolidColorBrush x:Key="SidebarBorderBrush" Color="#1A2940" />
 
                     <!-- 状态灯：绿=在线、琥珀=离线。 -->
                     <SolidColorBrush x:Key="StateOkBrush" Color="#22C55E" />
@@ -109,12 +110,12 @@
 
                 <!-- ───────────── 深色 ───────────── -->
                 <ResourceDictionary x:Key="Dark">
-                    <SolidColorBrush x:Key="PageBrush" Color="#0A1018" />
-                    <SolidColorBrush x:Key="SurfaceBrush" Color="#121A26" />
-                    <SolidColorBrush x:Key="SurfaceAltBrush" Color="#161F2D" />
+                    <SolidColorBrush x:Key="PageBrush" Color="#0A0F18" />
+                    <SolidColorBrush x:Key="SurfaceBrush" Color="#121A27" />
+                    <SolidColorBrush x:Key="SurfaceAltBrush" Color="#17202E" />
                     <SolidColorBrush x:Key="BorderBrushSoft" Color="#22303F" />
                     <SolidColorBrush x:Key="BorderBrushStrong" Color="#2E3F52" />
-                    <SolidColorBrush x:Key="DividerBrush" Color="#1C2735" />
+                    <SolidColorBrush x:Key="DividerBrush" Color="#1B2634" />
 
                     <!-- 正文用接近纯白：13px 中文字形在深色面上按 #E5E7EB 渲染会发灰、像次要文字。 -->
                     <SolidColorBrush x:Key="TextPrimaryBrush" Color="#F2F5F9" />
@@ -200,7 +201,6 @@
             <x:Double x:Key="FontSizeMicro">11</x:Double>
 
             <!-- ───────────── 间距阶梯（§7.3）───────────── -->
-            <x:Double x:Key="Space2">2</x:Double>
             <x:Double x:Key="Space4">4</x:Double>
             <x:Double x:Key="Space8">8</x:Double>
             <x:Double x:Key="Space12">12</x:Double>
@@ -209,29 +209,35 @@
             <x:Double x:Key="Space32">32</x:Double>
 
             <!-- ───────────── 圆角阶梯 ───────────── -->
-            <CornerRadius x:Key="RadiusSm">6</CornerRadius>
-            <CornerRadius x:Key="RadiusMd">8</CornerRadius>
-            <CornerRadius x:Key="RadiusLg">12</CornerRadius>
-            <CornerRadius x:Key="RadiusXl">16</CornerRadius>
+            <CornerRadius x:Key="RadiusSm">8</CornerRadius>
+            <CornerRadius x:Key="RadiusMd">10</CornerRadius>
+            <CornerRadius x:Key="RadiusLg">14</CornerRadius>
+            <CornerRadius x:Key="RadiusXl">18</CornerRadius>
             <CornerRadius x:Key="RadiusPill">999</CornerRadius>
 
             <!-- ───────────── 尺寸令牌 ───────────── -->
-            <x:Double x:Key="SidebarWidth">232</x:Double>
-            <x:Double x:Key="WindowWidth">1180</x:Double>
-            <x:Double x:Key="WindowHeight">760</x:Double>
-            <x:Double x:Key="WindowMinWidth">960</x:Double>
-            <x:Double x:Key="WindowMinHeight">620</x:Double>
+            <x:Double x:Key="SidebarWidth">240</x:Double>
+            <x:Double x:Key="WindowWidth">1240</x:Double>
+            <x:Double x:Key="WindowHeight">800</x:Double>
+            <x:Double x:Key="WindowMinWidth">1000</x:Double>
+            <x:Double x:Key="WindowMinHeight">660</x:Double>
             <x:Double x:Key="OverlayWidth">520</x:Double>
             <x:Double x:Key="FieldWidth">320</x:Double>
+            <!-- 设置页右侧控件统一 180：一列对齐比"每个控件刚好包住文字"更像产品。 -->
+            <x:Double x:Key="SettingFieldWidth">180</x:Double>
             <x:Double x:Key="CardItemWidth">288</x:Double>
             <x:Double x:Key="ProgressInlineWidth">240</x:Double>
             <x:Double x:Key="ProseMaxWidth">480</x:Double>
             <x:Double x:Key="StatusDotSize">8</x:Double>
+            <!-- 设备头像与侧栏品牌块共用一个边长：两处都是"图标 + 一角标"的方形底座。 -->
+            <x:Double x:Key="AvatarSize">36</x:Double>
+            <!-- 头像内的图形与侧栏导航图标同属 24 视框的一套，显式尺寸走令牌（navicon 类是 17）。 -->
+            <x:Double x:Key="NavIconSize">18</x:Double>
             <x:Double x:Key="BadgeHeight">18</x:Double>
             <x:Double x:Key="BadgeMinWidth">18</x:Double>
 
             <!-- ───────────── 内边距令牌 ───────────── -->
-            <Thickness x:Key="CardPadding">16</Thickness>
+            <Thickness x:Key="CardPadding">18</Thickness>
             <Thickness x:Key="PanelPadding">8</Thickness>
             <Thickness x:Key="PagePadding">24</Thickness>
             <Thickness x:Key="SidebarPadding">16,24,16,16</Thickness>
@@ -243,9 +249,19 @@
                 阴影也是令牌：深色下用高透明度黑，浅色下用低透明度冷灰。
                 写成 BoxShadows 而不是两个数字，是因为 Border.BoxShadow 的类型就是它。
             -->
-            <BoxShadows x:Key="CardShadow">0 1 2 0 #0D101828</BoxShadows>
-            <BoxShadows x:Key="OverlayShadow">0 16 48 0 #29101828</BoxShadows>
+            <BoxShadows x:Key="CardShadow">0 1 2 0 #08101828, 0 6 18 -10 #12101828</BoxShadows>
+            <BoxShadows x:Key="OverlayShadow">0 18 56 -12 #33101828</BoxShadows>
             <BoxShadows x:Key="NoShadow">0 0 0 0 #00000000</BoxShadows>
+
+            <!-- ───────────── 导航图标（24×24 视框，填充式；只在这里定义一次）───────────── -->
+            <StreamGeometry x:Key="NavOverview">M4 10.8 12 4l8 6.8V20a1 1 0 0 1-1 1h-4.6v-5.6H9.6V21H5a1 1 0 0 1-1-1z</StreamGeometry>
+            <StreamGeometry x:Key="NavFiles">M3 7a2 2 0 0 1 2-2h4.3l2 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z</StreamGeometry>
+            <StreamGeometry x:Key="NavPlan">M7 3a3 3 0 1 1 0 6 3 3 0 0 1 0-6zm10 12a3 3 0 1 1 0 6 3 3 0 0 1 0-6zM7 9v5a3 3 0 0 0 3 3h4v2h-4a5 5 0 0 1-5-5V9z</StreamGeometry>
+            <StreamGeometry x:Key="NavConflicts">M12 3 22.7 21H1.3z</StreamGeometry>
+            <StreamGeometry x:Key="NavPeers">M3 5h18v11H3zM8 19h8v2H8z</StreamGeometry>
+            <StreamGeometry x:Key="NavPermissions">M12 2 20 5v6.2c0 5-3.4 8.6-8 10.8-4.6-2.2-8-5.8-8-10.8V5z</StreamGeometry>
+            <StreamGeometry x:Key="NavActivity">M2 11h4.1l2.2-5.2 3.4 10.4 2.1-5.2H22v2h-6.9l-3.1 7-3.4-10.4-1 2.4H2z</StreamGeometry>
+            <StreamGeometry x:Key="NavSettings">M4 6h7v2H4zM15 6h5v2h-5zM4 11h3v2H4zM11 11h9v2h-9zM4 16h10v2H4zM18 16h2v2h-2z</StreamGeometry>
         </ResourceDictionary>
     </Styles.Resources>
 
@@ -462,8 +478,8 @@
         <Setter Property="Foreground" Value="{DynamicResource SidebarItemBrush}" />
         <Setter Property="BorderThickness" Value="0" />
         <Setter Property="CornerRadius" Value="{DynamicResource RadiusMd}" />
-        <Setter Property="Padding" Value="12,8" />
-        <Setter Property="MinHeight" Value="36" />
+        <Setter Property="Padding" Value="12,9" />
+        <Setter Property="MinHeight" Value="38" />
         <Setter Property="HorizontalAlignment" Value="Stretch" />
         <!-- Stretch 而不是 Left：带角标的导航项（冲突）需要一个撑满的 Grid，否则角标会挤到文字前面。 -->
         <Setter Property="HorizontalContentAlignment" Value="Stretch" />
@@ -524,6 +540,22 @@
     </Style>
     <Style Selector="Button.nav.active:pointerover TextBlock">
         <Setter Property="Foreground" Value="{DynamicResource OnPrimaryBrush}" />
+    </Style>
+
+    <!-- 导航图标：默认跟随文字色，悬停/选中时一起变，避免图标比文字"慢半拍"。 -->
+    <Style Selector="Path.navicon">
+        <Setter Property="Width" Value="17" />
+        <Setter Property="Height" Value="17" />
+        <Setter Property="Stretch" Value="Uniform" />
+        <Setter Property="Fill" Value="{DynamicResource SidebarItemBrush}" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+        <Setter Property="Margin" Value="0,0,2,0" />
+    </Style>
+    <Style Selector="Button.nav:pointerover Path.navicon">
+        <Setter Property="Fill" Value="{DynamicResource SidebarTextBrush}" />
+    </Style>
+    <Style Selector="Button.nav.active Path.navicon">
+        <Setter Property="Fill" Value="{DynamicResource OnPrimaryBrush}" />
     </Style>
 
     <!--
@@ -615,10 +647,21 @@
         <Setter Property="CornerRadius" Value="{DynamicResource RadiusMd}" />
         <Setter Property="MinHeight" Value="32" />
     </Style>
+    <!-- 设置页的字段列：所有下拉/数字框同宽，右边缘才会齐成一条线。 -->
+    <Style Selector="ComboBox.field, NumericUpDown.field">
+        <Setter Property="Width" Value="{DynamicResource SettingFieldWidth}" />
+    </Style>
     <!-- Fluent 默认给开关配的是英文 On/Off，中文界面里很扎眼；文案集中在这里改一次。 -->
     <Style Selector="ToggleSwitch">
         <Setter Property="OnContent" Value="开" />
         <Setter Property="OffContent" Value="关" />
+    </Style>
+    <!-- 折叠区标题去掉输入框式描边：它是一行可点开的说明，不是表单字段。 -->
+    <Style Selector="Expander /template/ ToggleButton">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="Padding" Value="0,4" />
+        <Setter Property="MinHeight" Value="32" />
     </Style>
 
     <!-- ══════════════════════ 进度条 ══════════════════════ -->

@@ -79,7 +79,8 @@ public sealed class PlanRowViewModel(PlanRowDto dto, DateTimeOffset now)
 /// </summary>
 public sealed class SyncPlanViewModel : PageViewModel
 {
-    private static readonly AuthorityChoice[] Modes =
+    /// <summary>权威轴选项。合并页的文件夹详情复用同一份 —— 两处各写一遍必然漂移。</summary>
+    public static readonly IReadOnlyList<AuthorityChoice> AuthorityChoices =
     [
         new("peer", "无主（对等）", "双方同时修改时两份都保留"),
         new("primary", "指定主端", "并发时主端保留原名"),
@@ -101,7 +102,7 @@ public sealed class SyncPlanViewModel : PageViewModel
     {
         ReloadCommand = new AsyncRelayCommand(ReloadAsync, CanReload);
         ApplyAuthorityCommand = new AsyncRelayCommand(ApplyAuthorityAsync, CanApplyAuthority);
-        SelectedMode = Modes[0];
+        SelectedMode = AuthorityChoices[0];
     }
 
     public override string Key => "plan";
@@ -117,7 +118,7 @@ public sealed class SyncPlanViewModel : PageViewModel
     /// <summary>主端候选：本机 + 所有已配对设备。</summary>
     public ObservableCollection<PrimaryChoice> PrimaryOptions { get; } = [];
 
-    public IReadOnlyList<AuthorityChoice> AuthorityOptions => Modes;
+    public IReadOnlyList<AuthorityChoice> AuthorityOptions => AuthorityChoices;
 
     public AsyncRelayCommand ReloadCommand { get; }
 
@@ -459,7 +460,7 @@ public sealed class SyncPlanViewModel : PageViewModel
             return;
         }
 
-        var mode = Modes.FirstOrDefault(m => m.Key == folder.Authority) ?? Modes[0];
+        var mode = AuthorityChoices.FirstOrDefault(m => m.Key == folder.Authority) ?? AuthorityChoices[0];
         _selectedMode = mode;
         OnPropertyChanged(nameof(SelectedMode));
         OnPropertyChanged(nameof(NeedsPrimary));
@@ -474,7 +475,8 @@ public sealed class SyncPlanViewModel : PageViewModel
         ApplyAuthorityCommand.RaiseCanExecuteChanged();
     }
 
-    private static string DescribeAuthority(string authority, string primaryLabel) => authority switch
+    /// <summary>权威的一句话说明；合并页与计划页共用同一套词。</summary>
+    public static string DescribeAuthority(string authority, string primaryLabel) => authority switch
     {
         "peer" => "无主（对等）",
         "primary" => $"主端：{(string.IsNullOrEmpty(primaryLabel) ? "未指定" : primaryLabel)}",

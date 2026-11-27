@@ -24,9 +24,10 @@ public static class LogEvents
     public static readonly EventId BlockUnavailable = new(2101, "transfer.block.unavailable");
     public static readonly EventId BlockLocked = new(2102, "transfer.block.locked");
     public static readonly EventId FrameBadChecksum = new(2103, "transfer.frame.badchecksum");
+    public static readonly EventId FrameHandlerFailed = new(2108, "transfer.frame.handlerfailed");
     public static readonly EventId ServeStats = new(2106, "transfer.serve.stats");
     public static readonly EventId TransferBlockMismatch = new(2107, "transfer.block.hashmismatch");
-    public static readonly EventId BlockFrameInvalid = new(2108, "transfer.block.invalid");
+    public static readonly EventId BlockFrameInvalid = new(2110, "transfer.block.invalid");
 
     /// <summary>共享授权被拒。安全事件必须可回溯：只在对端看到"拒绝"是不够的，本机也要留下证词。</summary>
     public static readonly EventId ShareDenied = new(2109, "transfer.serve.denied");
