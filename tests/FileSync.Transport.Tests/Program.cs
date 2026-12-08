@@ -638,7 +638,7 @@ async Task<TlsExchangeResult> TlsExchangeAsync(
         }
         catch (Exception ex)
         {
-            serverError = ex.GetType().Name + ": " + ex.Message;
+            serverError = Describe(ex);
             return false;
         }
     });
@@ -675,13 +675,19 @@ async Task<TlsExchangeResult> TlsExchangeAsync(
     }
     catch (Exception ex)
     {
-        clientError = ex.GetType().Name + ": " + ex.Message;
+        clientError = Describe(ex);
         clientOk = false;
     }
 
     var serverOk = await serverTask;
     return new TlsExchangeResult(clientOk, serverOk, protocol, reply, clientError, serverError);
 }
+
+// 异常链逐层展开：macOS/Linux 上 TLS 失败的原因常常只在 InnerException 里。
+static string Describe(Exception ex) =>
+    ex.InnerException is { } inner
+        ? $"{ex.GetType().Name}: {ex.Message} <- {Describe(inner)}"
+        : $"{ex.GetType().Name}: {ex.Message}";
 
 internal readonly record struct TlsExchangeResult(
     bool Client,
