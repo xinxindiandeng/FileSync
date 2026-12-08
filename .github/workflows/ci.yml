@@ -1,0 +1,83 @@
+name: CI
+
+# 三平台验证：可移植层（Core / Protocol / Transport）在 Windows、Linux、macOS 都跑；
+# 文件系统相关层依赖 NTFS FileId、USN、user32，只能在 Windows 上跑（见 README「许可/平台」与审计 §56）。
+on:
+  push:
+    branches: [ master, ci ]
+  pull_request:
+    branches: [ master, ci ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  portable:
+    name: portable · ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+
+      # 只构建并运行可移植层。不构建整个解决方案：Host/UI 依赖 Windows 清单与 AOT，
+      # 在非 Windows 上编译不是产品承诺，硬测只会制造噪音。
+      - name: Core tests
+        run: dotnet run --project tests/FileSync.Core.Tests -c Debug
+
+      - name: Protocol tests
+        run: dotnet run --project tests/FileSync.Protocol.Tests -c Debug
+
+      - name: Transport tests
+        run: dotnet run --project tests/FileSync.Transport.Tests -c Debug
+
+  windows-full:
+    name: windows · full
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+
+      - name: Build
+        run: dotnet build FSync.slnx -c Debug
+
+      - name: Scanner tests
+        run: dotnet tests/FileSync.Scanner.Tests/bin/Debug/net11.0/FileSync.Scanner.Tests.dll
+
+      - name: Storage tests
+        run: dotnet tests/FileSync.Storage.Tests/bin/Debug/net11.0/FileSync.Storage.Tests.dll
+
+      - name: Engine tests
+        run: dotnet tests/FileSync.Engine.Tests/bin/Debug/net11.0/FileSync.Engine.Tests.dll
+
+      - name: Fault injection tests
+        run: dotnet tests/FileSync.FaultInjection/bin/Debug/net11.0/FileSync.FaultInjection.dll
+
+      - name: Integration tests
+        run: dotnet tests/FileSync.Integration.Tests/bin/Debug/net11.0/FileSync.Integration.Tests.dll
+
+      - name: Ui.Core self-check
+        run: dotnet tests/FileSync.Ui.Core.SelfCheck/bin/Debug/net11.0/FileSync.Ui.Core.SelfCheck.dll
+
+      - name: Ui render
+        run: dotnet tests/FileSync.Ui.Render/bin/Debug/net11.0/FileSync.Ui.Render.dll
+
+      - name: Host selftest
+        run: dotnet src/FileSync.Host/bin/Debug/net11.0/FileSync.Host.dll --selftest
+
+      - name: Static gates
+        run: pwsh tools/gates/gate.ps1 all
