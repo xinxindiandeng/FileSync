@@ -49,6 +49,11 @@ try
     File.WriteAllText(Path.Combine(dirA, "a.txt"), "from-A");
     File.WriteAllText(Path.Combine(dirB, "b.txt"), "from-B");
 
+    // serve 只发索引里的内容：不先扫描，A/B 的库是空的，拉取会是 need=0。
+    var openScans = await Task.WhenAll(ScanAsync(homeA, dirA), ScanAsync(homeB, dirB));
+    Check("多开：两个源扫描成功", openScans.All(scan => scan.Exit == 0),
+        string.Join(" | ", openScans.Select(scan => scan.Err.Trim())));
+
     var openA = await StartServeNodeAsync(homeA, dirA, "open-a");
     var openB = await StartServeNodeAsync(homeB, dirB, "open-b");
     try
@@ -56,10 +61,10 @@ try
         Check("多开：两个 serve 同时在线", !openA.Serve.HasExited && !openB.Serve.HasExited);
 
         var fromA = await PullAsync(homeC, dirC, openA.Port, openA.PeerId);
-        Check("多开：C 从 A 拉取成功", fromA.Exit == 0 && JsonNum(fromA.Out, "need") == 1, fromA.Err.Trim());
+        Check("多开：C 从 A 拉取成功", fromA.Exit == 0 && JsonNum(fromA.Out, "need") == 1, DescribePull(fromA));
 
         var fromB = await PullAsync(homeC, dirC, openB.Port, openB.PeerId);
-        Check("多开：C 从 B 拉取成功", fromB.Exit == 0 && JsonNum(fromB.Out, "need") == 1, fromB.Err.Trim());
+        Check("多开：C 从 B 拉取成功", fromB.Exit == 0 && JsonNum(fromB.Out, "need") == 1, DescribePull(fromB));
 
         Check("多开：C 同时拿到两边的文件",
             Read(Path.Combine(dirC, "a.txt")) == "from-A" &&
@@ -349,7 +354,11 @@ static int JsonNum(string json, string key)
     return i > start && int.TryParse(json[start..i], out var value) ? value : -1;
 }
 
-static string Read(string path) => File.ReadAllText(path);
+static string? Read(string path) => File.Exists(path) ? File.ReadAllText(path) : null;
+
+/// <summary>失败时把退出码、need、stdout/stderr 一起带出来，CI 日志里不用再猜。</summary>
+static string DescribePull((int Exit, string Out, string Err) pull) =>
+    $"exit={pull.Exit} need={JsonNum(pull.Out, "need")} out={pull.Out.Trim()} err={pull.Err.Trim()}";
 
 static bool NoParts(string dir) =>
     !Directory.EnumerateFiles(dir, "*.part", SearchOption.AllDirectories).Any();
