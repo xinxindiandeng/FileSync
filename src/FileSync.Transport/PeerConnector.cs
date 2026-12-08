@@ -47,6 +47,14 @@ public sealed class PeerConnector : IDisposable
     /// <summary>拨号总超时（TCP 连接 + TLS + Hello）。</summary>
     public static readonly TimeSpan DialTimeout = TimeSpan.FromSeconds(10);
 
+    /// <summary>
+    /// 允许的 TLS 版本：优先协商 1.3，接受 1.2 兜底。macOS 的 .NET TLS 栈（Apple SecureTransport）
+    /// 最高只到 1.2，只开 1.3 会直接 <see cref="PlatformNotSupportedException"/>（审计 §57/§58）。
+    /// 放开 1.2 不降低信任边界：双方都不看 CA，只在 <see cref="PinnedValidator"/> 里比对证书指纹，
+    /// 降级握手同样过不了指纹校验。
+    /// </summary>
+    public const SslProtocols AllowedProtocols = SslProtocols.Tls12 | SslProtocols.Tls13;
+
     private readonly DeviceIdentity _identity;
     private readonly Hello _localHello;
     private readonly TcpListener _listener;
@@ -105,7 +113,7 @@ public sealed class PeerConnector : IDisposable
                 new SslClientAuthenticationOptions
                 {
                     TargetHost = "fsync",
-                    EnabledSslProtocols = SslProtocols.Tls13,
+                    EnabledSslProtocols = AllowedProtocols,
                     ClientCertificates = new X509CertificateCollection { _identity.Certificate },
                 },
                 deadline.Token).ConfigureAwait(false);
@@ -184,7 +192,7 @@ public sealed class PeerConnector : IDisposable
                 {
                     ServerCertificate = _identity.Certificate,
                     ClientCertificateRequired = true,
-                    EnabledSslProtocols = SslProtocols.Tls13,
+                    EnabledSslProtocols = AllowedProtocols,
                     RemoteCertificateValidationCallback = (_, certificate, _, _) =>
                     {
                         if (certificate is not X509Certificate2 cert)

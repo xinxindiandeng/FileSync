@@ -153,7 +153,9 @@ if (!ok.Client || !ok.Server)
 {
     Console.WriteLine($"  detail  client={ok.ClientError ?? "ok"} | server={ok.ServerError ?? "ok"}");
 }
-Check("协商到 TLS 1.3", ok.Protocol == SslProtocols.Tls13);
+// macOS 的 SecureTransport 最高只到 TLS 1.2（审计 §57），其余平台必须选到 1.3。
+var expectedProtocol = OperatingSystem.IsMacOS() ? SslProtocols.Tls12 : SslProtocols.Tls13;
+Check($"协商到 {expectedProtocol}", ok.Protocol == expectedProtocol);
 Check("对端 Hello 收到", ok.Reply?.DeviceName == "check-b");
 Check("Hello 版本字段原样传递", ok.Reply?.ProtoVersion == 2);
 
@@ -620,7 +622,7 @@ async Task<TlsExchangeResult> TlsExchangeAsync(
                 new SslServerAuthenticationOptions
                 {
                     ServerCertificate = serverCert,
-                    EnabledSslProtocols = SslProtocols.Tls13,
+                    EnabledSslProtocols = PeerConnector.AllowedProtocols,
                 },
                 ct);
 
@@ -661,7 +663,7 @@ async Task<TlsExchangeResult> TlsExchangeAsync(
             new SslClientAuthenticationOptions
             {
                 TargetHost = "localhost",
-                EnabledSslProtocols = SslProtocols.Tls13,
+                EnabledSslProtocols = PeerConnector.AllowedProtocols,
             },
             ct);
 
