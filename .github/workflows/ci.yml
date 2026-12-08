@@ -1,6 +1,6 @@
 name: CI
 
-# 三平台验证：Protocol 与 Transport 在 Windows/Linux/macOS 都跑。macOS 的 TLS 栈
+# 三平台验证：Protocol、Transport、多实例并发（MultiInstance）在 Windows/Linux/macOS 都跑。macOS 的 TLS 栈
 # （Apple SecureTransport）没有 1.3，握手会协商到 1.2（见审计 §57/§58，不是失败）。
 # Core 及其它文件系统相关层依赖 NTFS FileId、USN、user32 与 Win32 路径语义，只能在 Windows 上跑
 # （见 README「许可/平台」与审计 §56/§57）。
@@ -41,6 +41,10 @@ jobs:
 
       - name: Transport tests
         run: dotnet run --project tests/FileSync.Transport.Tests -c Debug
+
+      # 多实例 + 并发：同机跑 2~3 个真实 Host 进程（多开、并发拉取、三端收敛、冲突双保留）。
+      - name: Multi-instance tests
+        run: dotnet run --project tests/FileSync.MultiInstance.Tests -c Debug
 
   windows-full:
     name: windows · full

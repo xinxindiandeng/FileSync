@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    多实例自检：同机同时跑 2~3 个真实 Host 进程（多开 + 并发拉取 + 三端收敛 + 冲突双保留）。
+    只引用 Host（保证其产物已构建）；进程以 `dotnet FileSync.Host.dll` 启动，三个平台同一套代码。
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>FileSync.MultiInstance.Tests</RootNamespace>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\FileSync.Host\FileSync.Host.csproj" />
+  </ItemGroup>
+</Project>
