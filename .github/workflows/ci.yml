@@ -31,11 +31,9 @@ jobs:
         with:
           dotnet-version: 11.0.x
 
-      # 只构建并运行可移植层。不构建整个解决方案：Host/UI 依赖 Windows 清单与 AOT，
-      # 在非 Windows 上编译不是产品承诺，硬测只会制造噪音。
-      - name: Core tests
-        run: dotnet run --project tests/FileSync.Core.Tests -c Debug
-
+      # 只构建并运行跨平台层。不构建整个解决方案：Host/UI 依赖 Windows 清单与 AOT。
+      # Core 虽然无 I/O，但 PathGuard 的断言是 Win32 语义（盘符、UNC、\\?\），Ubuntu 上会红，
+      # 因此放在 windows-full 里跑。
       - name: Protocol tests
         run: dotnet run --project tests/FileSync.Protocol.Tests -c Debug
 
@@ -54,6 +52,9 @@ jobs:
 
       - name: Build
         run: dotnet build FSync.slnx -c Debug
+
+      - name: Core tests
+        run: dotnet tests/FileSync.Core.Tests/bin/Debug/net11.0/FileSync.Core.Tests.dll
 
       - name: Scanner tests
         run: dotnet tests/FileSync.Scanner.Tests/bin/Debug/net11.0/FileSync.Scanner.Tests.dll
