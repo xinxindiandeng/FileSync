@@ -88,7 +88,8 @@ try
     var fan = await RoundAsync("fan", (homeA, dirA), (homeB, dirB), (homeC, dirC));
     Check("并发：源扫描成功", fan.ScanExit == 0, fan.ScanErr.Trim());
     Check("并发：两个客户端同时拉取都成功", fan.Exits.All(exit => exit == 0), string.Join(" | ", fan.Errs));
-    Check("并发：两端 need 都是 3", fan.Needs.All(need => need == 3), string.Join(",", fan.Needs));
+    // B 还没有 a.txt（上一轮是 C 去拉的），所以 B 需要 4 个、C 需要 3 个。
+    Check("并发：两端 need 分别为 4 / 3", fan.Needs.SequenceEqual([4L, 3L]), string.Join(",", fan.Needs));
     Check("并发：大文件逐字节一致",
         FilesEqual(Path.Combine(dirA, "big.bin"), Path.Combine(dirB, "big.bin")) &&
         FilesEqual(Path.Combine(dirA, "big.bin"), Path.Combine(dirC, "big.bin")));
