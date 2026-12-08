@@ -54,7 +54,7 @@ public static class BlockDiff
         ReadOnlySpan<string> newLines,
         DiffLimit limit)
     {
-        if (oldLines.Length > limit.MaxLines || newLines.Length > limit.MaxLines)
+        if (LineCount(oldLines) > limit.MaxLines || LineCount(newLines) > limit.MaxLines)
         {
             return null;
         }
@@ -70,6 +70,14 @@ public static class BlockDiff
     /// <summary>把文本切成行。CRLF/CR 统一成 LF 之后再切，行内不保留 <c>\r</c>。</summary>
     public static string[] SplitLines(string text) =>
         text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n').Split('\n');
+
+    /// <summary>
+    /// 真实行数：以换行结尾的文本经 <c>Split('\n')</c> 会在末尾多出一个空串，它不是一行。
+    /// 上界必须按真实行数判 —— 否则"20 万行且以换行结尾"（日志的常态）会被当成 200,001 行拒掉，
+    /// 而文档承诺的上界正好是 20 万行。
+    /// </summary>
+    public static int LineCount(ReadOnlySpan<string> lines) =>
+        lines.Length > 0 && lines[^1].Length == 0 ? lines.Length - 1 : lines.Length;
 
     private sealed class State(string[] a, string[] b, List<DiffBlock> blocks, DiffLimit limit)
     {

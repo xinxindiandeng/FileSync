@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using FileSync.Core;
@@ -36,6 +37,17 @@ public sealed class DaemonData : IAsyncDisposable
     private readonly SemaphoreSlim _configGate = new(1, 1);
     private readonly object _eventGate = new();
     private readonly object _stateGate = new();
+
+    /// <summary>
+    /// 远端预览会话缓存：<c>deviceId → 一条已握手的连接 + 对端索引</c>。
+    ///
+    /// 为什么缓存连接而不是文件内容：实测（§45.3）一轮远端预览的耗时几乎全在拨号和
+    /// 下载整份索引，取块本身可以忽略。缓存内容会引入"看到的是旧文件"的新问题；
+    /// 缓存连接只省掉固定成本，读到的字节仍然来自对端当前的磁盘。
+    /// </summary>
+    private readonly object _remoteGate = new();
+    private readonly Dictionary<string, RemoteSessionSlot> _remoteSessions = new(StringComparer.Ordinal);
+
     private readonly List<EventDto> _events = [];
     private readonly List<EventDto> _pendingEvents = [];
     private readonly HashSet<string> _scanning = new(StringComparer.Ordinal);
@@ -293,54 +305,230 @@ public sealed class DaemonData : IAsyncDisposable
     }
 
     /// <summary>
-    /// 远端目录树：按需拨号到已配对设备的 --serve，读一份索引就关。
-    /// 设备不存在/不可达都是 Ok=false + 原因，而不是抛出 —— 浏览失败是常态。
+    /// 远端目录树：复用/建立一条会话，读一份索引。
+    /// **每次建树都重新拨号**（<c>fresh: true</c>）：用户点了设备名就该看到对端当前的样子，
+    /// 而不是几分钟前的快照；紧接着的预览会复用这条新连接，固定成本只付一次。
     /// </summary>
-    public async ValueTask<RemoteTreeDto> RemoteTreeAsync(RemoteDeviceRefDto request, CancellationToken ct)
+    public ValueTask<RemoteTreeDto> RemoteTreeAsync(RemoteDeviceRefDto request, CancellationToken ct)
     {
         var peer = FindPeer(request.DeviceId);
         if (peer is null)
         {
-            return new RemoteTreeDto(false, "设备不存在（先到「设备」页添加）", string.Empty, [], false);
+            return ValueTask.FromResult(
+                new RemoteTreeDto(false, "设备不存在（先到「设备」页添加）", string.Empty, [], false));
         }
 
-        var (session, error) = await RemoteBrowser
-            .OpenAsync(peer, _config, _configPath, ct)
-            .ConfigureAwait(false);
-        if (session is null)
-        {
-            return new RemoteTreeDto(false, error, string.Empty, [], false);
-        }
-
-        await using (session)
-        {
-            return session.ToTree();
-        }
+        return WithRemoteSessionAsync(
+            peer,
+            session => ValueTask.FromResult(session.ToTree()),
+            message => new RemoteTreeDto(false, message, string.Empty, [], false),
+            ct,
+            fresh: true);
     }
 
-    /// <summary>远端文本预览：远端只读，不落库、不做历史版本比较。</summary>
-    public async ValueTask<FilePreviewDto> RemotePreviewAsync(RemoteReadDto request, CancellationToken ct)
+    /// <summary>远端文本预览：远端只读，不落库、不做历史版本比较；连接在会话寿命内复用。</summary>
+    public ValueTask<FilePreviewDto> RemotePreviewAsync(RemoteReadDto request, CancellationToken ct)
     {
         var rel = request.RelativePath ?? string.Empty;
         var peer = FindPeer(request.DeviceId);
         if (peer is null)
         {
-            return new FilePreviewDto(rel, 0, DateTimeOffset.MinValue, null, false, false,
-                "设备不存在（先到「设备」页添加）");
+            return ValueTask.FromResult(new FilePreviewDto(rel, 0, DateTimeOffset.MinValue, null, false, false,
+                "设备不存在（先到「设备」页添加）"));
         }
 
-        var (session, error) = await RemoteBrowser
-            .OpenAsync(peer, _config, _configPath, ct)
-            .ConfigureAwait(false);
-        if (session is null)
+        return WithRemoteSessionAsync(
+            peer,
+            session => session.PreviewAsync(rel, ct),
+            message => new FilePreviewDto(rel, 0, DateTimeOffset.MinValue, null, false, false, message),
+            ct);
+    }
+
+    /// <summary>
+    /// 用一条会话完成一次远端操作；没有可用会话就拨号并下载索引。
+    ///
+    /// 同一设备的操作串行（<see cref="RemoteSessionSlot.Gate"/>）：一条连接上的块请求
+    /// 虽然能并发，但"取整棵树/取一个文件"本身就是用户的一次点击；串行换来回收时
+    /// 绝不会把正在用的连接拆掉，也少了一整层引用计数。
+    /// </summary>
+    private async ValueTask<T> WithRemoteSessionAsync<T>(
+        PeerSection peer,
+        Func<RemoteBrowser.Session, ValueTask<T>> use,
+        Func<string, T> fail,
+        CancellationToken ct,
+        bool fresh = false)
+    {
+        var slot = RemoteSlot(peer.DeviceId);
+        await slot.Gate.WaitAsync(ct).ConfigureAwait(false);
+        var keep = false;
+        try
         {
-            return new FilePreviewDto(rel, 0, DateTimeOffset.MinValue, null, false, false, error);
+            var now = Stopwatch.GetTimestamp();
+            var address = peer.Address ?? string.Empty;
+
+            if (fresh)
+            {
+                await DropRemoteSessionAsync(slot).ConfigureAwait(false);
+            }
+            else if (slot.Session is { } cached && !Reusable(slot, cached, address, now))
+            {
+                await DropRemoteSessionAsync(slot).ConfigureAwait(false);
+            }
+
+            var session = slot.Session;
+            if (session is null)
+            {
+                var (opened, error) = await RemoteBrowser
+                    .OpenAsync(peer, _config, _configPath, ct)
+                    .ConfigureAwait(false);
+                if (opened is null)
+                {
+                    return fail(error ?? "无法建立远端会话");
+                }
+
+                session = opened;
+                slot.Session = opened;
+                slot.Address = address;
+                slot.Created = now;
+            }
+
+            slot.LastUsed = now;
+            var result = await use(session).ConfigureAwait(false);
+            keep = true;
+            return result;
+        }
+        finally
+        {
+            slot.LastUsed = Stopwatch.GetTimestamp();
+
+            // 老对端（没有 session-revalidate）或连接已断：这次用完就释放。
+            // 复用只对"两端都能在会话内复核授权"生效，否则等于偷偷放宽吊销窗口。
+            var session = slot.Session;
+            try
+            {
+                if (!keep
+                    || session is null
+                    || !session.CanReuse
+                    || !session.IsAlive)
+                {
+                    await DropRemoteSessionAsync(slot).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                slot.Gate.Release();
+            }
+        }
+    }
+
+    /// <summary>一条缓存的会话是否还能直接拿来用（地址没变、没超寿命、对端承诺复核）。</summary>
+    private static bool Reusable(RemoteSessionSlot slot, RemoteBrowser.Session session, string address, long now) =>
+        session.CanReuse
+        && session.IsAlive
+        && string.Equals(slot.Address, address, StringComparison.OrdinalIgnoreCase)
+        && !RemoteSessionPolicy.Expired(slot.Created, slot.LastUsed, now);
+
+    private RemoteSessionSlot RemoteSlot(string deviceId)
+    {
+        lock (_remoteGate)
+        {
+            if (!_remoteSessions.TryGetValue(deviceId, out var slot))
+            {
+                slot = new RemoteSessionSlot();
+                _remoteSessions[deviceId] = slot;
+            }
+
+            return slot;
+        }
+    }
+
+    private static async ValueTask DropRemoteSessionAsync(RemoteSessionSlot slot)
+    {
+        var session = slot.Session;
+        slot.Session = null;
+        if (session is not null)
+        {
+            await session.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>界面离开远端设备/切换设备时立刻释放（不等 30 s 空闲回收）。</summary>
+    public async ValueTask CloseRemoteSessionAsync(string deviceId)
+    {
+        RemoteSessionSlot? slot;
+        lock (_remoteGate)
+        {
+            _remoteSessions.TryGetValue(deviceId, out slot);
         }
 
-        await using (session)
+        if (slot is null)
         {
-            return await session.PreviewAsync(rel, ct).ConfigureAwait(false);
+            return;
         }
+
+        await slot.Gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await DropRemoteSessionAsync(slot).ConfigureAwait(false);
+        }
+        finally
+        {
+            slot.Gate.Release();
+        }
+    }
+
+    /// <summary>后台每秒调用一次：把空闲/超龄的会话断掉，别长期占着对端的连接槽。</summary>
+    private async ValueTask SweepRemoteSessionsAsync()
+    {
+        RemoteSessionSlot[] slots;
+        lock (_remoteGate)
+        {
+            if (_remoteSessions.Count == 0)
+            {
+                return;
+            }
+
+            slots = [.. _remoteSessions.Values];
+        }
+
+        foreach (var slot in slots)
+        {
+            if (slot.Session is null
+                || !RemoteSessionPolicy.Expired(slot.Created, slot.LastUsed, Stopwatch.GetTimestamp())
+                || !await slot.Gate.WaitAsync(0).ConfigureAwait(false))
+            {
+                continue;
+            }
+
+            try
+            {
+                // 拿到锁后复核：这一瞬间可能刚被一个用户操作刷新过。
+                if (slot.Session is not null
+                    && RemoteSessionPolicy.Expired(slot.Created, slot.LastUsed, Stopwatch.GetTimestamp()))
+                {
+                    await DropRemoteSessionAsync(slot).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                slot.Gate.Release();
+            }
+        }
+    }
+
+    private sealed class RemoteSessionSlot
+    {
+        public readonly SemaphoreSlim Gate = new(1, 1);
+        public RemoteBrowser.Session? Session;
+
+        /// <summary>建立这条会话时配置里的地址；地址改了就必须重拨。</summary>
+        public string Address = string.Empty;
+
+        /// <summary>会话建立时刻（单调）。用于绝对寿命上限。</summary>
+        public long Created;
+
+        /// <summary>最近一次使用时刻（单调）。用于空闲回收。</summary>
+        public long LastUsed;
     }
 
     /// <summary>
@@ -437,7 +625,7 @@ public sealed class DaemonData : IAsyncDisposable
         {
             // 行数超界：报的是**行数**不是字节数，因为算法按行工作，上限就该说行。
             return TooLargeHunks(rel,
-                $"行数超过比较上限（{DiffLimit.Default.MaxLines:N0} 行）：当前 {newLines.Length:N0} 行、历史 {oldLines.Length:N0} 行");
+                $"行数超过比较上限（{DiffLimit.Default.MaxLines:N0} 行）：当前 {BlockDiff.LineCount(newLines):N0} 行、历史 {BlockDiff.LineCount(oldLines):N0} 行");
         }
 
         // 先切片再分页：切片把大块拆到「一帧装得下」的大小，分页把若干段凑成一页。
@@ -457,8 +645,8 @@ public sealed class DaemonData : IAsyncDisposable
         return new FileHunksDto(
             rel,
             latest.CreatedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"),
-            oldLines.Length,
-            newLines.Length,
+            BlockDiff.LineCount(oldLines),
+            BlockDiff.LineCount(newLines),
             diff.ChangedLines,
             total,
             page.Next,
@@ -859,6 +1047,9 @@ public sealed class DaemonData : IAsyncDisposable
             cfg => cfg with { Peers = cfg.Peers.Where(p => p.DeviceId != request.DeviceId).ToArray() },
             ct).ConfigureAwait(false);
 
+        // 设备被删 = 这条会话再没有任何合法用途，立刻断掉（不等 30 s 空闲回收）。
+        await CloseRemoteSessionAsync(request.DeviceId).ConfigureAwait(false);
+
         AddEvent("warning", "peers", $"已移除设备 {request.DeviceId}");
         return new CommandResultDto(true, "设备已移除");
     }
@@ -1117,6 +1308,8 @@ public sealed class DaemonData : IAsyncDisposable
             var items = await scheduler.ClaimScansAsync(4, ct).ConfigureAwait(false);
             if (items.Count == 0)
             {
+                // 空闲这一秒顺手回收超龄/空闲的远端会话：它们只该在用户连续浏览时活着。
+                await SweepRemoteSessionsAsync().ConfigureAwait(false);
                 _ = await _workSignal.WaitAsync(TimeSpan.FromSeconds(1), ct).ConfigureAwait(false);
                 continue;
             }
@@ -1411,6 +1604,21 @@ public sealed class DaemonData : IAsyncDisposable
         }
 
         background?.Dispose();
+
+        RemoteBrowser.Session[] remoteSessions;
+        lock (_remoteGate)
+        {
+            remoteSessions = [.. _remoteSessions.Values
+                .Select(slot => slot.Session)
+                .OfType<RemoteBrowser.Session>()];
+            _remoteSessions.Clear();
+        }
+
+        foreach (var session in remoteSessions)
+        {
+            await session.DisposeAsync().ConfigureAwait(false);
+        }
+
         _store.Dispose();
         _dbGate.Dispose();
         _configGate.Dispose();

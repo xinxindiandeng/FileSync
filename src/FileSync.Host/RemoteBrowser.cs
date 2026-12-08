@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -108,7 +109,7 @@ internal static class RemoteBrowser
         var identity = DeviceIdentity.LoadOrCreate(PeerCommand.IdentityPath(configPath));
         var connector = new PeerConnector(
             identity,
-            CapabilitySet.Parse(["cdc-v1", "versions"]),
+            CapabilitySet.Parse(["cdc-v1", "versions", "session-revalidate"]),
             new IPEndPoint(IPAddress.Loopback, 0),
             config.Device.Name);
 
@@ -163,6 +164,17 @@ internal static class RemoteBrowser
         private readonly PeerConnection _connection;
         private readonly BlockPipeline _pipeline;
 
+        /// <summary>
+        /// 会话自己的生命周期。**不能**把调用方的 <c>CancellationToken</c> 传给读循环：
+        /// 第一次预览/建树的请求结束就会取消它，连接随之断掉，会话根本没得复用。
+        /// </summary>
+        private readonly CancellationTokenSource _lifetime = new();
+
+        /// <summary>对端在会话中途发来的 Close 原因（通常是共享授权被撤销）。</summary>
+        private string? _closeReason;
+
+        private int _disposed;
+
         /// <summary>预览读取上限（<c>preview.maxBytes</c>），与本地预览共用同一个配置值。</summary>
         private readonly int _previewMaxBytes;
 
@@ -178,7 +190,17 @@ internal static class RemoteBrowser
             _connection = connection;
             _pipeline = pipeline;
             _previewMaxBytes = previewMaxBytes;
+
+            // 两端都声明才复用：老对端只在握手时判一次共享权限，长连接会把吊销窗口
+            // 拉长到会话寿命。缺这一位就退回"每次重拨"，语义与旧版完全一致。
+            CanReuse = connection.Capabilities.Contains(Capability.SessionRevalidate);
         }
+
+        /// <summary>对端是否承诺在每次块请求上复核授权。false = 这次用完就断，不要缓存。</summary>
+        public bool CanReuse { get; }
+
+        /// <summary>连接是否还能用：已释放，或对端明确关掉了（例如撤销授权）。</summary>
+        public bool IsAlive => Volatile.Read(ref _disposed) == 0 && !_lifetime.IsCancellationRequested;
 
         /// <summary>对端索引里的文件夹 ID；为空表示还没收到索引。</summary>
         public string? Folder { get; private set; }
@@ -222,37 +244,56 @@ internal static class RemoteBrowser
             // 用户会去查网络和进程，方向全错。
             var refusal = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-            _ = _connection.RunReceiveLoopAsync(
-                (type, flags, payload) =>
-                {
-                    switch (type)
-                    {
-                        case FrameType.Response:
-                            _pipeline.OnFrame(type, flags, payload);
-                            break;
-                        case FrameType.Index:
-                            inbox.Accept(IndexMessage.Parser.ParseFrom(payload.Span));
-                            break;
-                        case FrameType.ClusterConfig:
-                            AcceptClusterConfig(ClusterConfig.Parser.ParseFrom(payload.Span));
-                            break;
-                        case FrameType.Close:
-                            var close = Close.Parser.ParseFrom(payload.Span);
-                            refusal.TrySetResult(string.IsNullOrWhiteSpace(close.Reason)
-                                ? "对端关闭了连接"
-                                : $"对端拒绝访问：{close.Reason}");
-                            break;
-                        case FrameType.Ping:
-                            var ping = Ping.Parser.ParseFrom(payload.Span);
-                            _ = _connection.SendAsync(new Ping { Nonce = ping.Nonce }, CancellationToken.None);
-                            break;
-                        default:
-                            break;
-                    }
+            _ = RunReceiveLoopAsync();
 
-                    return ValueTask.CompletedTask;
-                },
-                ct);
+            async Task RunReceiveLoopAsync()
+            {
+                try
+                {
+                    await _connection.RunReceiveLoopAsync(
+                        (type, flags, payload) =>
+                        {
+                            switch (type)
+                            {
+                                case FrameType.Response:
+                                    _pipeline.OnFrame(type, flags, payload);
+                                    break;
+                                case FrameType.Index:
+                                    inbox.Accept(IndexMessage.Parser.ParseFrom(payload.Span));
+                                    break;
+                                case FrameType.ClusterConfig:
+                                    AcceptClusterConfig(ClusterConfig.Parser.ParseFrom(payload.Span));
+                                    break;
+                                case FrameType.Close:
+                                    var close = Close.Parser.ParseFrom(payload.Span);
+                                    _closeReason = string.IsNullOrWhiteSpace(close.Reason)
+                                        ? "对端关闭了连接"
+                                        : $"对端拒绝访问：{close.Reason}";
+                                    refusal.TrySetResult(_closeReason);
+
+                                    // 会话中途被撤销时对端就发这一帧。取消生命周期会让读循环退出、
+                                    // 在途的块请求立刻以"已关闭"失败 —— 而不是各自等满 30 秒超时。
+                                    CancelLifetime();
+                                    break;
+                                case FrameType.Ping:
+                                    var ping = Ping.Parser.ParseFrom(payload.Span);
+                                    _ = _connection.SendAsync(new Ping { Nonce = ping.Nonce }, CancellationToken.None);
+                                    break;
+                                default:
+                                    break;
+                            }
+
+                            return ValueTask.CompletedTask;
+                        },
+                        _lifetime.Token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    // 读循环结束 = 这条会话不能再用了（对端关闭/网络断/本地释放）。
+                    // 不标死的话，下一次预览会拿着一条死连接继续等块超时。
+                    CancelLifetime();
+                }
+            }
 
             IndexMessage[] batches;
             try
@@ -348,6 +389,15 @@ internal static class RemoteBrowser
 
             var modified = FromTicks(file.MtimeUtcTicks);
 
+            if (!IsAlive)
+            {
+                return new FilePreviewDto(rel, file.Size, modified, null, false, false,
+                    _closeReason ?? "连接已关闭（重新打开远端目录后再试）");
+            }
+
+            // 读循环归会话所有，单次请求还要能被调用方取消：取链接，任一触发都立刻返回。
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _lifetime.Token);
+
             // 只分配"最多要显示这么多"。以前是无容量 MemoryStream 边取边涨：最后一块会把长度
             // 顶过上限（4 MiB 块 → 约 4.25 MiB），ToArray() 再复制一次、切片又是第三次 ——
             // 为了显示 256 KB 峰值要 8 MB 以上，而且次次进 LOH（M1-07）。
@@ -356,36 +406,45 @@ internal static class RemoteBrowser
             var bytes = new byte[capacity];
             var filled = 0;
 
-            for (var i = 0; i < file.Blocks.Count && filled < bytes.Length; i++)
+            try
             {
-                var result = await _pipeline.RequestAsync(
-                    new BlockRequest
+                for (var i = 0; i < file.Blocks.Count && filled < bytes.Length; i++)
+                {
+                    var result = await _pipeline.RequestAsync(
+                        new BlockRequest
+                        {
+                            Folder = Folder ?? string.Empty,
+                            Path = file.Path,
+                            BlockIdx = i,
+                            Hash = Google.Protobuf.ByteString.CopyFrom(PeerCommand.ToArray(file.Blocks[i].Hash)),
+                        },
+                        linked.Token).ConfigureAwait(false);
+
+                    if (!result.IsOk)
                     {
-                        Folder = Folder ?? string.Empty,
-                        Path = file.Path,
-                        BlockIdx = i,
-                        Hash = Google.Protobuf.ByteString.CopyFrom(PeerCommand.ToArray(file.Blocks[i].Hash)),
-                    },
-                    ct).ConfigureAwait(false);
+                        return new FilePreviewDto(rel, file.Size, modified, null, false, false,
+                            $"取块失败：{result.Status}");
+                    }
 
-                if (!result.IsOk)
-                {
-                    return new FilePreviewDto(rel, file.Size, modified, null, false, false,
-                        $"取块失败：{result.Status}");
+                    var payload = result.Payload!;
+                    try
+                    {
+                        // 块比剩余空间大时只取前缀：预览本来就是"前 maxBytes 字节"，不承诺块边界。
+                        var take = Math.Min(payload.Data.Length, bytes.Length - filled);
+                        payload.Data.Span[..take].CopyTo(bytes.AsSpan(filled));
+                        filled += take;
+                    }
+                    finally
+                    {
+                        payload.Dispose();
+                    }
                 }
-
-                var payload = result.Payload!;
-                try
-                {
-                    // 块比剩余空间大时只取前缀：预览本来就是"前 maxBytes 字节"，不承诺块边界。
-                    var take = Math.Min(payload.Data.Length, bytes.Length - filled);
-                    payload.Data.Span[..take].CopyTo(bytes.AsSpan(filled));
-                    filled += take;
-                }
-                finally
-                {
-                    payload.Dispose();
-                }
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                // 会话被对端关闭（撤销授权）或本地释放：说清楚是哪一种，不要报成"操作已取消"。
+                return new FilePreviewDto(rel, file.Size, modified, null, false, false,
+                    _closeReason ?? "连接已关闭（重新打开远端目录后再试）");
             }
 
             var body = bytes.AsSpan(0, filled);
@@ -403,10 +462,29 @@ internal static class RemoteBrowser
 
         public async ValueTask DisposeAsync()
         {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            CancelLifetime();
             _pipeline.Dispose();
             await _connection.DisposeAsync().ConfigureAwait(false);
             _connector.Dispose();
             _identity.Dispose();
+            _lifetime.Dispose();
+        }
+
+        private void CancelLifetime()
+        {
+            try
+            {
+                _lifetime.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // 已经释放过了：没有可取消的东西。
+            }
         }
 
         private static DateTimeOffset FromTicks(long ticks) =>
@@ -414,4 +492,23 @@ internal static class RemoteBrowser
                 ? DateTimeOffset.MinValue
                 : new DateTimeOffset(new DateTime(ticks, DateTimeKind.Utc));
     }
+}
+
+/// <summary>
+/// 远端预览会话的寿命上限。空闲 30 s 回收、绝对寿命 5 min。
+///
+/// 这两条都只是**资源**约束（不长期占着对端的连接/并发槽），与安全窗口无关 ——
+/// 撤销能不能在会话中途生效由服务端每次块请求复判负责，客户端不靠超时兜安全。
+/// </summary>
+internal static class RemoteSessionPolicy
+{
+    public static readonly TimeSpan Idle = TimeSpan.FromSeconds(30);
+    public static readonly TimeSpan Absolute = TimeSpan.FromMinutes(5);
+
+    private static readonly long IdleTicks = (long)(Idle.TotalSeconds * Stopwatch.Frequency);
+    private static readonly long AbsoluteTicks = (long)(Absolute.TotalSeconds * Stopwatch.Frequency);
+
+    /// <summary>时间戳都来自 <see cref="Stopwatch.GetTimestamp"/>（单调，不受系统时钟调整影响）。</summary>
+    public static bool Expired(long created, long lastUsed, long now) =>
+        now - lastUsed >= IdleTicks || now - created >= AbsoluteTicks;
 }

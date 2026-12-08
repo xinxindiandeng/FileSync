@@ -180,6 +180,10 @@ public sealed class ShellViewModel : ObservableObject, IAsyncDisposable
     public bool HasDaemonVersion => !string.IsNullOrEmpty(_daemonVersion);
     public string LastConnectedText { get => _lastConnectedText; private set => SetProperty(ref _lastConnectedText, value); }
 
+    /// <summary>daemon 未运行时的底层原因（握手失败、管道错误等）；为空表示没有可展示的细节。</summary>
+    public string LastErrorText => Client.LastError ?? string.Empty;
+    public bool HasLastError => LastErrorText.Length > 0;
+
     /// <summary>冲突角标数字。</summary>
     public int ConflictCount
     {
@@ -282,6 +286,11 @@ public sealed class ShellViewModel : ObservableObject, IAsyncDisposable
     private void OnStateChanged(PageState state)
     {
         State = state;
+
+        // 断连原因随状态切换才变（连接成功后由 SyncClient 清空），在这里统一通知即可。
+        OnPropertyChanged(nameof(LastErrorText));
+        OnPropertyChanged(nameof(HasLastError));
+
         if (state is PageState.Ready or PageState.Empty)
         {
             BannerText = string.Empty;

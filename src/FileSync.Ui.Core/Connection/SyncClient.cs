@@ -50,6 +50,13 @@ public sealed class SyncClient : IAsyncDisposable
     /// <summary>daemon 能力位。</summary>
     public string[] Caps => _ipc.Caps;
 
+    /// <summary>
+    /// daemon 缺少的能力位（相对界面自身支持的全集）。非空说明服务版本偏旧，
+    /// 界面已按位降级；设置页据此给出"服务版本过旧"的明确提示，而不是静默少几个按钮。
+    /// </summary>
+    public IReadOnlyList<string> MissingCaps =>
+        IpcProtocol.AllCaps.Where(cap => Array.IndexOf(_ipc.Caps, cap) < 0).ToArray();
+
     /// <summary>是否有连接。</summary>
     public bool IsConnected => _ipc.IsConnected;
 
@@ -207,12 +214,23 @@ public sealed class SyncClient : IAsyncDisposable
             IpcJsonContext.Relaxed.RemoteTreeDto,
             ct);
 
-    /// <summary>远端文本预览（只读；不做历史版本比较）。</summary>
+    /// <summary>远端文本预览（只读；不做历史版本比较）。daemon 会在会话寿命内复用连接。</summary>
     public Task<FilePreviewDto> PreviewRemoteFileAsync(string deviceId, string relativePath, CancellationToken ct) =>
         _ipc.RequestAsync(
             IpcProtocol.Methods.FilesRemotePreview,
             Param(new RemoteReadDto(deviceId, relativePath), IpcJsonContext.Relaxed.RemoteReadDto),
             IpcJsonContext.Relaxed.FilePreviewDto,
+            ct);
+
+    /// <summary>
+    /// 释放远端预览会话。界面离开某台设备时调用：连接不占着对端的并发槽，
+    /// 也保证下次回来时重新取索引，而不是看到旧快照。
+    /// </summary>
+    public Task<CommandResultDto> CloseRemoteSessionAsync(string deviceId, CancellationToken ct) =>
+        _ipc.RequestAsync(
+            IpcProtocol.Methods.FilesRemoteClose,
+            Param(new RemoteDeviceRefDto(deviceId), IpcJsonContext.Relaxed.RemoteDeviceRefDto),
+            IpcJsonContext.Relaxed.CommandResultDto,
             ct);
 
     /// <summary>
@@ -353,6 +371,9 @@ public sealed class SyncClient : IAsyncDisposable
 
     private void OnDisconnected()
     {
+        // 把底层原因带出来：否则界面只能显示"服务未运行"，
+        // 用户无法区分"没启动"和"握手失败/管道错误"（审计 P2-1）。
+        LastError = _ipc.LastError ?? LastError;
         Post(() => SetState(PageState.DaemonDown));
     }
 

@@ -24,18 +24,19 @@
         <ResourceDictionary>
             <ResourceDictionary.ThemeDictionaries>
 
-                <!-- ───────────── 浅色 ───────────── -->
+                <!-- ───────────── 浅色 · 中性 ───────────── -->
                 <ResourceDictionary x:Key="Light">
-                    <SolidColorBrush x:Key="PageBrush" Color="#F5F7FB" />
-                    <SolidColorBrush x:Key="SurfaceBrush" Color="#FFFFFF" />
-                    <SolidColorBrush x:Key="SurfaceAltBrush" Color="#F8FAFD" />
-                    <SolidColorBrush x:Key="BorderBrushSoft" Color="#E6EAF2" />
-                    <SolidColorBrush x:Key="BorderBrushStrong" Color="#D2DAE7" />
-                    <SolidColorBrush x:Key="DividerBrush" Color="#EFF2F7" />
+                    <SolidColorBrush x:Key="PageBrush" Color="#F2F3F5" />
+                    <!-- 表面是半透明白：叠在带光晕的窗口背景上，形成磨砂玻璃的"雾面"。 -->
+                    <SolidColorBrush x:Key="SurfaceBrush" Color="#D9FFFFFF" />
+                    <SolidColorBrush x:Key="SurfaceAltBrush" Color="#8FFFFFFF" />
+                    <SolidColorBrush x:Key="BorderBrushSoft" Color="#1A0F172A" />
+                    <SolidColorBrush x:Key="BorderBrushStrong" Color="#2E0F172A" />
+                    <SolidColorBrush x:Key="DividerBrush" Color="#120F172A" />
 
-                    <SolidColorBrush x:Key="TextPrimaryBrush" Color="#0E1726" />
-                    <SolidColorBrush x:Key="TextMutedBrush" Color="#5D6B82" />
-                    <SolidColorBrush x:Key="TextSubtleBrush" Color="#8C97A9" />
+                    <SolidColorBrush x:Key="TextPrimaryBrush" Color="#16181D" />
+                    <SolidColorBrush x:Key="TextMutedBrush" Color="#5B6270" />
+                    <SolidColorBrush x:Key="TextSubtleBrush" Color="#838A96" />
 
                     <!-- 语义强调槽的默认值 = 蓝色，与 AccentBlue 一致；未应用强调色时不会闪别的颜色。 -->
                     <SolidColorBrush x:Key="PrimaryBrush" Color="#2563EB" />
@@ -56,23 +57,27 @@
                     <SolidColorBrush x:Key="WarnBrush" Color="#B45309" />
                     <SolidColorBrush x:Key="WarnSoftBrush" Color="#FFFBEB" />
 
-                    <SolidColorBrush x:Key="BannerBrush" Color="#F5F8FF" />
-                    <SolidColorBrush x:Key="BannerBorderBrush" Color="#D6E2FB" />
-                    <SolidColorBrush x:Key="ChipBrush" Color="#F3F5FA" />
-                    <SolidColorBrush x:Key="ChipBorderBrush" Color="#E6EAF2" />
-                    <SolidColorBrush x:Key="HoverBrush" Color="#F3F5FA" />
-                    <SolidColorBrush x:Key="PressedBrush" Color="#E9EDF5" />
-                    <SolidColorBrush x:Key="ProgressTrackBrush" Color="#EDF1F7" />
+                    <SolidColorBrush x:Key="BannerBrush" Color="#D9EEF3FF" />
+                    <SolidColorBrush x:Key="BannerBorderBrush" Color="#337C9CF7" />
+                    <SolidColorBrush x:Key="ChipBrush" Color="#0D0F172A" />
+                    <SolidColorBrush x:Key="ChipBorderBrush" Color="#1A0F172A" />
+                    <SolidColorBrush x:Key="HoverBrush" Color="#120F172A" />
+                    <SolidColorBrush x:Key="PressedBrush" Color="#1F0F172A" />
+                    <SolidColorBrush x:Key="ProgressTrackBrush" Color="#1A0F172A" />
 
-                    <!-- 侧栏是深色面，需要独立的一组前景色；不加这组，视图就会直接写 #FFFFFF。 -->
-                    <SolidColorBrush x:Key="SidebarBrush" Color="#0C1626" />
-                    <SolidColorBrush x:Key="SidebarTextBrush" Color="#FFFFFF" />
-                    <SolidColorBrush x:Key="SidebarItemBrush" Color="#C7D2E2" />
-                    <SolidColorBrush x:Key="SidebarHoverBrush" Color="#17253A" />
-                    <SolidColorBrush x:Key="SidebarMutedBrush" Color="#8A99AE" />
+                    <!-- 磨砂玻璃的新槽：面板/输入/对话框各用一档透明度。 -->
+                    <SolidColorBrush x:Key="OverlayGlassBrush" Color="#F2FFFFFF" />
+                    <SolidColorBrush x:Key="FieldGlassBrush" Color="#99FFFFFF" />
+
+                    <!-- 侧栏保持深色面（两个主题一致），但色调中性化，并带一层透光。 -->
+                    <SolidColorBrush x:Key="SidebarBrush" Color="#E60C0E13" />
+                    <SolidColorBrush x:Key="SidebarTextBrush" Color="#F7F8FA" />
+                    <SolidColorBrush x:Key="SidebarItemBrush" Color="#CBD2DD" />
+                    <SolidColorBrush x:Key="SidebarHoverBrush" Color="#661A1E26" />
+                    <SolidColorBrush x:Key="SidebarMutedBrush" Color="#949BA7" />
                     <!-- 状态卡底是 SidebarHoverBrush，subtle 必须在这层上也过 WCAG AA（≥4.5）。 -->
-                    <SolidColorBrush x:Key="SidebarSubtleBrush" Color="#7E8EA3" />
-                    <SolidColorBrush x:Key="SidebarBorderBrush" Color="#1A2940" />
+                    <SolidColorBrush x:Key="SidebarSubtleBrush" Color="#8B93A0" />
+                    <SolidColorBrush x:Key="SidebarBorderBrush" Color="#1FFFFFFF" />
 
                     <!-- 状态灯：绿=在线、琥珀=离线。 -->
                     <SolidColorBrush x:Key="StateOkBrush" Color="#22C55E" />
@@ -83,7 +88,37 @@
                     <SolidColorBrush x:Key="DiffDelBgBrush" Color="#FEF0F0" />
                     <SolidColorBrush x:Key="DiffAddFgBrush" Color="#067647" />
                     <SolidColorBrush x:Key="DiffDelFgBrush" Color="#B42318" />
-                    <SolidColorBrush x:Key="MonoBrush" Color="#344054" />
+                    <SolidColorBrush x:Key="MonoBrush" Color="#3A4150" />
+
+                    <!-- 窗口背景：极轻的中性渐变，玻璃面在它上面才有"雾"。 -->
+                    <LinearGradientBrush x:Key="WindowBackdropBrush" StartPoint="0%,0%" EndPoint="100%,100%">
+                        <GradientStop Offset="0" Color="#FFFAFBFC" />
+                        <GradientStop Offset="0.55" Color="#FFF3F4F6" />
+                        <GradientStop Offset="1" Color="#FFEBEDF0" />
+                    </LinearGradientBrush>
+
+                    <!-- 背景光晕：两团低饱和径向光，叠在内容后面制造层次（不是模糊，模糊由半透明面叠加近似）。 -->
+                    <RadialGradientBrush x:Key="AuraCoolBrush" Center="50%,50%" GradientOrigin="50%,50%" RadiusX="50%" RadiusY="50%">
+                        <GradientStop Offset="0" Color="#2964748B" />
+                        <GradientStop Offset="0.55" Color="#1264748B" />
+                        <GradientStop Offset="1" Color="#0064748B" />
+                    </RadialGradientBrush>
+                    <RadialGradientBrush x:Key="AuraWarmBrush" Center="50%,50%" GradientOrigin="50%,50%" RadiusX="50%" RadiusY="50%">
+                        <GradientStop Offset="0" Color="#2294A3B8" />
+                        <GradientStop Offset="0.55" Color="#0F94A3B8" />
+                        <GradientStop Offset="1" Color="#0094A3B8" />
+                    </RadialGradientBrush>
+
+                    <!-- 指标卡的上半圈高光：玻璃在光下的"受光面"。 -->
+                    <LinearGradientBrush x:Key="StatGlassBrush" StartPoint="0%,0%" EndPoint="100%,100%">
+                        <GradientStop Offset="0" Color="#F5FFFFFF" />
+                        <GradientStop Offset="1" Color="#B8FFFFFF" />
+                    </LinearGradientBrush>
+
+                    <BoxShadows x:Key="CardShadow">inset 0 1 0 0 #B3FFFFFF, 0 1 2 0 #0F0F172A, 0 14 36 -16 #220F172A</BoxShadows>
+                    <BoxShadows x:Key="OverlayShadow">inset 0 1 0 0 #CCFFFFFF, 0 28 72 -20 #3D0F172A</BoxShadows>
+                    <BoxShadows x:Key="FloatShadow">0 8 20 -12 #260F172A</BoxShadows>
+                    <BoxShadows x:Key="SidebarShadow">8 0 32 -16 #330F172A</BoxShadows>
 
                     <!-- 强调色三套（浅色）。键名规则：Accent{Blue|Green|Violet}{Primary|Hover|Soft|Border|FocusRing}Brush -->
                     <SolidColorBrush x:Key="AccentBluePrimaryBrush" Color="#2563EB" />
@@ -108,19 +143,20 @@
                     <SolidColorBrush x:Key="AccentVioletOnPrimaryBrush" Color="#FFFFFF" />
                 </ResourceDictionary>
 
-                <!-- ───────────── 深色 ───────────── -->
+                <!-- ───────────── 深色 · 中性 ───────────── -->
                 <ResourceDictionary x:Key="Dark">
-                    <SolidColorBrush x:Key="PageBrush" Color="#0A0F18" />
-                    <SolidColorBrush x:Key="SurfaceBrush" Color="#121A27" />
-                    <SolidColorBrush x:Key="SurfaceAltBrush" Color="#17202E" />
-                    <SolidColorBrush x:Key="BorderBrushSoft" Color="#22303F" />
-                    <SolidColorBrush x:Key="BorderBrushStrong" Color="#2E3F52" />
-                    <SolidColorBrush x:Key="DividerBrush" Color="#1B2634" />
+                    <SolidColorBrush x:Key="PageBrush" Color="#0A0B0E" />
+                    <!-- 深色玻璃 = 低透明度白；叠在深底上，刚好浮起一层而不发灰。 -->
+                    <SolidColorBrush x:Key="SurfaceBrush" Color="#14FFFFFF" />
+                    <SolidColorBrush x:Key="SurfaceAltBrush" Color="#0FFFFFFF" />
+                    <SolidColorBrush x:Key="BorderBrushSoft" Color="#1FFFFFFF" />
+                    <SolidColorBrush x:Key="BorderBrushStrong" Color="#33FFFFFF" />
+                    <SolidColorBrush x:Key="DividerBrush" Color="#12FFFFFF" />
 
                     <!-- 正文用接近纯白：13px 中文字形在深色面上按 #E5E7EB 渲染会发灰、像次要文字。 -->
-                    <SolidColorBrush x:Key="TextPrimaryBrush" Color="#F2F5F9" />
-                    <SolidColorBrush x:Key="TextMutedBrush" Color="#97A5B8" />
-                    <SolidColorBrush x:Key="TextSubtleBrush" Color="#6E7D92" />
+                    <SolidColorBrush x:Key="TextPrimaryBrush" Color="#F4F5F7" />
+                    <SolidColorBrush x:Key="TextMutedBrush" Color="#A0A6B1" />
+                    <SolidColorBrush x:Key="TextSubtleBrush" Color="#767D88" />
 
                     <SolidColorBrush x:Key="PrimaryBrush" Color="#3B82F6" />
                     <SolidColorBrush x:Key="PrimaryHoverBrush" Color="#60A5FA" />
@@ -138,21 +174,24 @@
                     <SolidColorBrush x:Key="WarnBrush" Color="#FBBF24" />
                     <SolidColorBrush x:Key="WarnSoftBrush" Color="#2A1F0B" />
 
-                    <SolidColorBrush x:Key="BannerBrush" Color="#101E33" />
-                    <SolidColorBrush x:Key="BannerBorderBrush" Color="#1C3355" />
-                    <SolidColorBrush x:Key="ChipBrush" Color="#1A2432" />
-                    <SolidColorBrush x:Key="ChipBorderBrush" Color="#263444" />
-                    <SolidColorBrush x:Key="HoverBrush" Color="#1A2432" />
-                    <SolidColorBrush x:Key="PressedBrush" Color="#202C3C" />
-                    <SolidColorBrush x:Key="ProgressTrackBrush" Color="#1F2937" />
+                    <SolidColorBrush x:Key="BannerBrush" Color="#1F1B2B45" />
+                    <SolidColorBrush x:Key="BannerBorderBrush" Color="#332563EB" />
+                    <SolidColorBrush x:Key="ChipBrush" Color="#0FFFFFFF" />
+                    <SolidColorBrush x:Key="ChipBorderBrush" Color="#1FFFFFFF" />
+                    <SolidColorBrush x:Key="HoverBrush" Color="#14FFFFFF" />
+                    <SolidColorBrush x:Key="PressedBrush" Color="#1FFFFFFF" />
+                    <SolidColorBrush x:Key="ProgressTrackBrush" Color="#1FFFFFFF" />
 
-                    <SolidColorBrush x:Key="SidebarBrush" Color="#070C14" />
-                    <SolidColorBrush x:Key="SidebarTextBrush" Color="#FFFFFF" />
-                    <SolidColorBrush x:Key="SidebarItemBrush" Color="#C2CDDC" />
-                    <SolidColorBrush x:Key="SidebarHoverBrush" Color="#131E2E" />
-                    <SolidColorBrush x:Key="SidebarMutedBrush" Color="#8A99AD" />
-                    <SolidColorBrush x:Key="SidebarSubtleBrush" Color="#7C8BA1" />
-                    <SolidColorBrush x:Key="SidebarBorderBrush" Color="#16202E" />
+                    <SolidColorBrush x:Key="OverlayGlassBrush" Color="#F2111317" />
+                    <SolidColorBrush x:Key="FieldGlassBrush" Color="#0FFFFFFF" />
+
+                    <SolidColorBrush x:Key="SidebarBrush" Color="#F207080B" />
+                    <SolidColorBrush x:Key="SidebarTextBrush" Color="#F7F8FA" />
+                    <SolidColorBrush x:Key="SidebarItemBrush" Color="#C6CDD8" />
+                    <SolidColorBrush x:Key="SidebarHoverBrush" Color="#8014171D" />
+                    <SolidColorBrush x:Key="SidebarMutedBrush" Color="#929AA6" />
+                    <SolidColorBrush x:Key="SidebarSubtleBrush" Color="#8A93A0" />
+                    <SolidColorBrush x:Key="SidebarBorderBrush" Color="#1FFFFFFF" />
 
                     <SolidColorBrush x:Key="StateOkBrush" Color="#22C55E" />
                     <SolidColorBrush x:Key="StateWarnBrush" Color="#F59E0B" />
@@ -161,7 +200,34 @@
                     <SolidColorBrush x:Key="DiffDelBgBrush" Color="#3A1717" />
                     <SolidColorBrush x:Key="DiffAddFgBrush" Color="#6EE7B7" />
                     <SolidColorBrush x:Key="DiffDelFgBrush" Color="#FCA5A5" />
-                    <SolidColorBrush x:Key="MonoBrush" Color="#C7D2DE" />
+                    <SolidColorBrush x:Key="MonoBrush" Color="#C2C9D4" />
+
+                    <LinearGradientBrush x:Key="WindowBackdropBrush" StartPoint="0%,0%" EndPoint="100%,100%">
+                        <GradientStop Offset="0" Color="#FF15171B" />
+                        <GradientStop Offset="0.55" Color="#FF0F1013" />
+                        <GradientStop Offset="1" Color="#FF090A0C" />
+                    </LinearGradientBrush>
+
+                    <RadialGradientBrush x:Key="AuraCoolBrush" Center="50%,50%" GradientOrigin="50%,50%" RadiusX="50%" RadiusY="50%">
+                        <GradientStop Offset="0" Color="#2E5B6B85" />
+                        <GradientStop Offset="0.55" Color="#145B6B85" />
+                        <GradientStop Offset="1" Color="#005B6B85" />
+                    </RadialGradientBrush>
+                    <RadialGradientBrush x:Key="AuraWarmBrush" Center="50%,50%" GradientOrigin="50%,50%" RadiusX="50%" RadiusY="50%">
+                        <GradientStop Offset="0" Color="#263B4270" />
+                        <GradientStop Offset="0.55" Color="#123B4270" />
+                        <GradientStop Offset="1" Color="#003B4270" />
+                    </RadialGradientBrush>
+
+                    <LinearGradientBrush x:Key="StatGlassBrush" StartPoint="0%,0%" EndPoint="100%,100%">
+                        <GradientStop Offset="0" Color="#1FFFFFFF" />
+                        <GradientStop Offset="1" Color="#0AFFFFFF" />
+                    </LinearGradientBrush>
+
+                    <BoxShadows x:Key="CardShadow">inset 0 1 0 0 #14FFFFFF, 0 1 2 0 #66000000, 0 18 44 -20 #AA000000</BoxShadows>
+                    <BoxShadows x:Key="OverlayShadow">inset 0 1 0 0 #1AFFFFFF, 0 30 80 -24 #CC000000</BoxShadows>
+                    <BoxShadows x:Key="FloatShadow">0 10 26 -14 #99000000</BoxShadows>
+                    <BoxShadows x:Key="SidebarShadow">12 0 40 -20 #99000000</BoxShadows>
 
                     <SolidColorBrush x:Key="AccentBluePrimaryBrush" Color="#3B82F6" />
                     <SolidColorBrush x:Key="AccentBlueHoverBrush" Color="#60A5FA" />
@@ -188,7 +254,8 @@
             </ResourceDictionary.ThemeDictionaries>
 
             <!-- ───────────── 字体族 ───────────── -->
-            <FontFamily x:Key="UiFontFamily">Inter, Microsoft YaHei UI, Segoe UI</FontFamily>
+            <!-- 不内嵌字体：拉丁走 Segoe UI、中文走雅黑，省掉 1.85 MB 的 Inter（审计 §55）。 -->
+            <FontFamily x:Key="UiFontFamily">Segoe UI, Microsoft YaHei UI</FontFamily>
             <FontFamily x:Key="MonoFontFamily">Cascadia Mono, Consolas, Microsoft YaHei UI, monospace</FontFamily>
 
             <!-- ───────────── 字号阶梯（§7.2）───────────── -->
@@ -249,12 +316,14 @@
             <Thickness x:Key="OverlayPadding">32</Thickness>
 
             <!--
-                阴影也是令牌：深色下用高透明度黑，浅色下用低透明度冷灰。
-                写成 BoxShadows 而不是两个数字，是因为 Border.BoxShadow 的类型就是它。
+                阴影与玻璃面一样随主题换值，所以放在 ThemeDictionaries 里；
+                这里只留与主题无关的"无阴影"和光晕直径。内高光（inset）是玻璃质感的关键：
+                上边缘一条 1px 亮线，读起来像"有厚度"。
             -->
-            <BoxShadows x:Key="CardShadow">0 1 2 0 #08101828, 0 6 18 -10 #12101828</BoxShadows>
-            <BoxShadows x:Key="OverlayShadow">0 18 56 -12 #33101828</BoxShadows>
             <BoxShadows x:Key="NoShadow">0 0 0 0 #00000000</BoxShadows>
+
+            <!-- 背景光晕的直径：够大才不会在窗口里露出"圆斑"的边。 -->
+            <x:Double x:Key="AuraSize">560</x:Double>
 
             <!-- ───────────── 导航图标（24×24 视框，填充式；只在这里定义一次）───────────── -->
             <StreamGeometry x:Key="NavOverview">M4 10.8 12 4l8 6.8V20a1 1 0 0 1-1 1h-4.6v-5.6H9.6V21H5a1 1 0 0 1-1-1z</StreamGeometry>
@@ -270,7 +339,7 @@
 
     <!-- ══════════════════════ 窗口基线 ══════════════════════ -->
     <Style Selector="Window">
-        <Setter Property="Background" Value="{DynamicResource PageBrush}" />
+        <Setter Property="Background" Value="{DynamicResource WindowBackdropBrush}" />
         <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
         <Setter Property="FontFamily" Value="{DynamicResource UiFontFamily}" />
         <Setter Property="FontSize" Value="{DynamicResource FontSizeBody}" />
@@ -352,6 +421,24 @@
     <Style Selector="Border.card.quiet">
         <Setter Property="BoxShadow" Value="{DynamicResource NoShadow}" />
     </Style>
+    <!-- 指标卡：同一张玻璃面，但带更明显的受光渐变。 -->
+    <Style Selector="Border.card.stat">
+        <Setter Property="Background" Value="{DynamicResource StatGlassBrush}" />
+    </Style>
+    <!-- 磨砂玻璃顶栏：标题与状态从页面上"浮"起来，滚动内容从它下面穿过。 -->
+    <Style Selector="Border.topbar">
+        <Setter Property="Background" Value="{DynamicResource SurfaceBrush}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushSoft}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="CornerRadius" Value="{DynamicResource RadiusLg}" />
+        <Setter Property="Padding" Value="24,16" />
+        <Setter Property="BoxShadow" Value="{DynamicResource CardShadow}" />
+    </Style>
+    <!-- 背景光晕：只负责氛围，不吃点击。 -->
+    <Style Selector="Border.aura">
+        <Setter Property="CornerRadius" Value="{DynamicResource RadiusPill}" />
+        <Setter Property="IsHitTestVisible" Value="False" />
+    </Style>
     <Style Selector="Border.banner">
         <Setter Property="Background" Value="{DynamicResource BannerBrush}" />
         <Setter Property="BorderBrush" Value="{DynamicResource BannerBorderBrush}" />
@@ -360,8 +447,8 @@
         <Setter Property="Padding" Value="{DynamicResource BannerPadding}" />
     </Style>
     <Style Selector="Border.overlay">
-        <Setter Property="Background" Value="{DynamicResource SurfaceBrush}" />
-        <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushSoft}" />
+        <Setter Property="Background" Value="{DynamicResource OverlayGlassBrush}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushStrong}" />
         <Setter Property="BorderThickness" Value="1" />
         <Setter Property="CornerRadius" Value="{DynamicResource RadiusXl}" />
         <Setter Property="Padding" Value="{DynamicResource OverlayPadding}" />
@@ -369,6 +456,9 @@
     </Style>
     <Style Selector="Border.sidebar">
         <Setter Property="Background" Value="{DynamicResource SidebarBrush}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource SidebarBorderBrush}" />
+        <Setter Property="BorderThickness" Value="0,0,1,0" />
+        <Setter Property="BoxShadow" Value="{DynamicResource SidebarShadow}" />
     </Style>
     <Style Selector="Border.badge">
         <Setter Property="Background" Value="{DynamicResource DangerBrush}" />
@@ -592,7 +682,7 @@
         <Setter Property="Background" Value="{DynamicResource PrimaryHoverBrush}" />
     </Style>
     <Style Selector="Button.ghost">
-        <Setter Property="Background" Value="{DynamicResource SurfaceBrush}" />
+        <Setter Property="Background" Value="Transparent" />
         <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
         <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushSoft}" />
         <Setter Property="BorderThickness" Value="1" />
@@ -604,6 +694,9 @@
     </Style>
     <Style Selector="Button.ghost:pointerover /template/ ContentPresenter">
         <Setter Property="Background" Value="{DynamicResource HoverBrush}" />
+    </Style>
+    <Style Selector="Button.ghost:pressed /template/ ContentPresenter">
+        <Setter Property="Background" Value="{DynamicResource PressedBrush}" />
     </Style>
     <Style Selector="Button.danger">
         <Setter Property="Background" Value="Transparent" />
@@ -632,13 +725,21 @@
     </Style>
 
     <!-- ══════════════════════ 输入控件 ══════════════════════ -->
+    <!-- 输入框与玻璃卡片同材质：半透明底 + 细描边，聚焦时才让强调色接管。 -->
     <Style Selector="TextBox">
+        <Setter Property="Background" Value="{DynamicResource FieldGlassBrush}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushSoft}" />
         <Setter Property="Padding" Value="10,6" />
         <Setter Property="CornerRadius" Value="{DynamicResource RadiusMd}" />
         <Setter Property="MinHeight" Value="32" />
         <Setter Property="FontSize" Value="{DynamicResource FontSizeBody}" />
     </Style>
+    <Style Selector="TextBox:pointerover">
+        <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushStrong}" />
+    </Style>
     <Style Selector="ComboBox">
+        <Setter Property="Background" Value="{DynamicResource FieldGlassBrush}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushSoft}" />
         <Setter Property="Padding" Value="10,6" />
         <Setter Property="CornerRadius" Value="{DynamicResource RadiusMd}" />
         <Setter Property="MinWidth" Value="150" />
@@ -646,6 +747,8 @@
         <Setter Property="FontSize" Value="{DynamicResource FontSizeBody}" />
     </Style>
     <Style Selector="NumericUpDown">
+        <Setter Property="Background" Value="{DynamicResource FieldGlassBrush}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushSoft}" />
         <Setter Property="MinWidth" Value="150" />
         <Setter Property="CornerRadius" Value="{DynamicResource RadiusMd}" />
         <Setter Property="MinHeight" Value="32" />

@@ -45,6 +45,9 @@ public static class IpcProtocol
         public const string FilesCompareHunks = "files.compare.hunks";
         public const string FilesRemoteList = "files.remote.list";
         public const string FilesRemotePreview = "files.remote.preview";
+
+        /// <summary>释放某台远端设备的预览会话（界面离开/切换设备时调用；空闲超时也会回收）。</summary>
+        public const string FilesRemoteClose = "files.remote.close";
         public const string SyncPlan = "sync.plan";
         public const string FoldersSetAuthority = "folders.setAuthority";
         public const string FoldersSetShare = "folders.setShare";
@@ -96,6 +99,9 @@ public static class IpcProtocol
         /// </summary>
         public const string FilesCompareHunks = "files.compare.hunks";
         public const string FilesRemote = "files.remote";
+
+        /// <summary>远端预览会话可显式关闭。缺这一位说明 daemon 不支持，界面不必调用。</summary>
+        public const string FilesRemoteClose = "files.remote.close";
         public const string SyncPlan = "sync.plan";
         public const string ConflictsResolve = "conflicts.resolve";
         public const string PeersManage = "peers.manage";
@@ -115,6 +121,7 @@ public static class IpcProtocol
         Caps.FilesPreviewLocate,
         Caps.FilesCompareHunks,
         Caps.FilesRemote,
+        Caps.FilesRemoteClose,
         Caps.SyncPlan,
         Caps.ConflictsResolve,
         Caps.PeersManage,

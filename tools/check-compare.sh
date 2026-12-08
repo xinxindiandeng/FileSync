@@ -27,7 +27,11 @@ fi
 
 printf '== check-compare ==\n'
 
-MIN_CHECKS=12
+MIN_CHECKS=15
+
+# 20 万行上界的时间预算。上界处的实测值随机器方差大（见 docs 关于墙钟的告诫），
+# 所以默认给到 20 s：只有"退化到 O(n²)/重复重算整份文件"这种量级才会撞线。
+DIFF200K_BUDGET_MS="${DIFF200K_BUDGET_MS:-20000}"
 
 # run-all 会导 MSYS_NO_PATHCONV=1：POSIX 绝对路径不再自动转 Windows 路径，统一用 to_win。
 to_win() {
@@ -190,6 +194,57 @@ if printf '%s' "$many_json" | grep -q '"ok":true' \
   ok "200 处改动 + 2 KiB 预算 → ${many_pages} 页发完不漏块"
 else
   bad "200 处改动应翻多页且 sent=200" "pages=${many_pages:-?}｜$many_json"
+fi
+
+# ── 夹具 6：20 万行上界（DiffLimit.MaxLines）实测耗时 / 内存 ──
+# 文档记下的两个"没测过"都在这儿变成可复跑的事实：
+#   ① 20 万行 + 改 200 处的真实耗时（零状态 = 每次翻页重算，用户等的就是这笔钱）；
+#   ② 上界处的内存（行数组 + DP 表），用进程峰值与分配量两个口径量。
+# 只判"没退化"的粗阈值 + 打印实测值；具体数字用于判断要不要做缓存，不做红绿卡口。
+BIG_OLD="$RUN/big-old.log"
+BIG_NEW="$RUN/big-new.log"
+awk 'BEGIN { for (i = 0; i < 200000; i++) printf "2026-11-28T09:%02d:%02d INFO  record %06d payload abcdefghij\n", int(i/60)%60, i%60, i }' > "$BIG_OLD"
+awk 'BEGIN {
+  for (i = 0; i < 200000; i++) {
+    if (i % 1000 == 500) printf "2026-11-28T09:%02d:%02d WARN  record %06d payload abcdefghij (changed)\n", int(i/60)%60, i%60, i;
+    else printf "2026-11-28T09:%02d:%02d INFO  record %06d payload abcdefghij\n", int(i/60)%60, i%60, i;
+  }
+}' > "$BIG_NEW"
+
+big_json="$(probe "$BIG_OLD" "$BIG_NEW" 262144)"
+big_hunks="$(json_num "$big_json" totalHunks)"
+big_ms="$(json_num "$big_json" elapsedMs)"
+big_diff_ms="$(json_num "$big_json" diffMs)"
+big_alloc="$(json_num "$big_json" allocMB)"
+big_peak="$(json_num "$big_json" peakMB)"
+if printf '%s' "$big_json" | grep -q '"ok":true' && [ "${big_hunks:-0}" -eq 200 ]; then
+  ok "20 万行改 200 处：自校验通过（${big_hunks} 段；耗时 ${big_ms:-?} ms，diff ${big_diff_ms:-?} ms，分配 ${big_alloc:-?} MB，峰值 ${big_peak:-?} MB）"
+else
+  bad "20 万行改 200 处应自校验通过且 200 段" "$big_json"
+fi
+
+if [ "${big_ms:-0}" -gt 0 ] && [ "${big_ms:-0}" -le "$DIFF200K_BUDGET_MS" ]; then
+  ok "20 万行耗时 ${big_ms} ms ≤ 预算 ${DIFF200K_BUDGET_MS} ms（diff ${big_diff_ms:-?} ms）"
+else
+  bad "20 万行耗时超出预算 ${DIFF200K_BUDGET_MS} ms" "elapsedMs=${big_ms:-?}｜$big_json"
+fi
+
+# 内存上界只挡"数量级退化"（例如按 10 倍重复读入 / O(n²) 辅助表），不锁具体 MB。
+if [ "${big_alloc:-0}" -gt 0 ] && [ "${big_alloc:-0}" -le 1024 ] && [ "${big_peak:-0}" -le 1024 ]; then
+  ok "20 万行内存有界（分配 ${big_alloc} MB / 峰值 ${big_peak} MB ≤ 1 GiB）"
+else
+  bad "20 万行内存超出 1 GiB" "alloc=${big_alloc:-?} MB peak=${big_peak:-?} MB"
+fi
+
+# ── 夹具 7：超过上界必须如实拒绝（200,001 行 → exit 2），不是静默截断 ──
+OVER="$RUN/over-limit.log"
+awk 'BEGIN { for (i = 0; i < 200001; i++) print "line " i }' > "$OVER"
+over_out="$(dotnet "$DLL_REL" --diff-probe "$(to_win "$OVER")" --new "$(to_win "$OVER")" --json 2>&1)"
+over_code=$?
+if [ "$over_code" -eq 2 ] && printf '%s' "$over_out" | grep -q '行数超过上限'; then
+  ok "200,001 行 → 如实拒绝（exit 2，行数超过上限）"
+else
+  bad "超上界应返回 2 并说明行数超限" "exit=$over_code｜$over_out"
 fi
 
 # ── 负向对照：不存在的文件必须失败（探针会红，不是永远绿）──

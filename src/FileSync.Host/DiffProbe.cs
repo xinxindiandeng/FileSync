@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using FileSync.Core;
@@ -26,12 +27,20 @@ internal static class DiffProbe
             return 2;
         }
 
+        // 上界实测：探针自己报耗时与内存，门禁据此判断"20 万行到底撑不撑得住"。
+        // 时间点从读文件算起（含 I/O），diffMs 单独量 BlockDiff.Compute —— 那是零状态设计里
+        // 每翻一页都要重付的那笔钱，也是文档里唯一没测过的数字。
+        var allocStart = GC.GetTotalAllocatedBytes(precise: false);
+        var clock = Stopwatch.StartNew();
+
         var oldText = await File.ReadAllTextAsync(oldPath, Encoding.UTF8, ct).ConfigureAwait(false);
         var newText = await File.ReadAllTextAsync(newPath, Encoding.UTF8, ct).ConfigureAwait(false);
         var oldLines = BlockDiff.SplitLines(oldText);
         var newLines = BlockDiff.SplitLines(newText);
 
+        var diffClock = Stopwatch.StartNew();
         var diff = BlockDiff.Compute(oldLines, newLines, DiffLimit.Default);
+        diffClock.Stop();
         if (diff is null)
         {
             ConsoleOut.Error($"diff-probe：行数超过上限（{DiffLimit.Default.MaxLines}）");
@@ -105,14 +114,20 @@ internal static class DiffProbe
             problems.Add($"块数对不上：发出 {sent}，实际 {changed.Count}");
         }
 
+        clock.Stop();
+        var elapsedMs = clock.ElapsedMilliseconds;
+        var diffMs = diffClock.ElapsedMilliseconds;
+        var allocMb = (GC.GetTotalAllocatedBytes(precise: false) - allocStart) / (1024 * 1024);
+        var peakMb = Process.GetCurrentProcess().PeakWorkingSet64 / (1024 * 1024);
+
         var ok = problems.Count == 0;
         if (json)
         {
             var sb = new StringBuilder();
             sb.Append('{')
                 .Append("\"ok\":").Append(ok ? "true" : "false")
-                .Append(",\"oldLines\":").Append(oldLines.Length)
-                .Append(",\"newLines\":").Append(newLines.Length)
+                .Append(",\"oldLines\":").Append(BlockDiff.LineCount(oldLines))
+                .Append(",\"newLines\":").Append(BlockDiff.LineCount(newLines))
                 .Append(",\"changedLines\":").Append(diff.ChangedLines)
                 .Append(",\"blocks\":").Append(blocks.Count)
                 .Append(",\"totalHunks\":").Append(changed.Count)
@@ -122,6 +137,10 @@ internal static class DiffProbe
                 .Append(",\"maxFrame\":").Append(maxFrame)
                 .Append(",\"maxHunkBytes\":").Append(maxHunkBytes)
                 .Append(",\"clipped\":").Append(clipped)
+                .Append(",\"elapsedMs\":").Append(elapsedMs)
+                .Append(",\"diffMs\":").Append(diffMs)
+                .Append(",\"allocMB\":").Append(allocMb)
+                .Append(",\"peakMB\":").Append(peakMb)
                 .Append(",\"gaveUp\":").Append(diff.GaveUp ? "true" : "false")
                 .Append('}');
             ConsoleOut.Line(sb.ToString());
@@ -129,7 +148,8 @@ internal static class DiffProbe
         else
         {
             ConsoleOut.Line($"改 {blocks.Count} 处 → {changed.Count} 段 / {diff.ChangedLines} 行；{pages} 页，"
-                + $"最大帧 {maxFrame:N0} B，最大块 {maxHunkBytes:N0} B"
+                + $"最大帧 {maxFrame:N0} B，最大块 {maxHunkBytes:N0} B；"
+                + $"耗时 {elapsedMs} ms（diff {diffMs} ms），分配 {allocMb} MB，峰值 {peakMb} MB"
                 + (diff.GaveUp ? "（有段落退化成整段替换）" : string.Empty));
         }
 

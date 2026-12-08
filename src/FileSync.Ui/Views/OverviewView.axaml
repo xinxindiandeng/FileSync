@@ -15,7 +15,7 @@
 
             <!-- 四张指标卡：3 秒内判断是否正常 -->
             <Grid ColumnDefinitions="*,*,*,*">
-                <Border Grid.Column="0" Classes="card" Margin="0,0,16,0">
+                <Border Grid.Column="0" Classes="card stat" Margin="0,0,16,0">
                     <StackPanel Spacing="4">
                         <TextBlock Text="待同步" Classes="label" />
                         <StackPanel Orientation="Horizontal" Spacing="8">
@@ -24,14 +24,14 @@
                         </StackPanel>
                     </StackPanel>
                 </Border>
-                <Border Grid.Column="1" Classes="card" Margin="0,0,16,0">
+                <Border Grid.Column="1" Classes="card stat" Margin="0,0,16,0">
                     <StackPanel Spacing="4">
                         <TextBlock Text="当前速度" Classes="label" />
                         <TextBlock Text="{Binding RateText}" Classes="metric" />
                         <TextBlock Text="{Binding StateText}" Classes="metricHint" />
                     </StackPanel>
                 </Border>
-                <Border Grid.Column="2" Classes="card" Margin="0,0,16,0">
+                <Border Grid.Column="2" Classes="card stat" Margin="0,0,16,0">
                     <StackPanel Spacing="4">
                         <TextBlock Text="待处理冲突" Classes="label" />
                         <TextBlock Text="{Binding ConflictsText}" Classes="metric"
@@ -40,7 +40,7 @@
                                    Classes.danger="{Binding HasConflicts}" />
                     </StackPanel>
                 </Border>
-                <Border Grid.Column="3" Classes="card">
+                <Border Grid.Column="3" Classes="card stat">
                     <StackPanel Spacing="4">
                         <TextBlock Text="今日传输" Classes="label" />
                         <TextBlock Text="{Binding TodayText}" Classes="metric" />

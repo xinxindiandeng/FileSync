@@ -11,5 +11,8 @@ out-aot-*/
 ui-run.out
 ui-run.err
 
+# 临时截图
+.screenshots/
+
 # 本地 agent 记忆与临时数据
 .workbuddy/

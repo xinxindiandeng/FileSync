@@ -14,6 +14,7 @@ using FileSync.Ui.Core.Connection;
 using FileSync.Ui.Core.State;
 using FileSync.Ui.Core.ViewModels;
 using FileSync.Ui.Views;
+using TKCode.Arc;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 渲染门禁：把真实窗口渲成 PNG，供人眼评审 + 自动化冒烟。
@@ -32,7 +33,8 @@ AppBuilder.Configure<App>()
         ShouldRenderOnUIThread = true,
     })
     .UseSkia()
-    .WithInterFont()
+    // 与 Program.BuildAvaloniaApp 保持一致：CodeEditor 的主题要靠 UseArcCodeEditor 注册。
+    .UseArc(arc => arc.UseArcControls().UseArcCodeEditor())
     .SetupWithoutStarting();
 
 var app = Application.Current!;
@@ -202,8 +204,11 @@ static double Channel(byte v)
 }
 
 // ── 空白窗口：证明"体积阈值"确实能区分出没画出东西 ──────────────────────────
+// 显式给纯色底：主题的 Window 样式带渐变背景，空窗口也会有几十 KB 的渐变噪声，
+// 那会让对照失去意义。固定纯色后，超过阈值只可能来自真实页面的控件。
 Theme(ThemeVariant.Light);
-var blankBytes = Shot(new Window { Width = 1180, Height = 760 }, "control-blank", expectContent: false).Bytes;
+var blankBytes = Shot(new Window { Width = 1180, Height = 760, Background = Brushes.Black },
+    "control-blank", expectContent: false).Bytes;
 Check("空白窗口低于阈值（阈值有分辨力）", blankBytes is > 0 and < MinBytes, $"{blankBytes / 1024} KB");
 
 // ── 预置快照：不连 daemon，只灌 StateStore ───────────────────────────────────
@@ -287,6 +292,21 @@ filesVm.SelectForTests(filesVm.Locations[0], FirstFile(filesVm));
 Check("合并页：选中文件时右栏是预览", filesVm.IsPreviewVisible && !filesVm.IsFolderDetailVisible);
 Shot(new Window { Width = 1100, Height = 700, Content = new FilesView { DataContext = filesVm } },
     "page-files-preview-light-blue");
+
+// 预览面板在没服务时只会显示"预览失败"，截不到真正的代码。
+// 单独渲一个只读 CodeEditor：模板没注册 / 主题缺失时 View 为 null，这张会红。
+var editor = new CodeEditor
+{
+    Text = string.Join('\n', Enumerable.Range(1, 200).Select(i => $"// 第 {i} 行：预览冒烟")),
+    LanguageId = "csharp",
+    IsReadOnly = true,
+    ShowMinimap = false,
+};
+var editorViewReady = false;
+Shot(new Window { Width = 900, Height = 500, Content = editor },
+    "control-codeeditor",
+    inspect: _ => editorViewReady = editor.GetVisualChildren().Any());
+Check("CodeEditor：只读文本完成排版（模板已应用）", editorViewReady && editor.Text.Length > 0);
 
 // 第三屏：差异面板。5000 行如果逐行建控件，就是 5000 个 Border + 10000 个 TextBlock ——
 // 用户实际只看得到最上面几十行。这条断言直接数**真实建出来的** diffrow 节点，

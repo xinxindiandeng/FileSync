@@ -102,7 +102,9 @@ fi
 "$EXE" --selftest > "$ROOT/out/aot-selftest.log" 2>&1
 SELF_EXIT=$?
 PASS_COUNT="$(grep -c '^PASS' "$ROOT/out/aot-selftest.log" || true)"
-if [ "$SELF_EXIT" -eq 0 ] && [ "$PASS_COUNT" -ge 9 ]; then
+# 下限与 HostSelfTest.MinimumChecks 对齐（100）；只判 --selftest 的退出码不够，
+# 那个退出码本身在 Debug 下也会成立，AOT 产物少跑一截必须在这里红。
+if [ "$SELF_EXIT" -eq 0 ] && [ "$PASS_COUNT" -ge 100 ]; then
   ok "AOT --selftest 通过（$PASS_COUNT 项）"
 else
   bad "AOT --selftest 失败（exit=$SELF_EXIT, PASS=$PASS_COUNT）" "$(tail -2 "$ROOT/out/aot-selftest.log" | tr '\n' ' ')"

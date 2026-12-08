@@ -340,9 +340,39 @@ public sealed class FileNodeViewModel : ObservableObject
             ? string.Empty
             : Formatters.Relative(modifiedAt, DateTimeOffset.Now);
         Language = isDirectory || Path.GetExtension(relativePath) is not { Length: > 1 } ext
-            ? "text"
-            : ext[1..].ToLowerInvariant();
+            ? "plaintext"
+            : LanguageId(ext[1..].ToLowerInvariant());
     }
+
+    /// <summary>
+    /// 扩展名 → Monaco 语言 id。CodeEditor 的 <c>LanguageId</c> 只认 id（csharp）
+    /// 或名字（C#），不认扩展名（cs）；不映射的话预览会全部退回纯文本。
+    /// </summary>
+    private static string LanguageId(string ext) => ext switch
+    {
+        "cs" => "csharp",
+        "js" or "mjs" or "cjs" or "jsx" => "javascript",
+        "ts" or "tsx" => "typescript",
+        "json" or "jsonc" => "json",
+        "xml" or "xaml" or "axaml" or "csproj" or "props" or "targets" or "svg" => "xml",
+        "html" or "htm" => "html",
+        "css" => "css",
+        "md" or "markdown" => "markdown",
+        "py" => "python",
+        "rs" => "rust",
+        "go" => "go",
+        "java" => "java",
+        "c" => "c",
+        "h" or "hpp" or "cpp" or "cc" or "cxx" => "cpp",
+        "sh" or "bash" => "shell",
+        "ps1" or "psm1" => "powershell",
+        "yml" or "yaml" => "yaml",
+        "toml" => "toml",
+        "ini" or "cfg" or "conf" => "ini",
+        "sql" => "sql",
+        "diff" or "patch" => "diff",
+        _ => "plaintext",
+    };
 
     public string RelativePath { get; }
     public string Name { get; }

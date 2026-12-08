@@ -533,6 +533,28 @@ try
             Scalar(writeConnection, "SELECT COUNT(*) FROM folder")) == 0);
     }
 
+    // 写闸按库路径在进程内共享：Host 里每个组件各开一条连接，实例级闸等于没有。
+    var gateFirst = IndexStore.Open(dbPath);
+    var gateSecond = IndexStore.Open(dbPath);
+    try
+    {
+        Check("同库两实例共享写闸", ReferenceEquals(gateFirst.WriteGate, gateSecond.WriteGate));
+        Check("busy_timeout = 30s", Convert.ToInt64(Scalar(gateFirst.Connection, "PRAGMA busy_timeout")) == 30000);
+
+        gateFirst.Dispose();
+        var acquired = gateSecond.WriteGate.Wait(0);
+        if (acquired)
+        {
+            gateSecond.WriteGate.Release();
+        }
+
+        Check("先关一个实例，共享闸仍可用", acquired);
+    }
+    finally
+    {
+        gateSecond.Dispose();
+    }
+
     using (var raw = OpenRaw(dbPath))
     {
         Check("user_version = 当前版本",
@@ -796,6 +818,33 @@ try
         await journal.SettleAsync(futureId, JournalState.Done, null, null, default);
         await journal.SettleAsync(999999, JournalState.Done, null, null, default);
         Check("Settle 不存在的 id 是 no-op", true);
+
+        // 库级去重：崩溃恢复后重新安排 Scan 不应多出一行、多一次全盘扫描。
+        var scanDup = new JournalItem(0, "scan-dup", null, JournalAction.Scan, JournalState.Pending, 0, 0, null);
+        var dupA = await journal.EnqueueAsync(scanDup, default);
+        var dupB = await journal.EnqueueAsync(scanDup, default);
+        Check("重复入队复用同一 id", dupA > 0 && dupA == dupB);
+
+        using (var raw = OpenRaw(journalDb))
+        {
+            Check("重复入队只留一行",
+                Convert.ToInt64(Scalar(raw, "SELECT COUNT(*) FROM journal WHERE folder_id = 'scan-dup'")) == 1);
+        }
+
+        var dupClaimed = await journal.ClaimAsync(10, default);
+        var dupC = await journal.EnqueueAsync(scanDup, default);
+        Check("Inflight 期间重复入队仍复用", dupClaimed.Count == 1 && dupC == dupA);
+
+        // 未到期的重试项不该吞掉"现在就要扫"的新事件。
+        await journal.SettleAsync(dupA, JournalState.Pending, null, TimeSpan.FromHours(1), default);
+        var dupDue = await journal.EnqueueAsync(scanDup, default);
+        Check("退避未到期的旧项不复用", dupDue != dupA);
+
+        using (var raw = OpenRaw(journalDb))
+        {
+            Check("退避项与新事件并存两行",
+                Convert.ToInt64(Scalar(raw, "SELECT COUNT(*) FROM journal WHERE folder_id = 'scan-dup'")) == 2);
+        }
     }
 
     Console.WriteLine("== 文件异常与隔离 ==");

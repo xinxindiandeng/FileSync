@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using FileSync.Core;
 using FileSync.Engine;
 using FileSync.Scanner;
@@ -50,6 +51,34 @@ void Throws<T>(string name, Action action) where T : Exception
 static BlockHash H(ulong seed) => new(seed, seed + 1, seed + 2, seed + 3);
 
 static FileVersion V(VersionVector vector, long mtime = 0) => new(vector, mtime);
+
+// junction 用 mklink /J：不需要管理员权限，也不要求开发者模式。
+static bool TryMakeJunction(string link, string target)
+{
+    try
+    {
+        using var process = Process.Start(new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{link}\" \"{target}\"")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        });
+        if (process is null)
+        {
+            return false;
+        }
+
+        _ = process.StandardOutput.ReadToEnd();
+        _ = process.StandardError.ReadToEnd();
+        process.WaitForExit();
+        return process.ExitCode == 0 && Directory.Exists(link);
+    }
+    catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+    {
+        return false;
+    }
+}
 
 var v1 = VersionVector.Empty.Increment(1);
 var v1v2 = v1.Increment(2);
@@ -989,6 +1018,102 @@ try
 catch (IOException)
 {
     // 句柄释放延迟。
+}
+
+// ---------- 句柄级路径闸（P0-3）----------
+// 字符串层看这两个路径都"在根内"，只有真实属性/句柄能发现 junction 指向根外。
+Console.WriteLine("== 句柄级路径闸 ==");
+var jRoot = Path.Join(Path.GetTempPath(), "fsync-exec-j-" + Guid.NewGuid().ToString("N"));
+var jOutside = Path.Join(Path.GetTempPath(), "fsync-exec-jo-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(jRoot);
+Directory.CreateDirectory(jOutside);
+File.WriteAllText(Path.Join(jOutside, "victim.txt"), "outside");
+var jLink = Path.Join(jRoot, "jlink");
+var jRootTmp = Path.Join(Path.GetTempPath(), "fsync-exec-jt-" + Guid.NewGuid().ToString("N"));
+var jOutsideTmp = Path.Join(Path.GetTempPath(), "fsync-exec-jto-" + Guid.NewGuid().ToString("N"));
+var tempLink = string.Empty;
+try
+{
+    var madeJ = TryMakeJunction(jLink, jOutside);
+    Check("junction 创建成功（执行器前置）", madeJ);
+    if (madeJ)
+    {
+        Check("字符串层放行 junction 路径", PathGuard.Check("jlink/new.txt") == PathCheck.Ok);
+
+        var jExec = new TransferExecutor(
+            new Dictionary<DeviceId, IBlockSource> { [peerX] = new FakeBlockSource(peerX, _ => payload) },
+            new TransferOptions(jRoot));
+        var jItem = new TransferItem(
+            "jlink/new.txt", payload.Length, 424242, FileVersion.Encode(fileVersion), fileVersion,
+            [new BlockRef(0, payload.Length, payloadHash)], [0]);
+        var jReport = await jExec.ExecuteAsync(
+            new TransferPlan("tree", [new PlannedFile(jItem, peerX)], []), default);
+        Check("junction 落点拒写且根外无文件",
+            jReport.Failures.Count == 1 && !File.Exists(Path.Join(jOutside, "new.txt")));
+
+        var jDeleter = new DeleteExecutor(new DeleteOptions(jRoot, DeviceShort: 0x7f3a));
+        var jDel = await jDeleter.ExecuteAsync("f1", ["jlink/victim.txt"], dryRun: false, default);
+        Check("junction 删除拒绝且根外文件仍在",
+            jDel.Items[0].Status == DeleteStatus.Failed && File.Exists(Path.Join(jOutside, "victim.txt")));
+    }
+
+    // 临时目录被换成 junction：写正常路径也不能把临时数据放到根外。
+    Directory.CreateDirectory(jRootTmp);
+    Directory.CreateDirectory(jOutsideTmp);
+    tempLink = Path.Join(jRootTmp, TransferOptions.TempDirectoryName);
+    var madeTmp = TryMakeJunction(tempLink, jOutsideTmp);
+    Check("临时目录 junction 创建成功", madeTmp);
+    if (madeTmp)
+    {
+        var tExec = new TransferExecutor(
+            new Dictionary<DeviceId, IBlockSource> { [peerX] = new FakeBlockSource(peerX, _ => payload) },
+            new TransferOptions(jRootTmp));
+        var tItem = new TransferItem(
+            "ok.txt", payload.Length, 424242, FileVersion.Encode(fileVersion), fileVersion,
+            [new BlockRef(0, payload.Length, payloadHash)], [0]);
+        var tReport = await tExec.ExecuteAsync(
+            new TransferPlan("tree", [new PlannedFile(tItem, peerX)], []), default);
+        Check("临时目录是 junction → 整条失败，根内外都不落文件",
+            tReport.Failures.Count == 1
+            && !File.Exists(Path.Join(jRootTmp, "ok.txt"))
+            && Directory.GetFiles(jOutsideTmp).Length == 0);
+    }
+}
+finally
+{
+    // 先删链接本身（只删链接，不递归进目标），再删两侧目录。
+    foreach (var link in new[] { jLink, tempLink })
+    {
+        if (link.Length == 0)
+        {
+            continue;
+        }
+
+        try
+        {
+            Directory.Delete(link);
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+
+    foreach (var dir in new[] { jRoot, jOutside, jRootTmp, jOutsideTmp })
+    {
+        try
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
 }
 
 // ---------- 删除保护（ENGN-M06）----------

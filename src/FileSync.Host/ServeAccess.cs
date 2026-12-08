@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using FileSync.Core;
 
 namespace FileSync.Host;
@@ -56,6 +57,16 @@ internal sealed class ServeAccess
     /// </summary>
     private string? _lastText;
 
+    /// <summary>
+    /// 上一次"请求路径刷新"的单调时刻（<see cref="Stopwatch.GetTimestamp"/>）。
+    ///
+    /// 为什么需要它：一次连接里会有成百上千次块请求，每次 stat 一遍配置是白付的 I/O。
+    /// 但共享策略只在 TLS 握手（<see cref="Accepts"/>）刷新，复用连接后就不会再变了 ——
+    /// 于是"会话寿命"会把吊销窗口从"下一次连接"拉长到"会话结束"。这里用 1 秒 TTL
+    /// 在请求路径上补一次刷新，把窗口钉回"≤1 s + 一个在途请求"。
+    /// </summary>
+    private long _lastRefreshTicks;
+
     private ServeAccess(
         AppConfig config,
         string configPath,
@@ -77,6 +88,7 @@ internal sealed class ServeAccess
             [.. config.Peers.Select(p => p.DeviceId)],
             _share.AllowUnpaired);
         _blocked = BlockReasonOf(config);
+        _lastRefreshTicks = Stopwatch.GetTimestamp();
     }
 
     public static ServeAccess Create(AppConfig config, string? configPath, string folderId, bool allowUnpaired)
@@ -152,6 +164,31 @@ internal sealed class ServeAccess
 
             return _admission.Accepts(candidate);
         }
+    }
+
+    /// <summary>
+    /// 请求路径上的惰性刷新：最多每 1 秒重读一次配置。
+    ///
+    /// 调用点在块请求出口（<c>PeerCommand</c> 服务循环），与 <see cref="Accepts"/> 共用
+    /// 同一个 <see cref="EnsureFresh"/>。**只做限流，不改变授权语义** —— 判定仍然由
+    /// 调用方各自 <c>Share.Decide</c> 现场做，不在这里缓存任何决定。
+    /// </summary>
+    public void RefreshIfStale()
+    {
+        var now = Stopwatch.GetTimestamp();
+        var last = Volatile.Read(ref _lastRefreshTicks);
+        if (now - last < Stopwatch.Frequency)
+        {
+            return;
+        }
+
+        // 多个连接可能同时到点：只让一个去读文件，其余的继续用手上的策略。
+        if (Interlocked.CompareExchange(ref _lastRefreshTicks, now, last) != last)
+        {
+            return;
+        }
+
+        EnsureFresh();
     }
 
     /// <summary>启动与"配置已变更"时打印的一行，让"现在到底是什么状态"在日志里可核对。</summary>

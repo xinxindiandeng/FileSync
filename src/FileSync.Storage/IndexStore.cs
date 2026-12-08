@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using FileSync.Core;
 using Microsoft.Data.Sqlite;
 
@@ -12,10 +13,22 @@ namespace FileSync.Storage;
 /// </summary>
 public sealed partial class IndexStore : IDisposable
 {
+    /// <summary>
+    /// 同一索引库的写闸（按库路径），进程内共享。实例级闸只能管住自己那条连接；
+    /// Host 里不同组件各 <see cref="Open"/> 一次，实例级闸等于没有。
+    /// 闸本身不在 <see cref="Dispose"/> 里释放：它是共享的，先关的实例不能把后开的废掉。
+    /// </summary>
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> Gates =
+        new(StringComparer.OrdinalIgnoreCase);
+
     private readonly SqliteConnection _write;
     private bool _disposed;
 
-    private IndexStore(SqliteConnection write) => _write = write;
+    private IndexStore(SqliteConnection write, SemaphoreSlim writeGate)
+    {
+        _write = write;
+        WriteGate = writeGate;
+    }
 
     /// <summary>
     /// 同程序集内的共享写入口（JournalStore / EntryBatchWriter 用）。
@@ -23,8 +36,8 @@ public sealed partial class IndexStore : IDisposable
     /// </summary>
     internal SqliteConnection Connection => _write;
 
-    /// <summary>全库唯一写锁。批写与 journal 调度共用它，避免两个组件各拿一条连接写同一个库。</summary>
-    internal SemaphoreSlim WriteGate { get; } = new(1, 1);
+    /// <summary>全库（同路径）唯一写锁。批写、journal、冲突等所有写入口都过它。</summary>
+    internal SemaphoreSlim WriteGate { get; }
 
     /// <summary>
     /// 打开（或创建）索引库并设好固定 PRAGMA。打不开 → <see cref="StorageException"/>。
@@ -41,15 +54,16 @@ public sealed partial class IndexStore : IDisposable
             // 单写者 + 测试会立刻删目录：池化只会让文件句柄多活一会儿。
             Pooling = false,
             // 与 busy_timeout 对齐，避免连接层和 SQLite 层各等一个不同的超时。
-            DefaultTimeout = 5,
+            DefaultTimeout = 30,
         }.ToString();
 
+        var writeGate = Gates.GetOrAdd(dbPath, _ => new SemaphoreSlim(1, 1));
         var connection = new SqliteConnection(connectionString);
         try
         {
             connection.Open();
             ApplyPragmas(connection);
-            return new IndexStore(connection);
+            return new IndexStore(connection, writeGate);
         }
         catch (SqliteException ex)
         {
@@ -67,7 +81,7 @@ public sealed partial class IndexStore : IDisposable
     /// <summary>
     /// 取写事务。显式 <c>BEGIN IMMEDIATE</c>（D1-02）：先拿写锁再干活，
     /// 不允许读事务在提交时隐式升级——那正是 <c>SQLITE_BUSY</c> 扩散的根源。
-    /// 忙等由 <c>busy_timeout=5000</c> 处理，超时 → <see cref="StorageException"/>。
+    /// 忙等由 <c>busy_timeout=30000</c> 处理，超时 → <see cref="StorageException"/>。
     /// </summary>
     public SqliteTransaction BeginImmediate()
     {
@@ -79,7 +93,7 @@ public sealed partial class IndexStore : IDisposable
         }
         catch (SqliteException ex)
         {
-            throw new StorageException("获取写事务失败（可能被其他进程占用超过 5 秒）", ex);
+            throw new StorageException("获取写事务失败（可能被其他进程占用超过 30 秒）", ex);
         }
     }
 
@@ -92,7 +106,6 @@ public sealed partial class IndexStore : IDisposable
 
         _disposed = true;
         _write.Dispose();
-        WriteGate.Dispose();
     }
 
     /// <summary>
@@ -105,7 +118,7 @@ public sealed partial class IndexStore : IDisposable
         command.CommandText = """
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous  = NORMAL;
-            PRAGMA busy_timeout = 5000;
+            PRAGMA busy_timeout = 30000;
             PRAGMA foreign_keys = ON;
             PRAGMA cache_size   = -65536;
             """;

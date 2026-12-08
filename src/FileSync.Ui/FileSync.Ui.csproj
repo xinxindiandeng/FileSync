@@ -25,11 +25,15 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Avalonia" Version="12.1.6" />
-    <PackageReference Include="Avalonia.Desktop" Version="12.1.6" />
-    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.1.6" />
-    <PackageReference Include="Avalonia.Fonts.Inter" Version="12.1.6" />
-    <PackageReference Include="TKCode.Arc" Version="1.3.0" />
+    <PackageReference Include="Avalonia" Version="12.2.1" />
+    <PackageReference Include="Avalonia.Desktop" Version="12.2.1" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.2.1" />
+    <PackageReference Include="TKCode.Arc" Version="1.3.3-preview.11" />
+    <!--
+      只读代码预览改用 CodeEditor（PieceTree + 视口虚拟化），替代 CodeBlock 的整篇
+      TextLayout。1.3.3-preview.6 起 CodeEditor 才有大文档的 5 项优化（见审计 §52）。
+    -->
+    <PackageReference Include="TKCode.Arc.Editor.Controls" Version="1.3.3-preview.11" />
   </ItemGroup>
 
   <ItemGroup>
@@ -86,5 +90,23 @@
       <PublishSymbols Include="$(PublishDir)*.pdb" />
     </ItemGroup>
     <Delete Files="@(PublishSymbols)" />
+  </Target>
+  <Target Name="TrimPublishSymbols" AfterTargets="Publish">
+    <ItemGroup>
+      <PublishSymbols Include="$(PublishDir)*.pdb" />
+    </ItemGroup>
+    <Delete Files="@(PublishSymbols)" />
+  </Target>
+
+  <!--
+    ANGLE 的 av_libglesv2.dll 占 5.1 MB。Program.cs 已把 Windows 渲染模式固定为
+    Software，运行期不会加载它，发布时直接删掉（审计 §54）。
+    Debug 输出保留：那里不走 Publish，删了反而影响本地排查。
+  -->
+  <Target Name="TrimAngleNative" AfterTargets="Publish">
+    <ItemGroup>
+      <AngleNative Include="$(PublishDir)av_libglesv2.dll" />
+    </ItemGroup>
+    <Delete Files="@(AngleNative)" />
   </Target>
 </Project>

@@ -20,6 +20,11 @@
                 </Grid>
             </Border>
 
+            <!-- 服务版本偏旧：能力位缺失时界面会降级，但不能让用户以为功能本来就没有。 -->
+            <Border Classes="banner" IsVisible="{Binding HasCapabilityWarning}">
+                <TextBlock Text="{Binding CapabilityWarning}" TextWrapping="Wrap" VerticalAlignment="Center" />
+            </Border>
+
             <!-- 外观 -->
             <Border Classes="card">
                 <StackPanel>

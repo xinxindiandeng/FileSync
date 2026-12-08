@@ -10,6 +10,13 @@ public enum Capability
     VersionStore,
     Relay,
     E2eRelay,
+
+    /// <summary>
+    /// 服务端在**每次块请求**上按 ≤1 s 的 TTL 复核共享授权。
+    /// 客户端据此决定能不能复用一条连接做多次远端预览：缺这一位说明对端只在握手时
+    /// 判一次，复用会把吊销窗口拉长到会话寿命 —— 那就退回每次重拨。
+    /// </summary>
+    SessionRevalidate,
 }
 
 /// <summary>能力协商结论。只有三种结果，任何分支都不得自行发明第四种（P1-08）。</summary>
@@ -21,7 +28,7 @@ public enum CapabilityDecision
 }
 
 /// <summary>
-/// 能力集合（PROTO-M03）。5 个能力用位集合表示——比 HashSet 少分配，
+/// 能力集合（PROTO-M03）。6 个能力用位集合表示——比 HashSet 少分配，
 /// 交集就是一次按位与；解析时未知 token 一律忽略（向前兼容，P1-03）。
 ///
 /// token 表是全仓唯一来源：Hello 的 <c>capabilities</c> 字段也从这里生成，
@@ -52,6 +59,7 @@ public sealed class CapabilitySet
                 "versions" => Capability.VersionStore,
                 "relay" => Capability.Relay,
                 "e2e-relay" => Capability.E2eRelay,
+                "session-revalidate" => Capability.SessionRevalidate,
                 _ => (Capability?)null,
             };
 
@@ -90,7 +98,8 @@ public sealed class CapabilitySet
                 Capability.ZstdBlocks => "zstd",
                 Capability.VersionStore => "versions",
                 Capability.Relay => "relay",
-                _ => "e2e-relay",
+                Capability.E2eRelay => "e2e-relay",
+                _ => "session-revalidate",
             });
         }
 

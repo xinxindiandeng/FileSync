@@ -23,7 +23,10 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 printf '== check-crash ==\n'
 
-export TMP="${TMP:-$ROOT/out/tmp}"
+# 固定成仓库内的 POSIX 路径，不继承外部 TMP：Git Bash 有时给的是 /tmp，
+# 而 win() 只转 /x/... 形式 —— 子进程会把 "/tmp" 当成"当前盘根下的 tmp"（实测写到 G:\tmp），
+# 脚本却还在 /tmp 里找最小包，于是"降级成功"被判成失败。
+export TMP="$ROOT/out/tmp"
 export TEMP="$TMP"
 mkdir -p "$TMP" 2>/dev/null || true
 

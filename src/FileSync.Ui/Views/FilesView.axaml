@@ -148,13 +148,19 @@
                                 Background="{DynamicResource SurfaceAltBrush}"
                                 BorderBrush="{DynamicResource BorderBrushSoft}" BorderThickness="1"
                                 CornerRadius="{DynamicResource RadiusMd}" ClipToBounds="True">
-                            <ScrollViewer>
-                                <arc:CodeBlock Code="{Binding PreviewText}"
-                                               FileName="{Binding PreviewTitle}"
-                                               Language="{Binding PreviewLanguage}"
-                                               ShowLineNumbers="True"
-                                               IsCollapsible="True" MaxLines="60" />
-                            </ScrollViewer>
+                            <!--
+                                只读 CodeEditor：PieceTree 存文本、只排视口内的行，滚到 16 MiB
+                                也不会像 CodeBlock 那样每页重建整篇 TextLayout（审计 §52）。
+                                预览不需要 minimap / 折行 / sticky scroll，全部关掉省布局。
+                            -->
+                            <arc:CodeEditor Text="{Binding PreviewText, Mode=OneWay}"
+                                            LanguageId="{Binding PreviewLanguage}"
+                                            IsReadOnly="True"
+                                            ShowLineNumbers="True"
+                                            ShowMinimap="False"
+                                            WordWrap="False"
+                                            SmoothScrolling="False"
+                                            StickyScroll="False" />
                         </Border>
                     </Grid>
                 </Grid>

@@ -62,6 +62,13 @@ public sealed class IpcClient : IAsyncDisposable
     public int Version { get; private set; }
 
     /// <summary>
+    /// 最近一次连接失败的原因（类型 + 消息）。成功握手后清空。
+    /// 只暴露"为什么没连上"，不在这里打日志：UI 进程没有日志汇，写出来也没人看；
+    /// 真正需要留痕的是 daemon 侧。
+    /// </summary>
+    public string? LastError { get; private set; }
+
+    /// <summary>
     /// 连接 + 读取循环。内部按指数退避重连，直到取消。
     /// 调用方通常只启动一次，不需要自己写 while。
     /// </summary>
@@ -96,11 +103,13 @@ public sealed class IpcClient : IAsyncDisposable
                 catch (IpcIncompatibleException ex)
                 {
                     _connected = false;
+                    LastError = ex.Message;
                     Incompatible?.Invoke(ex.Message);
                 }
-                catch (Exception)
+                catch (Exception ex)
                 {
                     _connected = false;
+                    LastError = $"{ex.GetType().Name}：{ex.Message}";
                 }
                 finally
                 {
@@ -295,6 +304,7 @@ public sealed class IpcClient : IAsyncDisposable
 
         Version = negotiated.Value;
         Caps = hello.Caps;
+        LastError = null;
     }
 
     private async Task ReadLoopAsync(CancellationToken ct)

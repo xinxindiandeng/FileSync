@@ -5,7 +5,7 @@
 # "到底能不能解析、排出来是什么样"只有跑起来才知道。这台机器上跑 GUI 会弹窗，
 # 所以用 Avalonia.Headless + Skia 离屏渲染——不弹窗、不开桌面会话，产出 PNG 供人眼评审。
 #
-# 断言（由 tests/FileSync.Ui.Render 自己打印 PASS/FAIL，本脚本判退出码与产物数）：
+# 断言（由 tests/FileSync.Ui.Render 自己打印 PASS/FAIL，本脚本判退出码、PASS 下限与产物数）：
 #   * 空白对照窗口明显小于阈值（证明"体积阈值"有分辨力，而不是随便就能过）
 #   * 每一页都能渲染出 1180×760 的帧，且体积超过阈值
 #   * 三套强调色都能把语义槽换掉（换色前后 PrimaryBrush 不是同一个对象）
@@ -29,6 +29,9 @@ cd "$ROOT" || exit 1
 # 会被 MSBuild 当成未知开关（MSB1001，见 docs/门禁说明.md §4.2）。脚本已 cd 到 $ROOT。
 PROJ="tests/FileSync.Ui.Render/FileSync.Ui.Render.csproj"
 OUT="$ROOT/out/ui-render"
+
+# 实测 42 条；PGN 齐全不代表断言没被删，退出码为 0 也不代表某一页没被跳过。
+MIN_RENDER_PASS=40
 
 # 原生程序不认 POSIX 路径（本脚本可能带着 MSYS_NO_PATHCONV=1 运行）：
 # 用参数展开转成 Windows 形态，不用 sed（反斜杠在 sed 里是双重转义）。
@@ -59,7 +62,11 @@ fi
 RUN_LOG="$ROOT/out/ui-render-run.log"
 if dotnet run --no-build --project "$PROJ" -- "$(to_win "$OUT")" > "$RUN_LOG" 2>&1; then
   PASSED="$(grep -c '^PASS' "$RUN_LOG" || true)"
-  ok "离屏渲染 $PASSED 项断言通过"
+  if [ "$PASSED" -ge "$MIN_RENDER_PASS" ]; then
+    ok "离屏渲染 $PASSED 项断言通过"
+  else
+    bad "离屏渲染断言不足：$PASSED < $MIN_RENDER_PASS" "$(grep '^FAIL' "$RUN_LOG" | head -3 | tr '\n' ' ')"
+  fi
 else
   bad "离屏渲染断言失败" "$(grep '^FAIL' "$RUN_LOG" | head -3 | tr '\n' ' ')"
 fi

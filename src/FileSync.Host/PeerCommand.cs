@@ -249,7 +249,7 @@ internal static class PeerCommand
 
             using var identity = DeviceIdentity.LoadOrCreate(IdentityPath(request.ConfigPath));
             var listen = new IPEndPoint(listenAddress, request.Port);
-            var capabilities = CapabilitySet.Parse(["cdc-v1", "versions"]);
+            var capabilities = CapabilitySet.Parse(["cdc-v1", "versions", "session-revalidate"]);
 
             using var connector = new PeerConnector(identity, capabilities, listen, deviceName: config.Device.Name);
 
@@ -335,18 +335,36 @@ internal static class PeerCommand
                 var served = 0;
                 var failed = 0;
 
+                // 会话被撤销后只回一条 Close，之后不再应答 —— 对端收到就会关掉连接。
+                // 不设这个标记的话，对端在关闭前多发的几个请求会各收一条 Close，日志会误导。
+                var closed = false;
+
                 var result = await connection.RunReceiveLoopAsync(
                     async (type, flags, payload) =>
                     {
                         switch (type)
                         {
                             case FrameType.Request:
+                                if (closed)
+                                {
+                                    break;
+                                }
+
                                 // 第二道闸（纵深防御）：块是真正泄露数据的地方。
                                 // 正常流程走不到这里（连接级已经拦过），但"索引没发、块却给了"
                                 // 是最难发现的一类回归，值得在出口处再判一次。
-                                if (!access.Share.Decide(connection.PeerId).Allowed)
+                                //
+                                // 复用连接（远端预览会话）之后，这条判定还要负责"会话中途撤销"：
+                                // 先按 1 s TTL 惰性重读配置，再现场 Decid。窗口是"≤1 s + 一个在途请求"，
+                                // 不会因为连接活得久就把吊销拖到会话结束。
+                                access.RefreshIfStale();
+                                var decision = access.Share.Decide(connection.PeerId);
+                                if (!decision.Allowed)
                                 {
                                     failed++;
+                                    closed = true;
+                                    // 必须回帧：不回的话对端要等满块超时，把"已撤销"读成"网络卡住"。
+                                    await DenyShareAsync(connection, folder.Id, decision, ct).ConfigureAwait(false);
                                     break;
                                 }
 
@@ -466,7 +484,7 @@ internal static class PeerCommand
             var folder = await folders.UpsertAsync(folderId, label, target, type: 0, blockPolicy: 0, ct).ConfigureAwait(false);
 
             using var identity = DeviceIdentity.LoadOrCreate(IdentityPath(request.ConfigPath));
-            var capabilities = CapabilitySet.Parse(["cdc-v1", "versions"]);
+            var capabilities = CapabilitySet.Parse(["cdc-v1", "versions", "session-revalidate"]);
 
             // 拨号方只需要一个能用的本地端口；绑 0 让系统分配，避免与 --serve 抢 22000。
             using var connector = new PeerConnector(identity, capabilities, new IPEndPoint(IPAddress.Loopback, 0), config.Device.Name);

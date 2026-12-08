@@ -1221,6 +1221,15 @@ Check("差异：重复行里有唯一行 → 用锚点切开，1 处改动且不
 var tooMany = Enumerable.Range(0, diffLimit.MaxLines + 1).Select(i => $"l{i}").ToArray();
 Check("差异：超行数上界 → null", BlockDiff.Compute(tooMany, sameLines, diffLimit) is null);
 
+// ⑨b 上界按**真实行数**判：以换行结尾的文本会多切出一个空串，它不是一行。
+// 误把它算进去的后果是"正好 20 万行的日志"被拒（日志都以换行结尾）。
+var tinyLimit = new DiffLimit(5, 1500, 12);
+var fiveLines = BlockDiff.SplitLines("1\n2\n3\n4\n5\n");
+Check("差异：以换行结尾的文件按真实行数计（正好 5 行可算）",
+    BlockDiff.LineCount(fiveLines) == 5 && BlockDiff.Compute(fiveLines, fiveLines, tinyLimit) is not null);
+Check("差异：真实行数超界 → null",
+    BlockDiff.Compute(BlockDiff.SplitLines("1\n2\n3\n4\n5\n6\n"), fiveLines, tinyLimit) is null);
+
 // ⑩ 切行：CRLF 与 CR 都归一，行内不留 \r。
 var split = BlockDiff.SplitLines("a\r\nb\rc\n");
 Check("差异：CRLF/CR 都归一成 LF",

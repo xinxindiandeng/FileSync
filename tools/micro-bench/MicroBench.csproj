@@ -10,5 +10,6 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\FileSync.Protocol\FileSync.Protocol.csproj" />
     <ProjectReference Include="..\..\src\FileSync.Core\FileSync.Core.csproj" />
+    <ProjectReference Include="..\..\src\FileSync.Engine\FileSync.Engine.csproj" />
   </ItemGroup>
 </Project>

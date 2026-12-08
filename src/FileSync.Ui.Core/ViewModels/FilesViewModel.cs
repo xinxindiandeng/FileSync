@@ -40,7 +40,7 @@ public sealed class FilesViewModel : PageViewModel
     private string _previewMeta = string.Empty;
     private string _previewText = string.Empty;
     private string _previewMessage = string.Empty;
-    private string _previewLanguage = "text";
+    private string _previewLanguage = "plaintext";
     private bool _hasPreview;
     private bool _canLoadMore;
 
@@ -369,6 +369,7 @@ public sealed class FilesViewModel : PageViewModel
                 return;
             }
 
+            var previous = _selectedLocation;
             if (!SetProperty(ref _selectedLocation, value))
             {
                 return;
@@ -392,6 +393,14 @@ public sealed class FilesViewModel : PageViewModel
             if (_refreshing)
             {
                 return;
+            }
+
+            // 离开这台远端设备（切到本地或另一台）就释放会话：不占着对端的连接槽，
+            // 下次回来也会重新取索引而不是看旧快照。
+            if (previous is { IsRemote: true }
+                && !string.Equals(previous.Key, value?.Key, StringComparison.Ordinal))
+            {
+                _ = CloseRemoteSessionAsync(previous.Id);
             }
 
             _ = LoadTreeAsync();
@@ -867,6 +876,19 @@ public sealed class FilesViewModel : PageViewModel
         }, "更新主从设置失败");
     }
 
+    /// <summary>尽力释放远端会话；失败不打扰用户（daemon 的 30 s 空闲回收是兜底）。</summary>
+    private async Task CloseRemoteSessionAsync(string deviceId)
+    {
+        try
+        {
+            await Client.CloseRemoteSessionAsync(deviceId, CancellationToken.None).ConfigureAwait(true);
+        }
+        catch
+        {
+            // 老 daemon 没有这个方法、或 daemon 已退出：都不影响用户正在做的事。
+        }
+    }
+
     private async Task LoadTreeAsync()
     {
         var location = SelectedLocation;
@@ -990,7 +1012,7 @@ public sealed class FilesViewModel : PageViewModel
         PreviewMeta = string.Empty;
         PreviewText = string.Empty;
         PreviewMessage = string.Empty;
-        PreviewLanguage = "text";
+        PreviewLanguage = "plaintext";
         HasPreview = false;
         CanLoadMore = false;
         CanLocate = false;

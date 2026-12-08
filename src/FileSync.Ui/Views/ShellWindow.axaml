@@ -14,7 +14,16 @@
         MinHeight="{DynamicResource WindowMinHeight}"
         WindowStartupLocation="CenterScreen">
 
-    <Grid ColumnDefinitions="Auto,*">
+    <Grid>
+        <!-- 背景光晕：两团低饱和径向光，玻璃面叠在上面才有"雾"。不吃点击。 -->
+        <Border Classes="aura" Width="{DynamicResource AuraSize}" Height="{DynamicResource AuraSize}"
+                HorizontalAlignment="Right" VerticalAlignment="Top"
+                Background="{DynamicResource AuraCoolBrush}" />
+        <Border Classes="aura" Width="{DynamicResource AuraSize}" Height="{DynamicResource AuraSize}"
+                HorizontalAlignment="Left" VerticalAlignment="Bottom"
+                Background="{DynamicResource AuraWarmBrush}" />
+
+        <Grid ColumnDefinitions="Auto,*">
 
         <!-- ───────────── 侧栏 ───────────── -->
         <Border Grid.Column="0" Classes="sidebar" Width="{DynamicResource SidebarWidth}">
@@ -110,6 +119,7 @@
                     </Button>
                     <Border Classes="divider" Background="{DynamicResource SidebarBorderBrush}" />
                     <Border Background="{DynamicResource SidebarHoverBrush}"
+                            BorderBrush="{DynamicResource SidebarBorderBrush}" BorderThickness="1"
                             CornerRadius="{DynamicResource RadiusMd}" Padding="8,8">
                         <StackPanel Spacing="{DynamicResource Space4}">
                             <StackPanel Orientation="Horizontal" Spacing="8">
@@ -132,17 +142,21 @@
         <!-- ───────────── 主区域 ───────────── -->
         <Grid Grid.Column="1" RowDefinitions="Auto,Auto,*" Margin="{DynamicResource PagePadding}">
 
-            <Grid ColumnDefinitions="*,Auto">
-                <StackPanel Spacing="4">
-                    <TextBlock Text="{Binding CurrentTitle}" Classes="h1" />
-                    <TextBlock Text="{Binding LastConnectedText}" Classes="label" />
-                </StackPanel>
-                <Border Grid.Column="1" Classes="chip" Classes.ok="{Binding IsServiceOnline}" VerticalAlignment="Top">
-                    <TextBlock Text="{Binding StateText}" Classes="label" />
-                </Border>
-            </Grid>
+            <!-- 磨砂玻璃顶栏：标题与连接状态合一，内容滚动时从它下面穿过。 -->
+            <Border Classes="topbar">
+                <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Spacing="4">
+                        <TextBlock Text="{Binding CurrentTitle}" Classes="h1" />
+                        <TextBlock Text="{Binding LastConnectedText}" Classes="label" />
+                    </StackPanel>
+                    <Border Grid.Column="1" Classes="chip" Classes.ok="{Binding IsServiceOnline}"
+                            VerticalAlignment="Center">
+                        <TextBlock Text="{Binding StateText}" Classes="label" />
+                    </Border>
+                </Grid>
+            </Border>
 
-            <Border Grid.Row="1" Classes="banner" Margin="0,16,0,0" IsVisible="{Binding HasBanner}">
+            <Border Grid.Row="1" Classes="banner" Margin="0,12,0,0" IsVisible="{Binding HasBanner}">
                 <TextBlock Text="{Binding BannerText}" TextWrapping="Wrap" VerticalAlignment="Center" />
             </Border>
 
@@ -172,6 +186,8 @@
                         </StackPanel>
                         <TextBlock TextWrapping="Wrap" Classes="muted"
                                    Text="文件不会同步，直到服务启动。界面无法连接本机同步服务时，已加载的数据仍会保留。" />
+                        <TextBlock Text="{Binding LastErrorText}" Classes="micro" TextWrapping="Wrap"
+                                   IsVisible="{Binding HasLastError}" />
                         <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,8,0,0">
                             <Button Content="启动同步服务" Classes="primary"
                                     Command="{Binding StartServiceCommand}" />
@@ -193,6 +209,7 @@
                     </StackPanel>
                 </Border>
             </Grid>
+        </Grid>
         </Grid>
     </Grid>
 </Window>

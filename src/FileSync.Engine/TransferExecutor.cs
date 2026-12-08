@@ -201,7 +201,9 @@ public sealed class TransferExecutor
             }
 
             var full = PathGuard.Join(_options.Root, scratch[..written]);
-            if (!PathGuard.IsWithinRoot(_options.Root, full) || Directory.Exists(full))
+            if (!PathGuard.IsWithinRoot(_options.Root, full)
+                || PathRealizer.HasReparsePointInChain(_options.Root, scratch[..written], out _)
+                || Directory.Exists(full))
             {
                 continue;
             }
@@ -230,6 +232,28 @@ public sealed class TransferExecutor
         if (!PathGuard.IsWithinRoot(_options.Root, full))
         {
             return Fail(item, 0, BlockFetchStatus.PeerError, "路径逃出同步根", path: item.Path);
+        }
+
+        // 第三道闸：逐段看真实属性。字符串层放行"根内的链接指向根外"，只有这里能发现。
+        if (PathRealizer.HasReparsePointInChain(_options.Root, relative.AsSpan(), out var reparse))
+        {
+            return Fail(
+                item,
+                0,
+                BlockFetchStatus.PeerError,
+                $"路径含重解析点，拒绝写入：{PathGuard.SanitizeForLog(reparse)}",
+                path: item.Path);
+        }
+
+        // 临时文件也落在根内：__fsync_tmp__ 被换成链接时，整条传输都不能开始。
+        if (PathRealizer.HasReparsePointInChain(_options.Root, TransferOptions.TempDirectoryName, out var tempOffender))
+        {
+            return Fail(
+                item,
+                0,
+                BlockFetchStatus.PeerError,
+                $"临时目录含重解析点，拒绝写入：{PathGuard.SanitizeForLog(tempOffender)}",
+                path: item.Path);
         }
 
         var parent = Path.GetDirectoryName(full);
@@ -312,6 +336,12 @@ public sealed class TransferExecutor
             if (item.MtimeUtcTicks > 0)
             {
                 FileTimes.TrySetLastWriteUtc(full, item.MtimeUtcTicks);
+            }
+
+            // 检查与写入之间仍有竞态：落盘后对句柄再核一次，确认没被中途换到根外。
+            if (!CommittedUnderRoot(full, out var reason))
+            {
+                return Fail(item, 0, BlockFetchStatus.PeerError, reason, path: item.Path);
             }
 
             return new TransferOutcome(item, true, item.Size, fetched, null);
@@ -556,6 +586,30 @@ public sealed class TransferExecutor
 
     private static TransferOutcome Fail(TransferItem item, int blocks, BlockFetchStatus status, string detail, string path) =>
         new(item, false, 0, blocks, new TransferFailure(path, status, detail));
+
+    /// <summary>句柄层复核：提交后的真实路径必须仍在根内。失败不删文件（可能已覆盖根外的既有内容）。</summary>
+    private bool CommittedUnderRoot(string full, out string detail)
+    {
+        try
+        {
+            using var handle = File.OpenHandle(
+                full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var finalPath = PathRealizer.GetFinalPath(handle);
+            if (!PathRealizer.EnsureUnderRoot(_options.Root, finalPath))
+            {
+                detail = $"提交后落点在根外：{PathGuard.SanitizeForLog(finalPath)}";
+                return false;
+            }
+
+            detail = string.Empty;
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PathSecurityException)
+        {
+            detail = $"提交后无法复核落点：{ex.GetType().Name}";
+            return false;
+        }
+    }
 
     private static void TryDelete(string path)
     {

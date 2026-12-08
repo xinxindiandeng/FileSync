@@ -86,11 +86,22 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
         /// <summary>每连接有界队列上限（§13.6 背压）。</summary>
         private const int MaxOutbox = 256;
 
+        /// <summary>
+        /// 事件队列的硬上限。超过 <see cref="MaxOutbox"/> 后先挤掉进度帧，若仍是满的
+        /// （订阅者一连串 file.changed 却从不读），就丢最旧的事件：
+        /// 事件是"状态快照 + 序号"，最新一条永远在后面对应新状态，丢旧的下限比无界增长安全。
+        /// </summary>
+        private const int MaxOutboxEvents = MaxOutbox * 4;
+
         private readonly SemaphoreSlim _writeGate = new(1, 1);
         private readonly Queue<Envelope> _outbox = new();
         private readonly object _outboxGate = new();
         private readonly SemaphoreSlim _outboxSignal = new(0, int.MaxValue);
         private volatile bool _subscribed;
+
+        /// <summary>累计丢弃的事件数，以及上次打告警的时间（限流，避免洪水时刷爆日志）。</summary>
+        private long _droppedEvents;
+        private long _dropLogAt;
 
         /// <summary>上一拍推送过进度的文件夹 id。用于对比出被移除的文件夹（folder.removed）。</summary>
         private HashSet<string> _pushedFolderIds = [];
@@ -364,6 +375,15 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
                         IpcJsonContext.Relaxed.FilePreviewDto);
                 }
 
+                case IpcProtocol.Methods.FilesRemoteClose:
+                {
+                    var body = Read(request, IpcJsonContext.Relaxed.RemoteDeviceRefDto)
+                               ?? throw new IpcFaultException("FS-5001", "参数缺失");
+                    await data.CloseRemoteSessionAsync(body.DeviceId).ConfigureAwait(false);
+                    return D(new CommandResultDto(true, "远端会话已关闭"),
+                        IpcJsonContext.Relaxed.CommandResultDto);
+                }
+
                 case IpcProtocol.Methods.SyncPlan:
                 {
                     var body = Read(request, IpcJsonContext.Relaxed.PlanRequestDto)
@@ -620,6 +640,7 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
 
         private void Enqueue(Envelope envelope)
         {
+            var dropped = 0;
             lock (_outboxGate)
             {
                 if (_outbox.Count >= MaxOutbox)
@@ -631,15 +652,46 @@ public sealed class IpcServer(DaemonData data, Action? requestShutdown = null)
 
                     DropAllProgressLocked();
 
-                    // ponytail: 队列里全是事件时宁可超出上限也不丢；
-                    // 真遇到事件洪水再改成"按 seq 合并同源事件"。
+                    // 进度帧挤完仍然满：订阅者没在读，事件不能无上限堆积（本地内存 DoS）。
+                    // 丢最旧的一条；所有事件都带序号，后续推送会带来更新的状态。
+                    while (_outbox.Count >= MaxOutboxEvents)
+                    {
+                        _outbox.Dequeue();
+                        dropped++;
+                    }
                 }
 
                 _outbox.Enqueue(envelope);
             }
 
+            if (dropped > 0)
+            {
+                LogDroppedEvents(dropped);
+            }
+
             // 队列里可能刚被挤掉过进度帧，信号量允许"多醒一次"，写循环会自行跳过空队列。
             _outboxSignal.Release();
+        }
+
+        /// <summary>丢弃事件时按 1 秒限流记一条告警，避免洪水本身把日志写爆。</summary>
+        private void LogDroppedEvents(int dropped)
+        {
+            var total = Interlocked.Add(ref _droppedEvents, dropped);
+            var now = Environment.TickCount64;
+            var last = Interlocked.Read(ref _dropLogAt);
+            if (now - last < 1000 || Interlocked.CompareExchange(ref _dropLogAt, now, last) != last)
+            {
+                return;
+            }
+
+            if (HostDiagnostics.Log.IsEnabled(LogLevel.Warn))
+            {
+                HostDiagnostics.Log.Log(
+                    LogEvents.IpcSessionFailed,
+                    LogLevel.Warn,
+                    $"推送积压，已丢弃最旧事件（累计 {total} 条）",
+                    [new LogField("stage", "pushdrop"), new LogField("dropped", total.ToString())]);
+            }
         }
 
         /// <summary>把**所有**进度帧挤出去，给必须送达的事件让位（不是只挤最老的一条）。</summary>

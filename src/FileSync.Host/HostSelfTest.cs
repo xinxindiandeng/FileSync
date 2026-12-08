@@ -100,8 +100,8 @@ internal static class HostSelfTest
         }
     }
 
-    /// <summary>期望覆盖的检查项数量；少于此数说明自检骨架被删过。</summary>
-    public const int MinimumChecks = 83;
+    /// <summary>期望覆盖的检查项数量；少于此数说明自检骨架被删过。当前实测 106。</summary>
+    public const int MinimumChecks = 100;
 
     public static async Task<bool> RunAsync(int injectFailure = 0)
     {
@@ -918,6 +918,224 @@ internal static class HostSelfTest
 
                 return !access.Accepts(peerA)
                     && access.Blocked.Contains("已从配置里移除", StringComparison.Ordinal);
+            });
+
+            // ───────── 远端预览会话：复用连接不能把吊销窗口拉长到会话寿命 ─────────
+            // 这条模拟"会话已经建立、不再有新的 TLS 握手"：撤销之后只走请求路径的
+            // RefreshIfStale + Decide。若哪天有人把 Share 又冻回连接级不变量，这里会红。
+            await CheckAsync("会话：已建立连接后撤销设备，下一次块请求复判即被拒（不用重连）", async () =>
+            {
+                var dir = Path.Join(liveDir, "session-revoke");
+                var (access, cfgPath) = await BuildReloadAccessAsync(
+                    dir,
+                    new PeerSection { DeviceId = "1111222233334444", Name = "笔记本" },
+                    new PeerSection { DeviceId = "aaaabbbbccccdddd", Name = "台式机" });
+
+                if (!access.Share.Decide(peerA).Allowed || !access.Share.Decide(peerB).Allowed)
+                {
+                    return false;
+                }
+
+                // 只把 A 从共享白名单里去掉，B 保留 —— 这样"拒绝 A"不能靠整个共享被关掉蒙混。
+                var cfg = await ConfigLoader.LoadAsync(cfgPath, CancellationToken.None);
+                await ConfigLoader.SaveAsync(
+                    cfg with
+                    {
+                        Folders =
+                        [
+                            cfg.Folders[0] with
+                            {
+                                Share = new ShareSection
+                                {
+                                    Access = "read",
+                                    With = ["aaaabbbbccccdddd"],
+                                },
+                            },
+                        ],
+                    },
+                    cfgPath,
+                    CancellationToken.None);
+
+                // 不调用 Accepts（= 不模拟下一次握手），只等过 1 s TTL 再走请求路径刷新。
+                await Task.Delay(1100);
+                access.RefreshIfStale();
+
+                return !access.Share.Decide(peerA).Allowed && access.Share.Decide(peerB).Allowed;
+            });
+
+            await CheckAsync("会话（真实链路）：撤销后下一次块请求收到 Close", async () =>
+            {
+                // 上面那条只模拟请求路径；这里用真实 TLS 环回把"拨号 → 索引 → 取块 → 撤销 → Close"
+                // 整条链路走一遍。两进程脚本做不了这件事：仓库里没有"保持远端会话"的 CLI，
+                // 只有 UI 会复用连接，所以自检在进程内起一个真实的 --serve 对端。
+                var dir = Path.Join(liveDir, "session-loop");
+                var treeA = Path.Join(dir, "tree");
+                Directory.CreateDirectory(treeA);
+                await File.WriteAllTextAsync(Path.Join(treeA, "a.txt"), "hello session");
+
+                var cfgA = Path.Join(dir, "a", "fsync.json");
+                var cfgB = Path.Join(dir, "b", "fsync.json");
+                Directory.CreateDirectory(Path.GetDirectoryName(cfgB)!);
+
+                // B 的身份必须先存在：A 的 peers 里要写它的 id。
+                string bId;
+                using (var idB = FileSync.Transport.DeviceIdentity.LoadOrCreate(PeerCommand.IdentityPath(cfgB)))
+                {
+                    bId = idB.DisplayId;
+                }
+
+                // 先落一份只有文件夹的配置给扫描用；扫描（RegisterFolder）可能回写配置，
+                // 等它跑完再补 peers，避免把白名单冲掉。
+                var seedA = await ConfigLoader.LoadAsync(cfgA, CancellationToken.None);
+                await ConfigLoader.SaveAsync(
+                    seedA with
+                    {
+                        Device = new DeviceSection { Name = "gate-a" },
+                        Folders =
+                        [
+                            new FolderSection
+                            {
+                                Id = "t",
+                                Label = "t",
+                                Path = treeA,
+                                Share = new ShareSection { Access = "read" },
+                            },
+                        ],
+                    },
+                    cfgA,
+                    CancellationToken.None);
+
+                var dbA = Path.Join(dir, "a", "index.db");
+                if (await IndexerCommand.ScanAsync(
+                        new ScanRequest(treeA, dbA, "t", Json: false, cfgA),
+                        CancellationToken.None) != 0)
+                {
+                    return false;
+                }
+
+                string aId;
+                using (var idA = FileSync.Transport.DeviceIdentity.LoadOrCreate(PeerCommand.IdentityPath(cfgA)))
+                {
+                    aId = idA.DisplayId;
+                }
+
+                var scannedA = await ConfigLoader.LoadAsync(cfgA, CancellationToken.None);
+                await ConfigLoader.SaveAsync(
+                    scannedA with { Peers = [new PeerSection { DeviceId = bId, Name = "b" }] },
+                    cfgA,
+                    CancellationToken.None);
+
+                // 端口先用 0 试绑拿一个空闲值，再关掉交给 --serve（竞态窗口极小，只影响测试）。
+                int port;
+                using (var probe = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0))
+                {
+                    probe.Start();
+                    port = ((System.Net.IPEndPoint)probe.LocalEndpoint).Port;
+                }
+
+                var configB = await ConfigLoader.LoadAsync(cfgB, CancellationToken.None);
+                configB = configB with
+                {
+                    Device = new DeviceSection { Name = "gate-b" },
+                    Peers =
+                    [
+                        new PeerSection
+                        {
+                            DeviceId = aId,
+                            Name = "a",
+                            Address = $"127.0.0.1:{port}",
+                        },
+                    ],
+                };
+                await ConfigLoader.SaveAsync(configB, cfgB, CancellationToken.None);
+
+                using var serveCts = new CancellationTokenSource();
+                var serve = Task.Run(() => PeerCommand.ServeAsync(
+                    new PeerServeRequest(dbA, cfgA, "t", null, port, "127.0.0.1", null, Once: false),
+                    serveCts.Token));
+
+                RemoteBrowser.Session? session = null;
+                try
+                {
+                    // --serve 要先建完索引快照才监听；用真实拨号探测就绪，最多 15 s。
+                    var deadline = DateTime.UtcNow.AddSeconds(15);
+                    while (session is null && DateTime.UtcNow < deadline)
+                    {
+                        var (opened, _) = await RemoteBrowser.OpenAsync(
+                            configB.Peers[0], configB, cfgB, CancellationToken.None);
+                        session = opened;
+                        if (session is null)
+                        {
+                            await Task.Delay(100);
+                        }
+                    }
+
+                    if (session is null)
+                    {
+                        return false;
+                    }
+
+                    var before = await session.PreviewAsync("a.txt", CancellationToken.None);
+                    if (before.Message is not null || before.Text != "hello session")
+                    {
+                        return false;
+                    }
+
+                    // 撤销：把 B 从 A 的 peers 里删掉。已有连接不会被准入层掐断，
+                    // 只能在下一个块请求的请求路径复判里生效 —— 这正是要测的地方。
+                    var revoked = await ConfigLoader.LoadAsync(cfgA, CancellationToken.None);
+                    await ConfigLoader.SaveAsync(revoked with { Peers = [] }, cfgA, CancellationToken.None);
+
+                    await Task.Delay(1100);
+
+                    var after = await session.PreviewAsync("a.txt", CancellationToken.None);
+                    return after.Message is not null
+                        && (after.Message.Contains("拒绝", StringComparison.Ordinal)
+                            || after.Message.Contains("关闭", StringComparison.Ordinal));
+                }
+                finally
+                {
+                    if (session is not null)
+                    {
+                        await session.DisposeAsync();
+                    }
+
+                    serveCts.Cancel();
+                    try
+                    {
+                        await serve;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // --serve 以取消退出是正常路径。
+                    }
+                }
+            });
+
+            Check("会话：老对端没有 session-revalidate 能力位时不复用", () =>
+            {
+                var local = CapabilitySet.Parse(["cdc-v1", "session-revalidate"]);
+                var oldPeer = CapabilitySet.Parse(["cdc-v1"]);
+                var newPeer = CapabilitySet.Parse(["cdc-v1", "session-revalidate"]);
+
+                return !local.Intersect(oldPeer).Contains(Capability.SessionRevalidate)
+                       && local.Intersect(newPeer).Contains(Capability.SessionRevalidate);
+            });
+
+            Check("会话：空闲 30 s 回收、绝对寿命 5 min 到期", () =>
+            {
+                var now = Stopwatch.GetTimestamp();
+                var second = Stopwatch.Frequency;
+                var created = now - 4 * 60 * second;
+
+                // 刚用过、且没到绝对寿命 → 继续复用。
+                var active = !RemoteSessionPolicy.Expired(created, now - 29 * second, now);
+                // 空闲超过 30 s → 回收。
+                var idle = RemoteSessionPolicy.Expired(created, now - 31 * second, now);
+                // 刚用过但已经存在 5 min → 绝对寿命到期。
+                var aged = RemoteSessionPolicy.Expired(now - 5 * 60 * second, now, now);
+
+                return active && idle && aged;
             });
 
             // ───────── folders.add：UI"添加文件夹/拖拽"的服务端链路 ─────────

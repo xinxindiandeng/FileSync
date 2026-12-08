@@ -107,7 +107,12 @@ public sealed class JournalStore
         }
     }
 
-    /// <summary>入队并返回 id（供 <see cref="SettleAsync"/> 对账）。状态恒为 Pending。</summary>
+    /// <summary>
+    /// 入队并返回 id（供 <see cref="SettleAsync"/> 对账）。状态恒为 Pending。
+    /// 同一 <c>(folder_id, entry_id, action)</c> 已有**到期**的 Pending 或 Inflight 项时复用其 id：
+    /// 崩溃恢复后重新安排 Scan 是重复全盘扫描的唯一来源，而内存去重跨不过重启。
+    /// 未到期的重试项不复用 —— 新的事件代表"现在就要扫"，不该被退避时间压住。
+    /// </summary>
     public async ValueTask<long> EnqueueAsync(JournalItem item, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(item);
@@ -117,6 +122,31 @@ public sealed class JournalStore
         try
         {
             using var transaction = _store.BeginImmediate();
+
+            using (var existing = _store.Connection.CreateCommand())
+            {
+                existing.Transaction = transaction;
+                existing.CommandText = """
+                    SELECT id FROM journal
+                    WHERE folder_id = $folder AND action = $action AND entry_id IS $entry
+                      AND (state = $inflight OR (state = $pending AND not_before <= $now))
+                    LIMIT 1
+                    """;
+                existing.Parameters.AddWithValue("$folder", item.FolderId);
+                existing.Parameters.AddWithValue("$action", (int)item.Action);
+                existing.Parameters.AddWithValue("$entry", (object?)item.EntryId ?? DBNull.Value);
+                existing.Parameters.AddWithValue("$pending", (int)JournalState.Pending);
+                existing.Parameters.AddWithValue("$inflight", (int)JournalState.Inflight);
+                existing.Parameters.AddWithValue("$now", NowMs());
+
+                var found = existing.ExecuteScalar();
+                if (found is not null and not DBNull)
+                {
+                    transaction.Commit();
+                    return Convert.ToInt64(found, System.Globalization.CultureInfo.InvariantCulture);
+                }
+            }
+
             using var command = _store.Connection.CreateCommand();
             command.Transaction = transaction;
             command.CommandText = """

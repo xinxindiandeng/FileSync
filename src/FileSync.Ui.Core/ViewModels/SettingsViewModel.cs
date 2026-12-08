@@ -16,6 +16,7 @@ public sealed class SettingsViewModel : PageViewModel
     private string _statusText = string.Empty;
     private bool _restartRequired;
     private string _version = "—";
+    private string _capabilityWarning = string.Empty;
 
     /// <summary>上一次灌进控件的设置。值没变就不重灌，否则每拍推送都会打断正在编辑的输入框。</summary>
     private SettingsDto? _appliedSettings;
@@ -34,6 +35,24 @@ public sealed class SettingsViewModel : PageViewModel
 
     public string StatusText { get => _statusText; private set => SetProperty(ref _statusText, value); }
     public bool RestartRequired { get => _restartRequired; private set => SetProperty(ref _restartRequired, value); }
+
+    /// <summary>
+    /// 服务能力位缺失时的提示（空 = 无缺口）。界面按位降级是设计，但**不能静默**：
+    /// 从旧发布目录启动 UI 时会拉起旧 daemon，用户至少要知道"功能少是因为服务旧"。
+    /// </summary>
+    public string CapabilityWarning
+    {
+        get => _capabilityWarning;
+        private set
+        {
+            if (SetProperty(ref _capabilityWarning, value))
+            {
+                OnPropertyChanged(nameof(HasCapabilityWarning));
+            }
+        }
+    }
+
+    public bool HasCapabilityWarning => _capabilityWarning.Length > 0;
 
     public string Version
     {
@@ -102,6 +121,12 @@ public sealed class SettingsViewModel : PageViewModel
 
     public override void Refresh()
     {
+        // 能力位与设置内容无关：老 daemon 可能连 settings.get 都没有，不能因为下面提前返回就漏掉提示。
+        var missing = Client.MissingCaps;
+        CapabilityWarning = missing.Count == 0
+            ? string.Empty
+            : $"同步服务版本较旧，缺少 {string.Join("、", missing)}，部分新功能不可用。请更新或重新安装服务。";
+
         var settings = Client.Snapshot().Settings;
         if (settings is null || settings == _appliedSettings)
         {

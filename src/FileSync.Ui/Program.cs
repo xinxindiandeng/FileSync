@@ -30,8 +30,10 @@ internal static partial class Program
     public static AppBuilder BuildAvaloniaApp() =>
         AppBuilder.Configure<App>()
             .UsePlatformDetect()
-            .WithInterFont()
-            .UseArc(arc => arc.UseArcControls())
+            // 这个 UI 只有文本和表格，GPU 换不来体感；固定软件渲染后可以把 ANGLE 的
+            // av_libglesv2.dll（5.1 MB）从发布产物里删掉（审计 §54）。
+            .With(new Win32PlatformOptions { RenderingMode = [Win32RenderingMode.Software] })
+            .UseArc(arc => arc.UseArcControls().UseArcCodeEditor())
             .LogToTrace();
 
     // 隐藏到托盘的窗口没有 MainWindowHandle，按标题兜底查找。

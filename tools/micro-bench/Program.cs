@@ -13,6 +13,7 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using FileSync.Core;
+using FileSync.Engine;
 using Google.Protobuf;
 
 const int MiB = 1 << 20;
@@ -233,6 +234,103 @@ foreach (var (size, count) in new[] { (512 << 10, 32), (1 << 20, 32), (2 << 20, 
     Console.WriteLine(
         $"  {size >> 10,5} KiB x{count} 次重新 Rent：新分配 {alloc / 1024.0,9:F0} KiB   " +
         (alloc < (long)size * 4 ? "复用" : "每次都 new"));
+}
+
+// ── P2-3 / P2-4：计划阶段基准（20 万文件）──────────────────────────────
+// 审计怀疑两处：P2-3 计划阶段三次遍历 + 每次 ToTransferItem 都整份 new int[]；
+// P2-4 Partial 每文件 new HashSet / List / ToArray。
+// 判读：`Select ≈ CalculateAll + 字典 + 遍历 + ToTransferItem`，两者之差就是 P2-3 的上限；
+// 全 Partial 场景的"分配/次"就是 P2-4 的收益上限。**先量，再决定值不值得改。**
+Console.WriteLine();
+
+const int PlanFiles = 200_000;
+const int PlanBlocks = 4;
+
+Console.WriteLine($"== 计划阶段（{PlanFiles} 文件，每文件 {PlanBlocks} 块）==");
+
+void MeasureScene(string scene, double partialRatio)
+{
+    var (remoteScene, localScene) = BuildPlanScene(partialRatio);
+    var entries = new FileEntry[remoteScene.Length];
+    for (var i = 0; i < entries.Length; i++)
+    {
+        entries[i] = remoteScene[i].Entry;
+    }
+
+    // 两个都量：只量 Select 无法区分"需求计算贵"还是"组装传输项贵"。
+    Measure($"CalculateAll（{scene}）", () => NeedCalculator.CalculateAll(localScene, entries));
+    Measure($"Select（{scene}）", () => TransferPlanner.Select(remoteScene, localScene));
+
+    // 一个场景 40 万个 BlockHash[] 加上 KnownBlocks，三个场景同时驻留会多占几百 MB；
+    // 量完就回收，保证下一场景测到的是它自己的内存行为。
+    GC.Collect();
+    GC.WaitForPendingFinalizers();
+    GC.Collect();
+}
+
+var planStart = results.Count;
+MeasureScene("全部相同", 0.0);
+MeasureScene("30% 部分缺块", 0.3);
+MeasureScene("全部部分缺块", 1.0);
+MeasureScene("全部新增", -1);
+
+// 上面那张传输表早就打完了，这里只补计划阶段新增的几行。
+foreach (var (name, ms, note) in results.Skip(planStart))
+{
+    Console.WriteLine($"  {name,-32} {ms,8:F1} ms   {note}");
+}
+
+Console.WriteLine();
+Console.WriteLine("判读：Select - CalculateAll 的差值 = P2-3 可优化上限；");
+Console.WriteLine("      全 Partial 的分配/次 ≈ 每文件 int[] + HashSet + List 的成本 = P2-4 收益上限。");
+
+(RemoteFile[] Remote, LocalIndexView Local) BuildPlanScene(double partialRatio)
+{
+    // 负数表示"本地一条都没有"（首次同步：全部 All）。
+    var noLocal = partialRatio < 0;
+    var partialCount = noLocal ? 0 : (int)(PlanFiles * partialRatio);
+    var remote = new RemoteFile[PlanFiles];
+    var localEntries = new Dictionary<string, LocalEntry>(PlanFiles, StringComparer.Ordinal);
+    var known = new HashSet<BlockHash>(PlanFiles * PlanBlocks);
+    var v1 = VersionVector.Empty.Increment(1);
+    var v2 = v1.Increment(2);
+
+    for (var i = 0; i < PlanFiles; i++)
+    {
+        var path = $"dir{i / 1000:D3}/file{i:D6}.bin";
+        var hashes = new BlockHash[PlanBlocks];
+        var refs = new BlockRef[PlanBlocks];
+        for (var b = 0; b < PlanBlocks; b++)
+        {
+            // 每个文件的块都不同：共享同一组 hash 会让 KnownBlocks 只命中一次，
+            // Partial 收窄退化成"缺 0 块"，量不到 P2-4 的真实路径。
+            hashes[b] = new BlockHash((ulong)i, (ulong)b, 0x9E3779B97F4A7C15UL, 0);
+            refs[b] = new BlockRef(b * 4096L, 4096, hashes[b]);
+        }
+
+        if (i < partialCount)
+        {
+            // 本地较旧且只有前两块：文件级 Partial，全库块集合再收窄为"缺后两块"。
+            var mine = hashes.AsSpan(0, PlanBlocks / 2).ToArray();
+            localEntries[path] = new LocalEntry(new FileVersion(v1, i), false, false, mine);
+            known.UnionWith(mine);
+            remote[i] = new RemoteFile(
+                new FileEntry(path, new FileVersion(v2, i), false, false, hashes), i, refs);
+        }
+        else
+        {
+            if (!noLocal)
+            {
+                localEntries[path] = new LocalEntry(new FileVersion(v1, i), false, false, hashes);
+                known.UnionWith(hashes);
+            }
+
+            remote[i] = new RemoteFile(
+                new FileEntry(path, new FileVersion(v1, i), false, false, hashes), i, refs);
+        }
+    }
+
+    return (remote, new LocalIndexView(localEntries, known));
 }
 
 static uint[] BuildCrcTable()

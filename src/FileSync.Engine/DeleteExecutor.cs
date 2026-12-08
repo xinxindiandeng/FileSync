@@ -154,6 +154,15 @@ public sealed class DeleteExecutor(DeleteOptions options)
         var relative = scratch[..written].ToString();
         var full = PathGuard.Join(_options.Root, relative);
 
+        // 字符串层挡不住"根内的 junction 指向根外"；删除不可逆，必须在动手前过句柄层。
+        if (PathRealizer.HasReparsePointInChain(_options.Root, relative.AsSpan(), out var reparse))
+        {
+            return new DeleteOutcome(
+                relative,
+                DeleteStatus.Failed,
+                Detail: $"路径含重解析点，拒绝删除：{PathGuard.SanitizeForLog(reparse)}");
+        }
+
         if (Directory.Exists(full))
         {
             return DeleteDirectory(full, relative, dryRun);
