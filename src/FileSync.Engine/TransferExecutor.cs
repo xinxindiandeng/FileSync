@@ -592,6 +592,22 @@ public sealed class TransferExecutor
     {
         try
         {
+            // GetFinalPathNameByHandleW 是 Windows 专属；Linux/macOS 上调用会 DllNotFoundException，
+            // 让每一次写入都以 PeerError 收场（审计 §59）。Unix 没有等价的“句柄→最终路径”API，
+            // 这里退回词法检查；链接逃逸由写入前的 HasReparsePointInChain 负责（Unix 上符号链接
+            // 同样带 ReparsePoint 属性）。
+            if (!OperatingSystem.IsWindows())
+            {
+                if (!PathRealizer.EnsureUnderRoot(_options.Root, Path.GetFullPath(full)))
+                {
+                    detail = $"提交后落点在根外：{PathGuard.SanitizeForLog(full)}";
+                    return false;
+                }
+
+                detail = string.Empty;
+                return true;
+            }
+
             using var handle = File.OpenHandle(
                 full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             var finalPath = PathRealizer.GetFinalPath(handle);
