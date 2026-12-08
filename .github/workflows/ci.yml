@@ -1,7 +1,8 @@
 name: CI
 
-# 三平台验证：可移植层（Core / Protocol / Transport）在 Windows、Linux、macOS 都跑；
-# 文件系统相关层依赖 NTFS FileId、USN、user32，只能在 Windows 上跑（见 README「许可/平台」与审计 §56）。
+# 三平台验证：Protocol 在 Windows/Linux/macOS 都跑；Transport 只在 Windows/Linux（macOS 无 TLS 1.3，见下）；
+# Core 及其它文件系统相关层依赖 NTFS FileId、USN、user32 与 Win32 路径语义，只能在 Windows 上跑
+# （见 README「许可/平台」与审计 §56/§57）。
 on:
   push:
     branches: [ master, ci ]
@@ -23,7 +24,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        include:
+          - os: windows-latest
+            transport: true
+          - os: ubuntu-latest
+            transport: true
+          # macOS 的 .NET TLS 栈是 Apple SecureTransport，没有 TLS 1.3（请求 Tls13 直接
+          # PlatformNotSupportedException）。产品策略强制 TLS 1.3（架构 §7.4），所以
+          # Transport 的回环握手在 macOS 上注定红——不是代码 bug。macOS 只跑协议层。
+          - os: macos-latest
+            transport: false
     steps:
       - uses: actions/checkout@v4
 
@@ -38,6 +48,7 @@ jobs:
         run: dotnet run --project tests/FileSync.Protocol.Tests -c Debug
 
       - name: Transport tests
+        if: matrix.transport
         run: dotnet run --project tests/FileSync.Transport.Tests -c Debug
 
   windows-full:
