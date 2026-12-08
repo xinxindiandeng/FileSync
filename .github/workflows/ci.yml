@@ -1,0 +1,86 @@
+name: CI
+
+# 三平台验证：Protocol 与 Transport 在 Windows/Linux/macOS 都跑。macOS 的 TLS 栈
+# （Apple SecureTransport）没有 1.3，握手会协商到 1.2（见审计 §57/§58，不是失败）。
+# Core 及其它文件系统相关层依赖 NTFS FileId、USN、user32 与 Win32 路径语义，只能在 Windows 上跑
+# （见 README「许可/平台」与审计 §56/§57）。
+on:
+  push:
+    branches: [ master, ci ]
+  pull_request:
+    branches: [ master, ci ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  portable:
+    name: portable · ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+
+      # 只构建并运行跨平台层。不构建整个解决方案：Host/UI 依赖 Windows 清单与 AOT。
+      # Core 虽然无 I/O，但 PathGuard 的断言是 Win32 语义（盘符、UNC、\\?\），Ubuntu 上会红，
+      # 因此放在 windows-full 里跑。
+      - name: Protocol tests
+        run: dotnet run --project tests/FileSync.Protocol.Tests -c Debug
+
+      - name: Transport tests
+        run: dotnet run --project tests/FileSync.Transport.Tests -c Debug
+
+  windows-full:
+    name: windows · full
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+
+      - name: Build
+        run: dotnet build FSync.slnx -c Debug
+
+      - name: Core tests
+        run: dotnet tests/FileSync.Core.Tests/bin/Debug/net11.0/FileSync.Core.Tests.dll
+
+      - name: Scanner tests
+        run: dotnet tests/FileSync.Scanner.Tests/bin/Debug/net11.0/FileSync.Scanner.Tests.dll
+
+      - name: Storage tests
+        run: dotnet tests/FileSync.Storage.Tests/bin/Debug/net11.0/FileSync.Storage.Tests.dll
+
+      - name: Engine tests
+        run: dotnet tests/FileSync.Engine.Tests/bin/Debug/net11.0/FileSync.Engine.Tests.dll
+
+      - name: Fault injection tests
+        run: dotnet tests/FileSync.FaultInjection/bin/Debug/net11.0/FileSync.FaultInjection.dll
+
+      - name: Integration tests
+        run: dotnet tests/FileSync.Integration.Tests/bin/Debug/net11.0/FileSync.Integration.Tests.dll
+
+      - name: Ui.Core self-check
+        run: dotnet tests/FileSync.Ui.Core.SelfCheck/bin/Debug/net11.0/FileSync.Ui.Core.SelfCheck.dll
+
+      - name: Ui render
+        run: dotnet tests/FileSync.Ui.Render/bin/Debug/net11.0/FileSync.Ui.Render.dll
+
+      - name: Host selftest
+        run: dotnet src/FileSync.Host/bin/Debug/net11.0/FileSync.Host.dll --selftest
+
+      - name: Static gates
+        run: pwsh tools/gates/gate.ps1 all

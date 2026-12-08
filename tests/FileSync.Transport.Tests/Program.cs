@@ -149,7 +149,13 @@ var serverHello = new Hello
 
 var ok = await TlsExchangeAsync(certA, idA, clientHello, serverHello, timeout.Token);
 Check("指纹正确 → TLS 握手成功", ok.Client && ok.Server);
-Check("协商到 TLS 1.3", ok.Protocol == SslProtocols.Tls13);
+if (!ok.Client || !ok.Server)
+{
+    Console.WriteLine($"  detail  client={ok.ClientError ?? "ok"} | server={ok.ServerError ?? "ok"}");
+}
+// macOS 的 SecureTransport 最高只到 TLS 1.2（审计 §57），其余平台必须选到 1.3。
+var expectedProtocol = OperatingSystem.IsMacOS() ? SslProtocols.Tls12 : SslProtocols.Tls13;
+Check($"协商到 {expectedProtocol}", ok.Protocol == expectedProtocol);
 Check("对端 Hello 收到", ok.Reply?.DeviceName == "check-b");
 Check("Hello 版本字段原样传递", ok.Reply?.ProtoVersion == 2);
 
@@ -190,7 +196,15 @@ Check("接受握手成功", accepted.IsConnected);
 Check("拨号侧 PeerId = 服务端", dial.Connection?.PeerId == identityA.Id);
 Check("接受侧 PeerId = 客户端", accepted.Connection?.PeerId == identityB.Id);
 
-var negotiated = dial.Connection!.Capabilities;
+// 握手失败时后面的 SendAsync / 读循环都会 NRE，把"失败"变成"进程崩溃"（exit 134），
+// 日志里只剩一条空指针，看不出真正原因。这里直接收场，让失败原因留在上面几行。
+if (dial.Connection is null || accepted.Connection is null)
+{
+    Console.WriteLine($"握手未建立，跳过后续连接测试：失败 {failures}/{checks} 项");
+    return failures == 0 ? 0 : 1;
+}
+
+var negotiated = dial.Connection.Capabilities;
 Check("双方能力交集", negotiated.Count == 1 && negotiated.Contains(Capability.CdcV1));
 Check("单方能力不进交集", !negotiated.Contains(Capability.ZstdBlocks) && !negotiated.Contains(Capability.VersionStore));
 
@@ -597,6 +611,7 @@ async Task<TlsExchangeResult> TlsExchangeAsync(
     listener.Start();
     var port = ((IPEndPoint)listener.LocalEndpoint).Port;
 
+    var serverError = default(string);
     var serverTask = Task.Run(async () =>
     {
         try
@@ -607,7 +622,7 @@ async Task<TlsExchangeResult> TlsExchangeAsync(
                 new SslServerAuthenticationOptions
                 {
                     ServerCertificate = serverCert,
-                    EnabledSslProtocols = SslProtocols.Tls13,
+                    EnabledSslProtocols = PeerConnector.AllowedProtocols,
                 },
                 ct);
 
@@ -623,14 +638,16 @@ async Task<TlsExchangeResult> TlsExchangeAsync(
             await WriteHelloAsync(writer, fromServer, ct);
             return true;
         }
-        catch (Exception)
+        catch (Exception ex)
         {
+            serverError = Describe(ex);
             return false;
         }
     });
 
     Hello? reply = null;
     var clientOk = false;
+    var clientError = default(string);
     var protocol = SslProtocols.None;
 
     try
@@ -646,7 +663,7 @@ async Task<TlsExchangeResult> TlsExchangeAsync(
             new SslClientAuthenticationOptions
             {
                 TargetHost = "localhost",
-                EnabledSslProtocols = SslProtocols.Tls13,
+                EnabledSslProtocols = PeerConnector.AllowedProtocols,
             },
             ct);
 
@@ -658,17 +675,26 @@ async Task<TlsExchangeResult> TlsExchangeAsync(
         protocol = ssl.SslProtocol;
         clientOk = true;
     }
-    catch (Exception)
+    catch (Exception ex)
     {
+        clientError = Describe(ex);
         clientOk = false;
     }
 
     var serverOk = await serverTask;
-    return new TlsExchangeResult(clientOk, serverOk, protocol, reply);
+    return new TlsExchangeResult(clientOk, serverOk, protocol, reply, clientError, serverError);
 }
+
+// 异常链逐层展开：macOS/Linux 上 TLS 失败的原因常常只在 InnerException 里。
+static string Describe(Exception ex) =>
+    ex.InnerException is { } inner
+        ? $"{ex.GetType().Name}: {ex.Message} <- {Describe(inner)}"
+        : $"{ex.GetType().Name}: {ex.Message}";
 
 internal readonly record struct TlsExchangeResult(
     bool Client,
     bool Server,
     SslProtocols Protocol,
-    Hello? Reply);
+    Hello? Reply,
+    string? ClientError,
+    string? ServerError);
