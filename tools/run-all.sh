@@ -5,7 +5,7 @@
 #   bash tools/run-all.sh          # 全量（含 AOT 发布，约 1–2 分钟）
 #   bash tools/run-all.sh --fast   # 跳过 AOT 发布（改代码时用这个）
 #
-# 覆盖：构建、10 个自检程序、daemon --selftest、静态门禁、UI 令牌/离屏渲染、
+# 覆盖：构建、11 个自检程序、daemon --selftest、静态门禁、UI 令牌/离屏渲染、
 #       端到端传输/删除/冲突/大文件/冷启动/失败修复/写共享文件、
 #       大文件（257/300 MiB，跨 CDC 第 4 档）、冷启动（5 万文件的批量提交与时间预算）、AOT 门禁。
 # 不覆盖：UI 的 AOT 发布（体积大、耗时长，暂未纳入门禁）；
@@ -58,6 +58,7 @@ TESTS="
 Core|tests/FileSync.Core.Tests/bin/Debug/net11.0/FileSync.Core.Tests.dll|245
 Engine|tests/FileSync.Engine.Tests/bin/Debug/net11.0/FileSync.Engine.Tests.dll|185
 Integration|tests/FileSync.Integration.Tests/bin/Debug/net11.0/FileSync.Integration.Tests.dll|36
+MultiInstance|tests/FileSync.MultiInstance.Tests/bin/Debug/net11.0/FileSync.MultiInstance.Tests.dll|30
 FaultInjection|tests/FileSync.FaultInjection/bin/Debug/net11.0/FileSync.FaultInjection.dll|13
 Protocol|tests/FileSync.Protocol.Tests/bin/Debug/net11.0/FileSync.Protocol.Tests.dll|64
 Scanner|tests/FileSync.Scanner.Tests/bin/Debug/net11.0/FileSync.Scanner.Tests.dll|60
