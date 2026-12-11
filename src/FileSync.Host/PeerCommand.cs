@@ -257,7 +257,12 @@ internal static class PeerCommand
             ConsoleOut.Line($"endpoint: {connector.ListenEndPoint}");
             if (!string.IsNullOrWhiteSpace(request.IdFile))
             {
-                await File.WriteAllTextAsync(Path.GetFullPath(request.IdFile), identity.DisplayId, ct).ConfigureAwait(false);
+                // 先写临时文件再原子替换：读方（集成测试、脚本、UI）是"文件一出现就 ReadAllText"，
+                // 直接写会让它撞上独占写窗口（2026-12-11 CI：peer-6b.id being used by another process）。
+                var idPath = Path.GetFullPath(request.IdFile);
+                var idTemp = idPath + ".tmp";
+                await File.WriteAllTextAsync(idTemp, identity.DisplayId, ct).ConfigureAwait(false);
+                File.Move(idTemp, idPath, overwrite: true);
             }
 
             ConsoleOut.Flush();
