@@ -262,6 +262,11 @@ internal static class PeerCommand
 
             ConsoleOut.Flush();
 
+            // 并发上限：每个 handler 持有一条 TLS 连接与一个读循环。
+            const int MaxServingConnections = 16;
+            // 不 Dispose：serve 退出时可能还有在途 handler，Release 到已释放信号量会抛。
+            var slots = new SemaphoreSlim(MaxServingConnections);
+
             while (!ct.IsCancellationRequested)
             {
                 // 准入在 TLS 回调里判定（isTrusted）：未配对设备的握手直接失败，
@@ -310,7 +315,7 @@ internal static class PeerCommand
                     continue;
                 }
 
-                await using var connection = accepted.Connection!;
+                var connection = accepted.Connection!;
                 ConsoleOut.Line($"已连接：{connection.PeerId.ToBase32()[..16]}…");
 
                 // 第一道闸：连接级 —— 不授权就连索引都不发。
@@ -318,121 +323,168 @@ internal static class PeerCommand
                 var decision = access.Share.Decide(connection.PeerId);
                 if (!decision.Allowed)
                 {
-                    await DenyShareAsync(connection, folder.Id, decision, ct).ConfigureAwait(false);
+                    await using (connection)
+                    {
+                        await DenyShareAsync(connection, folder.Id, decision, ct).ConfigureAwait(false);
+                    }
+
                     continue;
                 }
 
-                var connCpu = CpuMs();
-                var connClock = Stopwatch.StartNew();
-
-                // 先告诉对端"这个目录以什么权限开放"，再发索引。
-                // 对端据此在界面上标"只读"，而不是靠猜 —— 协议里没有这个帧时它只是不发而已。
-                await AdvertiseShareAsync(connection, folder, decision, identity, ct).ConfigureAwait(false);
-
-                var sent = await SendIndexAsync(connection, snapshot, ct).ConfigureAwait(false);
-                ConsoleOut.Line($"索引已发送：{sent} 批 / {snapshot.Files.Count + snapshot.Directories.Count} 条");
-
-                var served = 0;
-                var failed = 0;
-
-                // 会话被撤销后只回一条 Close，之后不再应答 —— 对端收到就会关掉连接。
-                // 不设这个标记的话，对端在关闭前多发的几个请求会各收一条 Close，日志会误导。
-                var closed = false;
-
-                var result = await connection.RunReceiveLoopAsync(
-                    async (type, flags, payload) =>
-                    {
-                        switch (type)
-                        {
-                            case FrameType.Request:
-                                if (closed)
-                                {
-                                    break;
-                                }
-
-                                // 第二道闸（纵深防御）：块是真正泄露数据的地方。
-                                // 正常流程走不到这里（连接级已经拦过），但"索引没发、块却给了"
-                                // 是最难发现的一类回归，值得在出口处再判一次。
-                                //
-                                // 复用连接（远端预览会话）之后，这条判定还要负责"会话中途撤销"：
-                                // 先按 1 s TTL 惰性重读配置，再现场 Decid。窗口是"≤1 s + 一个在途请求"，
-                                // 不会因为连接活得久就把吊销拖到会话结束。
-                                access.RefreshIfStale();
-                                var decision = access.Share.Decide(connection.PeerId);
-                                if (!decision.Allowed)
-                                {
-                                    failed++;
-                                    closed = true;
-                                    // 必须回帧：不回的话对端要等满块超时，把"已撤销"读成"网络卡住"。
-                                    await DenyShareAsync(connection, folder.Id, decision, ct).ConfigureAwait(false);
-                                    break;
-                                }
-
-                                var reply = await HandleBlockAsync(snapshot, payload, ct).ConfigureAwait(false);
-                                if (reply.Header.Status == BlockFrameStatus.Ok)
-                                {
-                                    served++;
-                                }
-                                else
-                                {
-                                    failed++;
-                                }
-
-                                // 所有权在这里交出：SendBlockAsync 无论成败都会处置 payload，
-                                // 所以这个分支**不能**再写 finally { payload.Dispose(); } ——
-                                // 那会让写泵读一块已经还给池的数组。
-                                await connection.SendBlockAsync(
-                                    reply.Header,
-                                    reply.Payload?.Data ?? ReadOnlyMemory<byte>.Empty,
-                                    reply.Payload,
-                                    ct).ConfigureAwait(false);
-                                break;
-
-                            case FrameType.Ping:
-                                var ping = Ping.Parser.ParseFrom(payload.Span);
-                                await connection.SendAsync(new Ping { Nonce = ping.Nonce }, ct).ConfigureAwait(false);
-                                break;
-
-                            default:
-                                // Index/Progress/Close 在 M1 的服务端没有语义：收到就忽略，不猜。
-                                break;
-                        }
-                    },
-                    ct).ConfigureAwait(false);
-
-                ConsoleOut.Line($"连接结束（{result}）：应答块 {served}，拒绝 {failed}");
-                // 基准用它算"服务端每秒吐了多少字节、花掉多少 CPU"。
-                // 必须在这里打印（而不是只写 --json）：--serve 没有 --json 形态，
-                // 而基准脚本要跑的就是真实的那条命令。
-                ConsoleOut.Line(
-                    $"连接统计：{served} 块，耗时 {connClock.ElapsedMilliseconds} ms，CPU {CpuMs() - connCpu} ms");
-                ConsoleOut.Flush();
-
-                // stdout 那一行是基准脚本的输入（`tools/bench-transfer.sh` 解析"耗时 … CPU …"），
-                // 不能改成日志。这里补一条带 EventId 的，让"谁连的、连了多久、拒绝多少"能进日志流。
-                if (HostDiagnostics.Log.IsEnabled(LogLevel.Info))
-                {
-                    HostDiagnostics.Log.Log(
-                        LogEvents.ServeStats,
-                        LogLevel.Info,
-                        $"连接结束（{result}）：应答 {served} 块、拒绝 {failed}，"
-                        + $"耗时 {connClock.ElapsedMilliseconds} ms，CPU {CpuMs() - connCpu} ms",
-                        [
-                            new LogField("result", result.ToString()),
-                            new LogField("served", served),
-                            new LogField("failed", failed),
-                            new LogField("elapsedMs", connClock.ElapsedMilliseconds),
-                            new LogField("cpuMs", CpuMs() - connCpu),
-                        ]);
-                }
-
+                // --once 的契约是"只服务一条连接，等它完整结束再返回"，调用方按退出码判定，
+                // 所以这条路径保持串行。
                 if (request.Once)
                 {
-                    return result == FrameReadResult.Eof ? 0 : 7;
+                    return await ServeOneAsync(connection, decision).ConfigureAwait(false);
                 }
+
+                // 一条连接一个 Task：慢设备拉大文件时，别的设备不必排队等它传完。
+                // 只有"接受 + TLS 握手"仍串行，数据传输并发。
+                if (!slots.Wait(0))
+                {
+                    ConsoleOut.Error($"并发连接已达上限（{MaxServingConnections}），拒绝新连接");
+                    await connection.DisposeAsync().ConfigureAwait(false);
+                    continue;
+                }
+
+                _ = Task.Run(
+                    async () =>
+                    {
+                        try
+                        {
+                            await ServeOneAsync(connection, decision).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            // 进程收尾：连接随 serve 一起关，不算失败。
+                        }
+                        catch (Exception ex)
+                        {
+                            // 单条连接的异常不能把常驻服务带走（串行时代价是整个 --serve 退出）。
+                            ConsoleOut.Error($"连接处理失败：{ex.GetType().Name}: {ex.Message}");
+                        }
+                        finally
+                        {
+                            slots.Release();
+                        }
+                    },
+                    CancellationToken.None);
             }
 
             return 0;
+
+            // 单条连接的服务体：发共享声明 + 索引，再应答块请求；连接在这里拥有并释放。
+            async Task<int> ServeOneAsync(PeerConnection connection, ShareDecision decision)
+            {
+                await using (connection)
+                {
+                    var connCpu = CpuMs();
+                    var connClock = Stopwatch.StartNew();
+
+                    // 先告诉对端"这个目录以什么权限开放"，再发索引。
+                    // 对端据此在界面上标"只读"，而不是靠猜 —— 协议里没有这个帧时它只是不发而已。
+                    await AdvertiseShareAsync(connection, folder, decision, identity, ct).ConfigureAwait(false);
+
+                    var sent = await SendIndexAsync(connection, snapshot, ct).ConfigureAwait(false);
+                    ConsoleOut.Line($"索引已发送：{sent} 批 / {snapshot.Files.Count + snapshot.Directories.Count} 条");
+
+                    var served = 0;
+                    var failed = 0;
+
+                    // 会话被撤销后只回一条 Close，之后不再应答 —— 对端收到就会关掉连接。
+                    // 不设这个标记的话，对端在关闭前多发的几个请求会各收一条 Close，日志会误导。
+                    var closed = false;
+
+                    var result = await connection.RunReceiveLoopAsync(
+                        async (type, flags, payload) =>
+                        {
+                            switch (type)
+                            {
+                                case FrameType.Request:
+                                    if (closed)
+                                    {
+                                        break;
+                                    }
+
+                                    // 第二道闸（纵深防御）：块是真正泄露数据的地方。
+                                    // 正常流程走不到这里（连接级已经拦过），但"索引没发、块却给了"
+                                    // 是最难发现的一类回归，值得在出口处再判一次。
+                                    //
+                                    // 复用连接（远端预览会话）之后，这条判定还要负责"会话中途撤销"：
+                                    // 先按 1 s TTL 惰性重读配置，再现场 Decid。窗口是"≤1 s + 一个在途请求"，
+                                    // 不会因为连接活得久就把吊销拖到会话结束。
+                                    access.RefreshIfStale();
+                                    var blockDecision = access.Share.Decide(connection.PeerId);
+                                    if (!blockDecision.Allowed)
+                                    {
+                                        failed++;
+                                        closed = true;
+                                        // 必须回帧：不回的话对端要等满块超时，把"已撤销"读成"网络卡住"。
+                                        await DenyShareAsync(connection, folder.Id, blockDecision, ct).ConfigureAwait(false);
+                                        break;
+                                    }
+
+                                    var reply = await HandleBlockAsync(snapshot, payload, ct).ConfigureAwait(false);
+                                    if (reply.Header.Status == BlockFrameStatus.Ok)
+                                    {
+                                        served++;
+                                    }
+                                    else
+                                    {
+                                        failed++;
+                                    }
+
+                                    // 所有权在这里交出：SendBlockAsync 无论成败都会处置 payload，
+                                    // 所以这个分支**不能**再写 finally { payload.Dispose(); } ——
+                                    // 那会让写泵读一块已经还给池的数组。
+                                    await connection.SendBlockAsync(
+                                        reply.Header,
+                                        reply.Payload?.Data ?? ReadOnlyMemory<byte>.Empty,
+                                        reply.Payload,
+                                        ct).ConfigureAwait(false);
+                                    break;
+
+                                case FrameType.Ping:
+                                    var ping = Ping.Parser.ParseFrom(payload.Span);
+                                    await connection.SendAsync(new Ping { Nonce = ping.Nonce }, ct).ConfigureAwait(false);
+                                    break;
+
+                                default:
+                                    // Index/Progress/Close 在 M1 的服务端没有语义：收到就忽略，不猜。
+                                    break;
+                            }
+                        },
+                        ct).ConfigureAwait(false);
+
+                    ConsoleOut.Line($"连接结束（{result}）：应答块 {served}，拒绝 {failed}");
+                    // 基准用它算"服务端每秒吐了多少字节、花掉多少 CPU"。
+                    // 必须在这里打印（而不是只写 --json）：--serve 没有 --json 形态，
+                    // 而基准脚本要跑的就是真实的那条命令。
+                    ConsoleOut.Line(
+                        $"连接统计：{served} 块，耗时 {connClock.ElapsedMilliseconds} ms，CPU {CpuMs() - connCpu} ms");
+                    ConsoleOut.Flush();
+
+                    // stdout 那一行是基准脚本的输入（`tools/bench-transfer.sh` 解析"耗时 … CPU …"），
+                    // 不能改成日志。这里补一条带 EventId 的，让"谁连的、连了多久、拒绝多少"能进日志流。
+                    if (HostDiagnostics.Log.IsEnabled(LogLevel.Info))
+                    {
+                        HostDiagnostics.Log.Log(
+                            LogEvents.ServeStats,
+                            LogLevel.Info,
+                            $"连接结束（{result}）：应答 {served} 块、拒绝 {failed}，"
+                            + $"耗时 {connClock.ElapsedMilliseconds} ms，CPU {CpuMs() - connCpu} ms",
+                            [
+                                new LogField("result", result.ToString()),
+                                new LogField("served", served),
+                                new LogField("failed", failed),
+                                new LogField("elapsedMs", connClock.ElapsedMilliseconds),
+                                new LogField("cpuMs", CpuMs() - connCpu),
+                            ]);
+                    }
+
+                    return request.Once ? (result == FrameReadResult.Eof ? 0 : 7) : 0;
+                }
+            }
         }
         catch (StorageException ex)
         {
