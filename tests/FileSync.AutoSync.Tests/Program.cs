@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.RegularExpressions;
+using FileSync.Storage;
 
 // 自动同步自检（tests/FileSync.AutoSync.Tests，P0-1）。验证两条"不用人工再敲命令"的链路：
 //   ① serve 侧自刷新：serve 起来之后再改源目录，新文件/新内容无需重启 serve 就能被拉走；
@@ -80,6 +82,59 @@ try
 
     Check("watch 全程未退出", !watch.HasExited);
     Check("同步后无 .part 残留", NoParts(dst));
+
+    // ---------- ③ .part 跨会话续传（P0-3）----------
+    // 判据是**第二段传输量**，不是"最终文件对不对"—— 整份重传也能让内容正确。
+    // 用独立的一对 home：这一段的成败不能被"serve 什么时候扫到大文件"决定。
+    Console.WriteLine("== 续传（P0-3）==");
+    var (homeRS, srcR) = NewHome(root, "RS", new string('2', 52));
+    var (homeRC, dstR) = NewHome(root, "RC", new string('3', 52));
+
+    var bigSize = 32 << 20;
+    var bigBytes = new byte[bigSize];
+    Random.Shared.NextBytes(bigBytes);
+    await File.WriteAllBytesAsync(Path.Combine(srcR, "big.bin"), bigBytes);
+    var bigScan = await ScanAsync(homeRS, srcR);
+    Check("续传前置：源端扫描成功", bigScan.Exit == 0, bigScan.Err.Trim());
+
+    var nodeR = await StartServeNodeAsync(homeRS, srcR, "resume");
+    // 限速 256 KiB/s。注意它只管"下一次请求之前"（BlockPipeline.PayDebtAsync），
+    // 所以文件必须明显大于"在途窗口"（8 个并发 × 1 MiB 级块）—— 32 MiB 才真的会被拖慢。
+    var slow = StartHost(
+        $"--pull 127.0.0.1 --peer-id {nodeR.PeerId} --into \"{dstR}\" --port {nodeR.Port} --folder test " +
+        $"--limit-kbps 2048 --db \"{Path.Combine(homeRC, "index.db")}\" --config \"{Path.Combine(homeRC, "fsync.json")}\"");
+    _ = slow.StandardOutput.ReadToEndAsync();
+    _ = slow.StandardError.ReadToEndAsync();
+
+    var tempDir = Path.Combine(dstR, AtomicWriter.TempDirectoryName);
+    var transferring = await WaitAsync(
+        () => Directory.Exists(tempDir)
+            && Directory.EnumerateFiles(tempDir, AtomicWriter.ResumePrefix + "*.part").Any(),
+        TimeSpan.FromSeconds(30));
+    Check("续传前置：限速拉取进行中（.part 已出现）", transferring);
+
+    // 再等 2 秒：此时只落了"在途窗口"那几块，剩下的大头留给第二段。
+    await Task.Delay(TimeSpan.FromSeconds(2));
+    await StopAsync(slow); // Kill(entireProcessTree)：finally 不会跑，与断电同类
+
+    var kept = Directory.Exists(tempDir)
+        ? Directory.EnumerateFiles(tempDir, AtomicWriter.ResumePrefix + "*.part").Count()
+        : 0;
+    Check("杀进程后 .part 留在磁盘上（可续传的半成品）", kept == 1, $"残留 {kept} 个");
+
+    var resumed = await PullAsync(homeRC, dstR, nodeR.Port, nodeR.PeerId);
+    var resumedBytes = ParseBytes(resumed.Out);
+    Check("续传拉取成功", resumed.Exit == 0, Describe(resumed));
+    Check("续传后总传输字节 < 文件大小 × 1.5", resumedBytes > 0 && resumedBytes < bigSize * 1.5,
+        $"续传传输 {resumedBytes} 字节 / 文件 {bigSize} 字节");
+    Check("续传确实跳过了已校验的块（传输量 < 文件大小）", resumedBytes < bigSize,
+        $"续传传输 {resumedBytes} 字节 / 文件 {bigSize} 字节");
+    Check("续传后内容与原文件一致",
+        File.Exists(Path.Combine(dstR, "big.bin"))
+        && File.ReadAllBytes(Path.Combine(dstR, "big.bin")).SequenceEqual(bigBytes));
+    Check("续传提交后 .part 不残留", NoParts(dstR));
+
+    await StopAsync(nodeR.Serve);
 }
 finally
 {
@@ -261,6 +316,13 @@ static string? Read(string path) => File.Exists(path) ? File.ReadAllText(path) :
 
 static string Describe((int Exit, string Out, string Err) pull) =>
     $"exit={pull.Exit} out={pull.Out.Trim()} err={pull.Err.Trim()}";
+
+/// <summary>从 <c>--json</c> 输出里取本段真实传输字节数（取不到返回 -1，让断言直接红）。</summary>
+static long ParseBytes(string json)
+{
+    var match = Regex.Match(json, "\"bytes\":(\\d+)");
+    return match.Success ? long.Parse(match.Groups[1].Value) : -1;
+}
 
 static bool NoParts(string dir) =>
     !Directory.EnumerateFiles(dir, "*.part", SearchOption.AllDirectories).Any();

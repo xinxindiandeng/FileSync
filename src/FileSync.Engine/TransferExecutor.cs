@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Buffers.Binary;
 using FileSync.Core;
 using FileSync.Storage;
 using FileSync.Transport;
@@ -267,7 +269,12 @@ public sealed class TransferExecutor
             Directory.CreateDirectory(parent);
         }
 
-        var tempPath = Path.Join(_options.Root, TransferOptions.TempDirectoryName, "0." + Guid.NewGuid().ToString("N") + ".part");
+        // 临时文件名由**内容指纹**推导（P0-3）：同一份内容的下一次尝试必然落到同一个 .part 上，
+        // 这才有"按块索引续传"可言。内容一变名字就变，两份内容绝不会混进一个文件。
+        var tempPath = Path.Join(
+            _options.Root,
+            TransferOptions.TempDirectoryName,
+            AtomicWriter.ResumePrefix + Fingerprint(item) + ".part");
         var tempDir = Path.GetDirectoryName(tempPath)!;
         if (!Directory.Exists(tempDir))
         {
@@ -276,9 +283,21 @@ public sealed class TransferExecutor
 
         var fetched = 0;
 
+        // 上次中断留下的半成品：逐块算哈希，只有对得上的块才有资格跳过。
+        // 必须在打开 writer 之前做 —— PartWriter 用 FileShare.None，它开着的时候读不了这个文件。
+        var resumed = VerifyResumed(tempPath, item);
+
         PartWriter writer;
         try
         {
+            writer = await PartWriter.OpenAsync(tempPath, item.Size, ct, resume: resumed is not null).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (IsSharingViolation(ex))
+        {
+            // 名字是确定的 → 另一路拉取（常驻 watch + 手动 pull、调度器 + CLI）可能正在写同一个 .part。
+            // 退回一次性名字：这一轮放弃续传，但"同时两路拉取"不能因此变成一条失败（旧 GUID 名字的行为）。
+            tempPath = Path.Join(tempDir, AtomicWriter.ResumePrefix + Guid.NewGuid().ToString("N") + ".part");
+            resumed = null;
             writer = await PartWriter.OpenAsync(tempPath, item.Size, ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -290,75 +309,194 @@ public sealed class TransferExecutor
             var code = Errors.FromIo(ex.HResult & 0xFFFF);
             return Fail(item, 0, BlockFetchStatus.PeerError, $"创建临时文件失败：{Errors.Describe(code)}", path: item.Path);
         }
+
+        var wanted = item.Wanted;
+        if (resumed is { Length: > 0 })
+        {
+            var have = new HashSet<int>(resumed);
+            foreach (var index in resumed)
+            {
+                writer.MarkCovered(item.Blocks[index].Offset, item.Blocks[index].Size);
+            }
+
+            var missing = new List<int>(item.Wanted.Length);
+            foreach (var index in item.Wanted)
+            {
+                if (!have.Contains(index))
+                {
+                    missing.Add(index);
+                }
+            }
+
+            wanted = missing.ToArray();
+        }
+
+        var fetchedBytes = 0L;
+        foreach (var index in wanted)
+        {
+            fetchedBytes += item.Blocks[index].Size;
+        }
+
         try
         {
-            try
+            if (wanted.Length > 0)
             {
-                if (item.Wanted.Length > 0)
+                var failure = await FetchAllAsync(folderId, planned, wanted, writer, ct).ConfigureAwait(false);
+                if (failure is not null)
                 {
-                    var failure = await FetchAllAsync(folderId, planned, writer, ct).ConfigureAwait(false);
-                    if (failure is not null)
-                    {
-                        TryDelete(tempPath);
-                        return new TransferOutcome(item, false, 0, fetched, failure);
-                    }
-
-                    fetched = item.Wanted.Length;
+                    // **不删 .part**：留着的每一块都校验过，下次会话按块索引续传，不重传。
+                    return new TransferOutcome(item, false, 0, fetched, failure);
                 }
 
-                if (!writer.IsComplete)
+                fetched = wanted.Length;
+            }
+
+            if (!writer.CompleteCoverage())
+            {
+                return Fail(item, 0, BlockFetchStatus.PeerError, "覆盖不完整，拒绝提交", path: item.Path);
+            }
+        }
+        finally
+        {
+            // **必须在提交之前关句柄**：PartWriter 用 FileShare.None 打开临时文件，
+            // 不关就 File.Replace → ERROR_SHARING_VIOLATION，表现成"提交失败：DestinationLocked"。
+            // 这一条是实测出来的，不是推断出来的。
+            // 落盘耗时在关句柄之前收账：flush 发生在最后一块写完的那一刻，不是提交时。
+            FlushMs += writer.FlushMs;
+            writer.Dispose();
+        }
+
+        // mtime 必须在提交之前设：提交之后再设失败，就留下"新内容 + 旧时间"，
+        // 而这个组合会被下一次扫描判成"内容变了"。
+        FileTimes.TrySetLastWriteUtc(tempPath, item.MtimeUtcTicks);
+
+        var commit = await AtomicWriter.CommitAsync(tempPath, full, ct).ConfigureAwait(false);
+        if (commit != CommitOutcome.Committed)
+        {
+            // 同样不删：DestinationLocked 是"稍后重试"，重试时整份内容已在 .part 里，只需再提交一次。
+            return Fail(item, 0, BlockFetchStatus.PeerError, $"提交失败：{commit}", path: item.Path);
+        }
+
+        if (item.MtimeUtcTicks > 0)
+        {
+            FileTimes.TrySetLastWriteUtc(full, item.MtimeUtcTicks);
+        }
+
+        // 检查与写入之间仍有竞态：落盘后对句柄再核一次，确认没被中途换到根外。
+        if (!CommittedUnderRoot(full, out var reason))
+        {
+            return Fail(item, 0, BlockFetchStatus.PeerError, reason, path: item.Path);
+        }
+
+        return new TransferOutcome(item, true, fetchedBytes, fetched, null);
+    }
+
+    /// <summary>
+    /// 共享冲突（ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION）：文件被另一个进程占着。
+    /// 与 <see cref="AtomicWriter"/> 的 <c>FromException</c> 同一套判据（HRESULT 低 16 位即 Win32 码）。
+    /// </summary>
+    private static bool IsSharingViolation(Exception ex) => (ex.HResult & 0xFFFF) is 0x20 or 0x21;
+
+    /// <summary>
+    /// 续传指纹（P0-3）：相对路径 + 长度 + 全部块哈希。
+    ///
+    /// 为什么用内容而不是 entryId：<see cref="TransferItem"/> 里没有 entryId（计划只关心"要哪些块"），
+    /// 而内容指纹恰好是**更强的条件**——同一份内容才值得续传，换了内容就该重来。
+    /// 取摘要前 8 字节：16 个十六进制字符够避免同目录内撞名，再长只会让文件名难读。
+    /// </summary>
+    private static string Fingerprint(TransferItem item)
+    {
+        using var hasher = new BlockHasher();
+        Span<byte> scratch = stackalloc byte[BlockHash.SizeBytes];
+
+        hasher.Append(System.Text.Encoding.UTF8.GetBytes(item.Path));
+        BinaryPrimitives.WriteInt64LittleEndian(scratch, item.Size);
+        hasher.Append(scratch[..sizeof(long)]);
+
+        foreach (var block in item.Blocks)
+        {
+            block.Hash.WriteTo(scratch);
+            hasher.Append(scratch);
+        }
+
+        var hash = hasher.Finish();
+        hash.WriteTo(scratch);
+        return Convert.ToHexString(scratch[..8]);
+    }
+
+    /// <summary>
+    /// 校验上次中断留下的 .part：逐块算哈希，对得上的块返回下标。
+    ///
+    /// 崩溃前写了一半的块哈希对不上，会被重新取 —— 这就是**不需要单独持久化位图**的原因：
+    /// 字节自己就是位图，代价是续传时把已有内容读一遍（本地顺序读，比重新走网络便宜一个数量级）。
+    /// 返回 null 表示不可复用（不存在 / 长度不符 / 打不开）。
+    /// ponytail: 每次续传都重算整份哈希；文件大到 10 GB 级（≈10 s CPU）时再改成
+    /// "块完成即写一行位图到 .part 尾部"。
+    /// </summary>
+    private static int[]? VerifyResumed(string tempPath, TransferItem item)
+    {
+        try
+        {
+            var info = new FileInfo(tempPath);
+            if (!info.Exists || info.Length != item.Size)
+            {
+                return null;
+            }
+
+            var maxBlock = 1;
+            foreach (var block in item.Blocks)
+            {
+                maxBlock = Math.Max(maxBlock, block.Size);
+            }
+
+            var verified = new List<int>(item.Blocks.Count);
+            var buffer = ArrayPool<byte>.Shared.Rent(maxBlock);
+
+            try
+            {
+                using var handle = File.OpenHandle(
+                    tempPath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete);
+
+                for (var index = 0; index < item.Blocks.Count; index++)
                 {
-                    TryDelete(tempPath);
-                    return Fail(item, 0, BlockFetchStatus.PeerError, "覆盖不完整，拒绝提交", path: item.Path);
+                    var block = item.Blocks[index];
+                    if (block.Size <= 0)
+                    {
+                        continue;
+                    }
+
+                    var read = RandomAccess.Read(handle, buffer.AsSpan(0, block.Size), block.Offset);
+                    if (read == block.Size && BlockHasher.Compute(buffer.AsSpan(0, block.Size)) == block.Hash)
+                    {
+                        verified.Add(index);
+                    }
                 }
             }
             finally
             {
-                // **必须在提交之前关句柄**：PartWriter 用 FileShare.None 打开临时文件，
-                // 不关就 File.Replace → ERROR_SHARING_VIOLATION，表现成"提交失败：DestinationLocked"。
-                // 这一条是实测出来的，不是推断出来的。
-                // 落盘耗时在关句柄之前收账：flush 发生在最后一块写完的那一刻，不是提交时。
-                FlushMs += writer.FlushMs;
-                writer.Dispose();
+                ArrayPool<byte>.Shared.Return(buffer);
             }
 
-            // mtime 必须在提交之前设：提交之后再设失败，就留下"新内容 + 旧时间"，
-            // 而这个组合会被下一次扫描判成"内容变了"。
-            FileTimes.TrySetLastWriteUtc(tempPath, item.MtimeUtcTicks);
-
-            var commit = await AtomicWriter.CommitAsync(tempPath, full, ct).ConfigureAwait(false);
-            if (commit != CommitOutcome.Committed)
-            {
-                TryDelete(tempPath);
-                return Fail(item, 0, BlockFetchStatus.PeerError, $"提交失败：{commit}", path: item.Path);
-            }
-
-            if (item.MtimeUtcTicks > 0)
-            {
-                FileTimes.TrySetLastWriteUtc(full, item.MtimeUtcTicks);
-            }
-
-            // 检查与写入之间仍有竞态：落盘后对句柄再核一次，确认没被中途换到根外。
-            if (!CommittedUnderRoot(full, out var reason))
-            {
-                return Fail(item, 0, BlockFetchStatus.PeerError, reason, path: item.Path);
-            }
-
-            return new TransferOutcome(item, true, item.Size, fetched, null);
+            return verified.ToArray();
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // 异常路径也要清临时文件：留下 .part 会被下一次启动的 SweepOrphans 收走，
-            // 但那要等到重启，而用户会在这期间看到同步目录里多出一个隐藏文件。
-            TryDelete(tempPath);
-            throw;
+            return null;
         }
     }
 
-    /// <summary>并发取块。返回第一个失败（有失败就不再等其余的 —— 但仍在途的块必须等完，否则句柄会泄漏）。</summary>
+    /// <summary>
+    /// 并发取块。<paramref name="wanted"/> 是本轮**真正要取**的块下标（续传后会小于
+    /// <see cref="TransferItem.Wanted"/>：校验通过的块已经在磁盘上了）。
+    /// 返回第一个失败（有失败就不再等其余的 —— 但仍在途的块必须等完，否则句柄会泄漏）。
+    /// </summary>
     private async ValueTask<TransferFailure?> FetchAllAsync(
         string folderId,
         PlannedFile planned,
+        int[] wanted,
         PartWriter writer,
         CancellationToken ct)
     {
@@ -366,11 +504,11 @@ public sealed class TransferExecutor
         var gate = new SemaphoreSlim(_options.ParallelPerFile, _options.ParallelPerFile);
         var writeLock = new SemaphoreSlim(1, 1);
         var failures = new List<TransferFailure>();
-        var tasks = new List<Task>(item.Wanted.Length);
+        var tasks = new List<Task>(wanted.Length);
 
         try
         {
-            foreach (var index in item.Wanted)
+            foreach (var index in wanted)
             {
                 await gate.WaitAsync(ct).ConfigureAwait(false);
                 tasks.Add(FetchOneAsync(index));

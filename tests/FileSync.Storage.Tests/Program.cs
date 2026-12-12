@@ -290,6 +290,17 @@ try
     Check("活跃 entryId 的 .part 保留", File.Exists(Path.Join(sweepTmp, "11.aaaaaaaa.part")));
     Check("无记录的 .part 被删", !File.Exists(Path.Join(sweepTmp, "12.bbbbbbbb.part")));
     Check("非 .part 文件不动", File.Exists(Path.Join(sweepTmp, "keep.txt")));
+
+    // 续传半成品（r- 前缀）：没有 journal 记录可对账，按年龄保留 —— 刚写的必须活着，
+    // 否则"杀掉进程重启"等于每次都被清干净，P0-3 白做。
+    var resumeKept = Path.Join(sweepTmp, AtomicWriter.ResumePrefix + "0123456789abcdef.part");
+    var resumeStale = Path.Join(sweepTmp, AtomicWriter.ResumePrefix + "fedcba9876543210.part");
+    File.WriteAllBytes(resumeKept, [1]);
+    File.WriteAllBytes(resumeStale, [1]);
+    File.SetLastWriteTimeUtc(resumeStale, DateTime.UtcNow - AtomicWriter.ResumeRetention - TimeSpan.FromHours(1));
+    _ = AtomicWriter.SweepOrphans(sweepRoot, new HashSet<long> { 11 });
+    Check("续传 .part 在保留期内不被清掉", File.Exists(resumeKept));
+    Check("续传 .part 超过保留期才算垃圾", !File.Exists(resumeStale));
     Check("没有临时目录 → 0", AtomicWriter.SweepOrphans(Path.Join(root, "nothing"), new HashSet<long>()) == 0);
 
     Console.WriteLine("== 块映射 ==");
@@ -1527,6 +1538,49 @@ try
     var grown = await BlockMapBuilder.BuildAsync(held, default);
     Check("追加后重建的块表大小 = 新长度",
         grown.Size == new FileInfo(held).Length && grown.Blocks.Sum(b => (long)b.Size) == grown.Size);
+
+    // F. 续传（P0-3）：长度对得上就沿用；已写对的块由调用方校验后 MarkCovered 认领。
+    var partF = Path.Join(ioDir, AtomicWriter.ResumePrefix + "0123456789abcdef.part");
+    using (var first = await PartWriter.OpenAsync(partF, 4096, default))
+    {
+        var head = new byte[2048];
+        Array.Fill(head, (byte)0xCC);
+        await first.WriteAtAsync(0, head, 0, default);
+        Check("续传前置：只写前半时未完成", !first.IsComplete);
+    }
+
+    using (var resumed = await PartWriter.OpenAsync(partF, 4096, default, resume: true))
+    {
+        var tail = new byte[2048];
+        Array.Fill(tail, (byte)0xD0);
+        resumed.MarkCovered(0, 2048);
+        await resumed.WriteAtAsync(2048, tail, 1, default);
+        Check("续传：认领前半 + 补写后半 → 完成", resumed.IsComplete);
+    }
+
+    var resumedBytes = File.ReadAllBytes(partF);
+    Check("续传：已有的前半没有被截断",
+        resumedBytes.Length == 4096 && resumedBytes[0] == 0xCC && resumedBytes[2047] == 0xCC
+        && resumedBytes[2048] == 0xD0);
+
+    // 全命中：一块都不写，IsComplete 只能由 CompleteCoverage 补 flush 出来。
+    bool allHit;
+    using (var complete = await PartWriter.OpenAsync(partF, 4096, default, resume: true))
+    {
+        complete.MarkCovered(0, 4096);
+        allHit = complete.CompleteCoverage();
+    }
+
+    Check("续传全命中：CompleteCoverage 补 flush 后完成", allHit);
+
+    // 长度不符 → 退回新建：否则会把上一份内容的尾巴当成这一份的（这里用"旧文件更长"验证截断）。
+    File.WriteAllBytes(partF, new byte[8192]);
+    using (var rebuilt = await PartWriter.OpenAsync(partF, 4096, default, resume: true))
+    {
+        Check("续传：长度不符时不算完成（没有可认领的覆盖）", !rebuilt.IsComplete);
+    }
+
+    Check("续传：长度不符的旧文件被截断重建", new FileInfo(partF).Length == 4096);
 }
 catch (Exception ex)
 {

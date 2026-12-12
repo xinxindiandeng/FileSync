@@ -100,7 +100,12 @@ public sealed class PartWriter : IDisposable
     /// 目录不存在或不可写时抛 <see cref="IOException"/>/<see cref="UnauthorizedAccessException"/> ——
     /// 文档要求返回 <see cref="CommitOutcome.DestinationLocked"/>，但签名返回的是 <see cref="PartWriter"/>，
     /// 无法携带枚举；调用方按 <see cref="Errors.FromIo"/> 归类即可。
-    /// 续传位图尚未持久化：重新 Open 会截断，M6 再补（ponytail: 当前唯一用途是一次性下载）。
+    ///
+    /// <paramref name="resume"/>（P0-3）：文件已存在且长度正好等于 <paramref name="expectedSize"/> 时
+    /// **沿用而不是截断**，已写对的块由调用方校验后逐块 <see cref="MarkCovered"/> 认领。
+    /// 长度不符（上次死在预分配中途、或这份 .part 属于另一份内容）一律退回新建。
+    /// 没有独立的位图文件：**字节自己就是位图** —— 块哈希校验失败就重取，
+    /// 代价是续传时要把已有内容读一遍（本地顺序读，比重新走网络便宜得多）。
     ///
     /// **预分配**（<c>SetLength</c>）：NTFS 上不预分配就是逐次扩展，每写一块都可能触发
     /// 一次元数据更新与簇分配；预分配把这段成本挪到打开时一次做完，也让"磁盘写不下"
@@ -111,7 +116,11 @@ public sealed class PartWriter : IDisposable
     /// 而放开共享会让另一个进程能在提交一瞬间改它。见 <c>TransferExecutor</c> 里
     /// "必须在提交之前关句柄"那条实测结论。
     /// </summary>
-    public static ValueTask<PartWriter> OpenAsync(string tempPath, long expectedSize, CancellationToken ct)
+    public static ValueTask<PartWriter> OpenAsync(
+        string tempPath,
+        long expectedSize,
+        CancellationToken ct,
+        bool resume = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(tempPath);
         ArgumentOutOfRangeException.ThrowIfNegative(expectedSize);
@@ -123,10 +132,12 @@ public sealed class PartWriter : IDisposable
             throw new DirectoryNotFoundException($"临时目录不存在：{PathGuard.SanitizeForLog(directory ?? tempPath)}");
         }
 
+        var reuse = resume && HasLength(tempPath, expectedSize);
+
         // Asynchronous：让 RandomAccess.WriteAsync 真的是重叠 I/O，而不是"线程池上跑同步写"。
         var handle = File.OpenHandle(
             tempPath,
-            FileMode.Create,
+            reuse ? FileMode.Open : FileMode.Create,
             FileAccess.Write,
             FileShare.None,
             FileOptions.Asynchronous);
@@ -135,7 +146,10 @@ public sealed class PartWriter : IDisposable
 
         try
         {
-            RandomAccess.SetLength(handle, expectedSize);
+            if (!reuse)
+            {
+                RandomAccess.SetLength(handle, expectedSize);
+            }
         }
         catch
         {
@@ -147,11 +161,23 @@ public sealed class PartWriter : IDisposable
         // 空文件不需要写，但同样要耐久后 IsComplete 才能为 true。
         if (expectedSize == 0)
         {
-            RandomAccess.FlushToDisk(handle);
-            writer._flushed = true;
+            writer.FlushOnce();
         }
 
         return ValueTask.FromResult(writer);
+    }
+
+    /// <summary>现有临时文件是否正好是"这份内容的半成品"（长度一致才可能续传）。</summary>
+    private static bool HasLength(string path, long expectedSize)
+    {
+        try
+        {
+            return File.Exists(path) && new FileInfo(path).Length == expectedSize;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
     /// <summary>
@@ -175,14 +201,64 @@ public sealed class PartWriter : IDisposable
         AddCoverage(offset, offset + data.Length);
 
         // 收齐最后一块立刻 flush：完成 = 覆盖完整 + 数据已落盘，不只是"字节到齐"。
-        // FlushFileBuffers 没有异步形式，这一步会占住调用线程 —— 每文件一次，可以接受。
-        if (!_flushed && Covered == ExpectedSize)
+        if (Covered == ExpectedSize)
         {
-            var clock = System.Diagnostics.Stopwatch.StartNew();
-            RandomAccess.FlushToDisk(_handle);
-            FlushMs += clock.ElapsedMilliseconds;
-            _flushed = true;
+            FlushOnce();
         }
+    }
+
+    /// <summary>
+    /// 认领一段**已存在且校验通过**的字节（续传）。范围规则与 <see cref="WriteAtAsync"/> 一致，
+    /// 但一个字节都不写：数据是上次会话留在磁盘上的。
+    /// </summary>
+    public void MarkCovered(long offset, int length)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentOutOfRangeException.ThrowIfNegative(offset);
+        ArgumentOutOfRangeException.ThrowIfNegative(length);
+
+        if (length > ExpectedSize - offset)
+        {
+            throw new InvalidOperationException(
+                $"认领越界：offset={offset}, length={length}, expected={ExpectedSize}");
+        }
+
+        AddCoverage(offset, offset + length);
+    }
+
+    /// <summary>
+    /// 覆盖已满但还没 flush 时补一次落盘，返回"是否可以提交了"。
+    ///
+    /// 存在的理由：续传全命中（一块都不用取）时 <see cref="WriteAtAsync"/> 一次都不会被调用，
+    /// 而那一步才是"最后一块到货就 flush"的触发点。完成判定必须能被调用方显式问一次。
+    /// </summary>
+    public bool CompleteCoverage()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        if (Covered == ExpectedSize)
+        {
+            FlushOnce();
+        }
+
+        return IsComplete;
+    }
+
+    /// <summary>
+    /// <c>FlushFileBuffers</c> 只做一次：覆盖满的那一刻（写入路径）或显式询问时（续传全命中路径）。
+    /// FlushFileBuffers 没有异步形式，这一步会占住调用线程 —— 每文件一次，可以接受。
+    /// </summary>
+    private void FlushOnce()
+    {
+        if (_flushed)
+        {
+            return;
+        }
+
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        RandomAccess.FlushToDisk(_handle);
+        FlushMs += clock.ElapsedMilliseconds;
+        _flushed = true;
     }
 
     /// <summary>只关闭句柄，不删除临时文件 —— 删不删是调用方的决定（journal 可能声明可续传）。</summary>
@@ -242,6 +318,20 @@ public static class AtomicWriter
 {
     /// <summary>临时目录名；相对 folder 根，保证与目标同卷（I2-09）。</summary>
     public const string TempDirectoryName = ".fsync-tmp";
+
+    /// <summary>
+    /// 可续传临时文件的名字前缀（P0-3）。名字由**内容指纹**推导（路径 + 长度 + 块哈希），
+    /// 所以"同一份内容的下一次尝试"必然落到同一个文件上；内容一变名字就变，不会把两份内容混进一个 .part。
+    /// </summary>
+    public const string ResumePrefix = "r-";
+
+    /// <summary>
+    /// 续传文件的保留期。这类文件没有 journal 记录可对账，只能按年龄兜底。
+    /// ponytail: 上限是"最多留 7 天、最多一份内容大小的半截文件"；要精确回收就把在途传输记进
+    /// journal（一行一个 .part），再按记录清 —— 现在不做是因为 .part 已经是"内容指纹 + 块哈希自校验"，
+    /// 留着最多浪费一次被中断的字节，删错了却要整份重传。
+    /// </summary>
+    public static readonly TimeSpan ResumeRetention = TimeSpan.FromDays(7);
 
     /// <summary>
     /// 把写满的临时文件原子替换到目标路径。
@@ -332,6 +422,7 @@ public static class AtomicWriter
     /// <summary>
     /// 启动时清掉没有 journal 记录的 <c>.fsync-tmp/*.part</c>（不变量 3）。
     /// 文件名形如 <c>&lt;entryId&gt;.&lt;8hex&gt;.part</c>；解析不出 entryId 的一律可删。
+    /// <c>r-</c> 前缀的是续传半成品（P0-3）：没有 journal 记录可对账，按 <see cref="ResumeRetention"/> 保留。
     /// 删除失败（被占用）不抛：下次启动再清，不能因为一个残留文件卡住启动。
     /// 返回实际删除数。
     /// </summary>
@@ -349,9 +440,18 @@ public static class AtomicWriter
         var deleted = 0;
         foreach (var file in Directory.EnumerateFiles(tempDir, "*.part"))
         {
-            // 有 journal 记录 = 可续传，保留；其余都是断电/放弃留下的垃圾。
-            if (TryParseEntryId(Path.GetFileName(file), out var entryId) && liveEntryIds.Contains(entryId))
+            var name = Path.GetFileName(file);
+
+            if (name.StartsWith(ResumePrefix, StringComparison.Ordinal))
             {
+                if (DateTime.UtcNow - File.GetLastWriteTimeUtc(file) < ResumeRetention)
+                {
+                    continue;
+                }
+            }
+            else if (TryParseEntryId(name, out var entryId) && liveEntryIds.Contains(entryId))
+            {
+                // 有 journal 记录 = 可续传，保留；其余都是断电/放弃留下的垃圾。
                 continue;
             }
 
