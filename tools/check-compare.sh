@@ -53,8 +53,10 @@ fi
 WORK="$ROOT/out/compare"
 mkdir -p "$WORK" 2>/dev/null || true
 
-# 每次跑用全新子目录，不删旧文件（沙箱对批量删除有护栏，且旧文件留着无害）。
+# 每次跑用全新子目录；FAIL 保留现场，PASS 后由 lib.sh 回收本次目录（文件数很少，不触发批量删除护栏）。
 RUN="$WORK/run-$(date +%Y%m%d-%H%M%S)-$$"
+CLEAN_ON_PASS=1
+CLEAN_TARGET="$RUN"
 mkdir -p "$RUN" || exit 1
 
 json_num() { printf '%s' "$1" | grep -o "\"$2\":[0-9]*" | cut -d: -f2; }

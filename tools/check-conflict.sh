@@ -31,6 +31,8 @@ fi
 cd "$ROOT" || exit 1
 
 WORK="$ROOT/out/gate-conflict/run-$(date +%Y%m%d-%H%M%S)-$$"
+CLEAN_ON_PASS=1
+CLEAN_TARGET="$WORK"
 SRC="$WORK/a/tree"
 DST="$WORK/b/dst"
 mkdir -p "$SRC" "$WORK/a" "$WORK/b" "$DST" || {

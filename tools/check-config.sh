@@ -29,8 +29,10 @@ fi
 
 cd "$ROOT" || exit 1
 
-# 全新唯一目录：不删旧目录，也就不会撞上"批量删除"护栏。
+# 全新唯一目录；PASS 后只回收本次目录（单目录、文件数有限，不撞"批量删除"护栏）。
 WORK="$ROOT/out/gate-config/run-$(date +%Y%m%d-%H%M%S)-$$"
+CLEAN_ON_PASS=1
+CLEAN_TARGET="$WORK"
 TREE_A="$WORK/alpha"
 TREE_B="$WORK/beta"
 mkdir -p "$TREE_A/sub" "$TREE_B" || {

@@ -43,6 +43,8 @@ EXPECT_COMMITS=$(( (N + CHUNK - 1) / CHUNK ))
 BASE="$ROOT/out/gate-coldstart"
 TREE="$BASE/tree-$N"
 RUN="$BASE/run-$(date +%Y%m%d-%H%M%S)-$$"
+CLEAN_ON_PASS=1
+CLEAN_TARGET="$RUN"
 mkdir -p "$TREE" "$RUN" || {
   bad "建立工作目录" "$RUN"
   MIN_CHECKS=1

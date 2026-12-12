@@ -36,6 +36,8 @@ fi
 cd "$ROOT" || exit 1
 
 WORK="$ROOT/out/gate-share/run-$(date +%Y%m%d-%H%M%S)-$$"
+CLEAN_ON_PASS=1
+CLEAN_TARGET="$WORK"
 mkdir -p "$WORK/tree" "$WORK/a" "$WORK/b" "$WORK/c" || {
   bad "建立临时目录" "$WORK"
   MIN_CHECKS=1

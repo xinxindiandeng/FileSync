@@ -31,6 +31,8 @@ fi
 cd "$ROOT" || exit 1
 
 WORK="$ROOT/out/gate-delete/run-$(date +%Y%m%d-%H%M%S)-$$"
+CLEAN_ON_PASS=1
+CLEAN_TARGET="$WORK"
 SRC="$WORK/src"
 DST="$WORK/b/dst"
 mkdir -p "$SRC/sub" "$WORK/a" "$WORK/b" "$DST" || {

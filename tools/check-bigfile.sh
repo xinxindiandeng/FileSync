@@ -45,6 +45,8 @@ fi
 BYTES=$((MIB * 1024 * 1024))
 
 WORK="$ROOT/out/gate-bigfile/run-$(date +%Y%m%d-%H%M%S)-$$"
+CLEAN_ON_PASS=1
+CLEAN_TARGET="$WORK"
 SRC="$WORK/src"
 DST="$WORK/b/dst"
 mkdir -p "$SRC" "$WORK/a" "$WORK/b" "$DST" || {

@@ -33,6 +33,8 @@ fi
 cd "$ROOT" || exit 1
 
 WORK="$ROOT/out/gate-mode/run-$(date +%Y%m%d-%H%M%S)-$$"
+CLEAN_ON_PASS=1
+CLEAN_TARGET="$WORK"
 SRC="$WORK/src"
 DST="$WORK/b/dst"
 mkdir -p "$SRC" "$DST" "$WORK/a" "$WORK/b" || {

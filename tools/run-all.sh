@@ -141,5 +141,5 @@ for gate in $GATES; do
   fi
 done
 
-MIN_CHECKS="${MIN_CHECKS:-29}"
+MIN_CHECKS="${MIN_CHECKS:-30}"
 summary

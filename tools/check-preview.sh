@@ -47,6 +47,8 @@ if [ ! -f "$ROOT/$DLL_REL" ]; then
 fi
 
 WORK="$ROOT/out/preview"
+CLEAN_ON_PASS=1
+CLEAN_TARGET="$WORK"
 mkdir -p "$WORK" 2>/dev/null || true
 
 probe() {

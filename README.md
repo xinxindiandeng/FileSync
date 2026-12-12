@@ -61,6 +61,7 @@ dotnet run --project tests/FileSync.Storage.Tests
 dotnet run --project tests/FileSync.Transport.Tests
 dotnet run --project tests/FileSync.Engine.Tests
 dotnet run --project tests/FileSync.Integration.Tests
+dotnet run --project tests/FileSync.MultiInstance.Tests
 dotnet run --project tests/FileSync.FaultInjection
 dotnet run --project tests/FileSync.Ui.Core.SelfCheck
 dotnet run --project tests/FileSync.Ui.Render
@@ -74,6 +75,13 @@ dotnet src/FileSync.Host/bin/Debug/net11.0/FileSync.Host.dll --selftest
 ```bash
 bash tools/run-all.sh --fast   # 跳过 AOT 发布
 bash tools/run-all.sh          # 全量（含 AOT）
+```
+
+产物与构建缓存（`out/`、各项目 `bin/` 与 `obj/`）都是可再生的，可整体清理：
+
+```bash
+bash tools/clean.sh         # 只列体积，不删除
+bash tools/clean.sh --yes   # 删除；下次构建/门禁会重新生成
 ```
 
 ## AOT 发布
@@ -95,6 +103,8 @@ pwsh tools/publish.ps1
 | [开发编程规范](docs/开发编程规范.md) | 编码与评审规则 |
 | [门禁说明](docs/门禁说明.md) | 每道门禁的断言与诚实边界 |
 | [项目进度审计](docs/项目进度审计.md) | 逐轮改动、实测数据与遗留问题 |
+| [代码质量审计](docs/代码质量审计.md) | 分阶段质量审计与门禁演化 |
+| [架构评审意见](docs/架构评审意见.md) | 外部评审结论与取舍 |
 | [AOT 架构差异预研](docs/AOT架构差异预研.md) | AOT 约束下的取舍 |
 
 ## 许可

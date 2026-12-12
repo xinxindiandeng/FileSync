@@ -38,6 +38,8 @@ if [ ! -f "$ROOT/$DLL_REL" ]; then
 fi
 
 WORK="$ROOT/out/gate-crash/run-$(date +%Y%m%d-%H%M%S)-$$"
+CLEAN_ON_PASS=1
+CLEAN_TARGET="$WORK"
 mkdir -p "$WORK" || {
   bad "建立工作目录" "$WORK"
   MIN_CHECKS=1

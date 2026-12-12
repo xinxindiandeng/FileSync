@@ -31,8 +31,10 @@ if [ ! -f "$ROOT/$DLL_REL" ]; then
   summary
 fi
 
-# 每次跑用全新的唯一目录：不删除任何东西，也就不会撞上"批量删除"护栏。
+# 每次跑用全新的唯一目录；PASS 后只回收本次目录（单目录、文件数有限，不撞"批量删除"护栏）。
 WORK="$ROOT/out/gate-index/run-$(date +%Y%m%d-%H%M%S)-$$"
+CLEAN_ON_PASS=1
+CLEAN_TARGET="$WORK"
 TREE="$WORK/tree"
 mkdir -p "$TREE/sub" "$TREE/empty" || {
   bad "建立临时目录" "$WORK"

@@ -35,6 +35,8 @@ fi
 cd "$ROOT" || exit 1
 
 WORK="$ROOT/out/gate-transfer/run-$(date +%Y%m%d-%H%M%S)-$$"
+CLEAN_ON_PASS=1
+CLEAN_TARGET="$WORK"
 SRC="$WORK/src"
 DST="$WORK/b/dst"
 mkdir -p "$SRC/sub" "$SRC/empty" "$WORK/a" "$WORK/b" "$DST" || {

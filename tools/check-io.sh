@@ -36,6 +36,8 @@ if ! command -v pwsh >/dev/null 2>&1; then
 fi
 
 WORK="$ROOT/out/gate-io/run-$(date +%Y%m%d-%H%M%S)-$$"
+CLEAN_ON_PASS=1
+CLEAN_TARGET="$WORK"
 A="$WORK/tree-a"
 B="$WORK/tree-b"
 DST="$WORK/dst"

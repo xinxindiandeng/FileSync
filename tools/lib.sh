@@ -38,10 +38,16 @@ bad() {
 
 # 结论行必须纯 ASCII：跨进程/跨代码页时中文会被毁，grep 就失配。
 # MIN_CHECKS 是"探针跑过了"的下限，防止脚本骨架被改坏后 0 检查也能通过。
+#
+# 工作区回收：门禁脚本用 CLEAN_ON_PASS=1 + CLEAN_TARGET=<目录> 显式开启。
+# 只在 PASS 时删除，FAIL 保留现场供排查。默认不动任何目录。
 summary() {
   printf 'checks=%d failed=%d\n' "$CHECKS" "$FAILED"
   local min="${MIN_CHECKS:-1}"
   if [ "$FAILED" -eq 0 ] && [ "$CHECKS" -ge "$min" ]; then
+    if [ "${CLEAN_ON_PASS:-0}" = "1" ] && [ -n "${CLEAN_TARGET:-}" ]; then
+      rm -rf "$CLEAN_TARGET"
+    fi
     printf 'RESULT=PASS\n'
     exit 0
   fi
