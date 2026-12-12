@@ -1306,7 +1306,8 @@ public sealed class DaemonData : IAsyncDisposable
         while (!ct.IsCancellationRequested)
         {
             var items = await scheduler.ClaimScansAsync(4, ct).ConfigureAwait(false);
-            if (items.Count == 0)
+            var pulls = await scheduler.ClaimPullsAsync(2, ct).ConfigureAwait(false);
+            if (items.Count == 0 && pulls.Count == 0)
             {
                 // 空闲这一秒顺手回收超龄/空闲的远端会话：它们只该在用户连续浏览时活着。
                 await SweepRemoteSessionsAsync().ConfigureAwait(false);
@@ -1322,6 +1323,16 @@ public sealed class DaemonData : IAsyncDisposable
                 }
 
                 await ExecuteScanAsync(scheduler, item, ct).ConfigureAwait(false);
+            }
+
+            foreach (var pull in pulls)
+            {
+                if (ct.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                await ExecutePullAsync(scheduler, pull, ct).ConfigureAwait(false);
             }
         }
 
@@ -1381,6 +1392,9 @@ public sealed class DaemonData : IAsyncDisposable
                 "info",
                 Label(folder),
                 changed > 0 ? $"自动扫描完成，更新 {changed} 个条目" : "自动扫描完成，无变化");
+
+            // P0-2：扫描完顺手排一次网络同步。用 journal 去重，扫描频繁也不会叠出两条连接。
+            await MaybeSchedulePullAsync(scheduler, folder).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -1401,6 +1415,155 @@ public sealed class DaemonData : IAsyncDisposable
         {
             EndScan(folder.Id);
         }
+    }
+
+    /// <summary>
+    /// P0-2：把"从已配对对端拉取"排进 journal。没有可拨号的对端、文件夹不收、或已暂停时直接不排；
+    /// 用户之后配置了对端，下一次扫描完成还会再调到这里，不需要重启。
+    /// </summary>
+    private async ValueTask MaybeSchedulePullAsync(JournalScheduler scheduler, FolderSection folder)
+    {
+        if (folder.Paused)
+        {
+            return;
+        }
+
+        if (!FolderModes.TryParse(folder.Mode, out var mode) || !mode.AllowsReceive())
+        {
+            return;
+        }
+
+        var dialable = _config.Peers.Any(p =>
+            !string.IsNullOrWhiteSpace(p.Address) && !string.IsNullOrWhiteSpace(p.DeviceId));
+        if (!dialable)
+        {
+            return;
+        }
+
+        if (await scheduler.SchedulePullAsync(folder.Id, CancellationToken.None).ConfigureAwait(false))
+        {
+            _workSignal.Release();
+        }
+    }
+
+    /// <summary>
+    /// 执行一轮自动同步：对该文件夹的每个可拨号对端跑一次 <c>--pull</c> 的同一套实现
+    /// （<see cref="PeerCommand.PullAsync"/>），按对端汇总失败。
+    ///
+    /// 复用 CLI 通路而不是在守护进程里再写一份拉取逻辑：两个入口共用语义（删除保护、冲突、限速），
+    /// 不会出现"命令行能拉、后台拉不了"的分叉。代价是每轮重新拨号、重新取索引 —— 对局域网可接受。
+    /// </summary>
+    private async ValueTask ExecutePullAsync(JournalScheduler scheduler, JournalItem item, CancellationToken ct)
+    {
+        var folder = _config.Folders.FirstOrDefault(f => f.Id == item.FolderId);
+        var modeOk = folder is not null
+            && FolderModes.TryParse(folder.Mode, out var mode)
+            && mode.AllowsReceive();
+        var peers = _config.Peers
+            .Where(p => !string.IsNullOrWhiteSpace(p.Address) && !string.IsNullOrWhiteSpace(p.DeviceId))
+            .ToArray();
+
+        if (folder is null || folder.Paused || !modeOk || peers.Length == 0 || !Directory.Exists(folder.Path))
+        {
+            // 条件不满足就结算掉：等条件恢复（扫描完成 / 用户取消暂停）时会重新入队，避免这里空转。
+            await scheduler.SettleAsync(
+                item,
+                JournalState.Done,
+                folder is null ? "文件夹已移除" : folder.Paused ? "已暂停" : "无可同步对端或不接收",
+                retryAfter: null,
+                CancellationToken.None).ConfigureAwait(false);
+            return;
+        }
+
+        var failures = new List<string>();
+        foreach (var peer in peers)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            var (host, port) = SplitPeerAddress(peer.Address);
+            var request = new PeerPullRequest(
+                host,
+                port,
+                peer.DeviceId,
+                folder.Path,
+                folder.Id,
+                folder.Label,
+                _dbPath,
+                _configPath,
+                _config.Limits.DownKbps,
+                Json: false,
+                AllowDeletes: false);
+
+            // 一轮 8 行过程日志会刷满守护进程 stdout；面向用户的结果统一走活动事件。
+            var quiet = ConsoleOut.Quiet;
+            ConsoleOut.Quiet = true;
+            int code;
+            try
+            {
+                code = await PeerCommand.PullAsync(request, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                // 网络/证书/数据库都可能在这里抛：一条对端失败不该带走整个守护进程。
+                failures.Add($"{peer.Name}: {ex.GetType().Name}: {ex.Message}");
+                continue;
+            }
+            finally
+            {
+                ConsoleOut.Quiet = quiet;
+            }
+
+            if (code != 0)
+            {
+                failures.Add($"{peer.Name}: exit {code}");
+            }
+        }
+
+        if (failures.Count == 0)
+        {
+            await scheduler.SettleAsync(
+                item,
+                JournalState.Done,
+                error: null,
+                retryAfter: null,
+                CancellationToken.None).ConfigureAwait(false);
+            AddEvent("info", Label(folder), $"自动同步完成（{peers.Length} 个对端）");
+            return;
+        }
+
+        // 退避沿用扫描那套（1 s 起，指数增长，±20%），事件里直接写"多少秒后重试"。
+        var delay = JournalScheduler.NextDelay(item.Attempts, TimeProvider.System);
+        var detail = string.Join("；", failures);
+        await scheduler.SettleAsync(
+            item,
+            JournalState.Failed,
+            detail,
+            delay,
+            CancellationToken.None).ConfigureAwait(false);
+        AddEvent(
+            "warn",
+            Label(folder),
+            $"自动同步失败（第 {item.Attempts + 1} 次），{(int)Math.Round(delay.TotalSeconds)} 秒后重试：{detail}",
+            "FS-1002");
+    }
+
+    /// <summary>对端地址允许 <c>host</c> 或 <c>host:port</c>；端口缺省 22000（与 <c>--pull</c> 默认一致）。</summary>
+    private static (string Host, int Port) SplitPeerAddress(string address)
+    {
+        var text = address.Trim();
+        var colon = text.LastIndexOf(':');
+        if (colon > 0
+            && int.TryParse(text[(colon + 1)..], out var port)
+            && port is > 0 and <= 65535)
+        {
+            return (text[..colon], port);
+        }
+
+        return (text, 22000);
     }
 
     private void StartWatch(FolderSection folder, CancellationToken token)

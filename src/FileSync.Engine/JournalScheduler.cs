@@ -10,9 +10,12 @@ namespace FileSync.Engine;
 /// 与 <see cref="FolderReconciler"/> 的分工：后者是"单文件夹空转观察"的早期骨架，
 /// 本类开始真正消费 journal。两者暂时并存，等网络执行器接入后由前者接管。
 ///
-/// **去重 + 脏标记**：同一文件夹在"已安排但未结算"期间只保留一条 Scan 项。
+/// **去重 + 脏标记**：同一文件夹的同一动作在"已安排但未结算"期间只保留一条。
 /// 这还不够 —— 扫描进行中到达的新变更如果直接丢弃，会在两次扫描之间留下永久空洞。
 /// 所以重复安排时记一个脏标记，结算 Done 后自动补一条；这是本类唯一的隐蔽状态。
+///
+/// P0-2：去重键从"文件夹"扩成 <c>(文件夹, 动作)</c>，让 <c>Pull</c>（网络同步）与 <c>Scan</c>
+/// 互不挤占 —— 否则一次扫描在跑时到达的同步请求会被当成"重复扫描"丢掉。
 /// </summary>
 public sealed class JournalScheduler
 {
@@ -22,8 +25,8 @@ public sealed class JournalScheduler
     private readonly JournalStore _journal;
     private readonly TimeProvider _clock;
     private readonly object _gate = new();
-    private readonly HashSet<string> _queued = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _dirty = new(StringComparer.Ordinal);
+    private readonly HashSet<(string FolderId, JournalAction Action)> _queued = new();
+    private readonly HashSet<(string FolderId, JournalAction Action)> _dirty = new();
 
     public JournalScheduler(JournalStore journal, TimeProvider? clock = null)
     {
@@ -36,15 +39,26 @@ public sealed class JournalScheduler
     /// 安排一次全量核对。返回 <c>true</c> 表示新入队；<c>false</c> 表示已有未结算的一项
     /// （此时记脏，保证这轮扫描结束后还会再看一次）。
     /// </summary>
-    public async ValueTask<bool> ScheduleScanAsync(string folderId, CancellationToken ct)
+    public ValueTask<bool> ScheduleScanAsync(string folderId, CancellationToken ct) =>
+        ScheduleAsync(folderId, JournalAction.Scan, ct);
+
+    /// <summary>
+    /// 安排一次网络同步（从已配对的对端拉取）。去重与脏标记语义同扫描：
+    /// 一轮同步在跑时又来了新变更，记脏，结束后补一轮，而不是并发拨两条连接。
+    /// </summary>
+    public ValueTask<bool> SchedulePullAsync(string folderId, CancellationToken ct) =>
+        ScheduleAsync(folderId, JournalAction.Pull, ct);
+
+    private async ValueTask<bool> ScheduleAsync(string folderId, JournalAction action, CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(folderId);
 
+        var key = (folderId, action);
         lock (_gate)
         {
-            if (!_queued.Add(folderId))
+            if (!_queued.Add(key))
             {
-                _dirty.Add(folderId);
+                _dirty.Add(key);
                 return false;
             }
         }
@@ -56,7 +70,7 @@ public sealed class JournalScheduler
                     Id: 0,
                     FolderId: folderId,
                     EntryId: null,
-                    Action: JournalAction.Scan,
+                    Action: action,
                     State: JournalState.Pending,
                     Attempts: 0,
                     NotBeforeUtc: _clock.GetUtcNow().ToUnixTimeMilliseconds(),
@@ -69,7 +83,7 @@ public sealed class JournalScheduler
             // 入队失败不能留下"已安排"的假状态，否则这个文件夹永远不会再被安排。
             lock (_gate)
             {
-                _queued.Remove(folderId);
+                _queued.Remove(key);
             }
 
             throw;
@@ -79,9 +93,13 @@ public sealed class JournalScheduler
     /// <summary>启动恢复：崩溃遗留的 Inflight 退回 Pending，attempts+1。</summary>
     public ValueTask<int> RecoverAsync(CancellationToken ct) => _journal.RecoverAsync(ct);
 
-    /// <summary>只领取 Scan 项：其他动作（Push/Pull/Delete）还没有执行器，领了不结算就是制造悬挂。</summary>
+    /// <summary>只领取 Scan 项：其他动作（Push/Delete）还没有执行器，领了不结算就是制造悬挂。</summary>
     public ValueTask<IReadOnlyList<JournalItem>> ClaimScansAsync(int max, CancellationToken ct) =>
         _journal.ClaimAsync(max, JournalAction.Scan, ct);
+
+    /// <summary>领取网络同步项（P0-2）：执行器是守护进程里的 <c>PeerCommand.PullAsync</c>。</summary>
+    public ValueTask<IReadOnlyList<JournalItem>> ClaimPullsAsync(int max, CancellationToken ct) =>
+        _journal.ClaimAsync(max, JournalAction.Pull, ct);
 
     /// <summary>
     /// 结算并维护去重状态。Done/Failed（终态）释放文件夹；Pending 保持占用，
@@ -104,15 +122,16 @@ public sealed class JournalScheduler
         }
 
         bool reschedule;
+        var key = (item.FolderId, item.Action);
         lock (_gate)
         {
-            _queued.Remove(item.FolderId);
-            reschedule = _dirty.Remove(item.FolderId);
+            _queued.Remove(key);
+            reschedule = _dirty.Remove(key);
         }
 
         if (reschedule)
         {
-            await ScheduleScanAsync(item.FolderId, ct).ConfigureAwait(false);
+            await ScheduleAsync(item.FolderId, item.Action, ct).ConfigureAwait(false);
         }
     }
 

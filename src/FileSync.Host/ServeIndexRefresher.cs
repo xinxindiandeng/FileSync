@@ -1,3 +1,4 @@
+using FileSync.Core;
 using FileSync.Engine;
 using FileSync.Scanner;
 using FileSync.Storage;
@@ -23,19 +24,30 @@ internal sealed class ServeIndexRefresher : IDisposable
     private readonly IndexStore _store;
     private readonly FolderRow _folder;
     private readonly ulong _deviceId;
+    private readonly string _dbPath;
+    private readonly string? _configPath;
     private readonly CancellationTokenSource _cts = new();
     private readonly SemaphoreSlim _wake = new(0, 1);
     private readonly FswWatcher _watcher = new();
+    private readonly HashSet<string> _pendingDeletes = new(StringComparer.Ordinal);
     private readonly Task _loop;
     private IDisposable? _subscription;
     private IndexSnapshot _current;
     private bool _disposed;
 
-    public ServeIndexRefresher(IndexStore store, FolderRow folder, ulong deviceId, IndexSnapshot initial)
+    public ServeIndexRefresher(
+        IndexStore store,
+        FolderRow folder,
+        ulong deviceId,
+        string dbPath,
+        string? configPath,
+        IndexSnapshot initial)
     {
         _store = store;
         _folder = folder;
         _deviceId = deviceId;
+        _dbPath = dbPath;
+        _configPath = configPath;
         _current = initial;
         _loop = Task.Run(() => RunAsync(_cts.Token));
     }
@@ -48,12 +60,35 @@ internal sealed class ServeIndexRefresher : IDisposable
     {
         try
         {
-            _subscription = _watcher.Start(_folder.LocalPath, _ => Signal(), _ => Signal());
+            _subscription = _watcher.Start(_folder.LocalPath, OnEvent, _ => Signal());
         }
         catch (Exception ex) when (ex is DirectoryNotFoundException or IOException or ArgumentException)
         {
             ConsoleOut.Error($"索引自动刷新未启用（监视 {_folder.LocalPath} 失败）：{ex.Message}");
         }
+    }
+
+    /// <summary>
+    /// FSW 事件只做两件事：删除类事件记下相对路径（扫描**不会**推墓碑，见 ScanIngestor「只做 upsert」），
+    /// 其余触发一轮扫描。
+    /// <c>ponytail:</c> 删除的可靠性来自 FSW 事件；缓冲区溢出时丢的删除会一直留在索引里，
+    /// 直到手动 <c>--delete</c>。USN 增量上线后由它兜底。
+    /// </summary>
+    private void OnEvent(ChangeEvent change)
+    {
+        if (change.Kind is ChangeKind.Deleted or ChangeKind.Renamed)
+        {
+            var dead = change.Kind == ChangeKind.Renamed ? change.OldName : change.Name;
+            if (!string.IsNullOrEmpty(dead))
+            {
+                lock (_pendingDeletes)
+                {
+                    _pendingDeletes.Add(dead);
+                }
+            }
+        }
+
+        Signal();
     }
 
     private void Signal()
@@ -92,6 +127,27 @@ internal sealed class ServeIndexRefresher : IDisposable
                     .ScanAsync(_folder.LocalPath, ingestor, ct)
                     .ConfigureAwait(false);
                 await writer.FlushAsync(ct).ConfigureAwait(false);
+
+                // 扫描只 upsert；删除意图来自 FSW 事件，逐条写墓碑（目录走整棵子树）。
+                // 复用 --delete 的同一套判定（receiveOnly / authority / 幂等），不另写一份规则。
+                string[] dead;
+                lock (_pendingDeletes)
+                {
+                    dead = [.. _pendingDeletes];
+                    _pendingDeletes.Clear();
+                }
+
+                foreach (var relative in dead)
+                {
+                    var code = await PeerCommand.DeleteAsync(
+                            new PeerDeleteRequest(relative, _folder.Id, _folder.LocalPath, _dbPath, _configPath, false), ct)
+                        .ConfigureAwait(false);
+                    // 3 = 索引里没有这条（创建后又被删掉、还没扫到）：不算错误。
+                    if (code is not 0 and not 3)
+                    {
+                        ConsoleOut.Error($"删除未落库：{PathGuard.SanitizeForLog(relative)}（exit {code}）");
+                    }
+                }
 
                 // 带墓碑：删除也要靠它传给对端。
                 var next = await IndexSnapshot.BuildAsync(

@@ -6,7 +6,7 @@ src/FileSync.Engine/JournalScheduler.cs	1
 src/FileSync.Engine/TransferExecutor.cs	8
 src/FileSync.Host/ConfigLoader.cs	5
 src/FileSync.Host/CrashGuard.cs	7
-src/FileSync.Host/DaemonData.cs	15
+src/FileSync.Host/DaemonData.cs	17
 src/FileSync.Host/DiagnosticsBundle.cs	7
 src/FileSync.Host/FailureCommands.cs	2
 src/FileSync.Host/FileLogSink.cs	3

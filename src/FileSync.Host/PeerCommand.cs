@@ -256,7 +256,7 @@ internal static class PeerCommand
 
             // 索引不再"启动时算一次、此后再也不变"：FSW → 去抖 → 重扫，连接永远读最新快照。
             // 用 identity.Short 作为扫描写入的 device 列（与 --scan 的口径一致）。
-            using var refresher = new ServeIndexRefresher(store, folder, identity.Id.Short, snapshot);
+            using var refresher = new ServeIndexRefresher(store, folder, identity.Id.Short, db, request.ConfigPath, snapshot);
             refresher.Start();
 
             ConsoleOut.Line($"peer-id: {identity.DisplayId}");
