@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    自动同步自检（P0-1）：serve 侧索引自刷新 + 常驻拉取（pull 的 watch 模式）。
+    与其他自检一样不引测试框架：`dotnet run` 即可，退出码非 0 即失败。
+    只引用 Host（保证产物已构建）；两个平台进程都靠 `dotnet FileSync.Host.dll` 启动，三平台同码。
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>FileSync.AutoSync.Tests</RootNamespace>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\FileSync.Host\FileSync.Host.csproj" />
+  </ItemGroup>
+</Project>

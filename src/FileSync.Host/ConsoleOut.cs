@@ -17,10 +17,32 @@ namespace FileSync.Host;
 /// </summary>
 internal static class ConsoleOut
 {
-    /// <summary>stdout 一行。<c>--json</c> 与面向用户的正常结果都走它。</summary>
-    public static void Line(string message) => Console.WriteLine(message);
+    /// <summary>
+    /// 常驻命令（<c>--pull --watch</c>）用：压掉每轮重复的面向用户行。
+    /// 只影响 <see cref="Line(string)"/>；错误仍走 stderr —— 常驻进程出错时更需要看到原因。
+    /// 进程级开关，只有常驻命令会置位。
+    /// </summary>
+    public static bool Quiet { get; set; }
 
-    public static void Line() => Console.WriteLine();
+    /// <summary>stdout 一行。<c>--json</c> 与面向用户的正常结果都走它。</summary>
+    public static void Line(string message)
+    {
+        if (!Quiet)
+        {
+            Console.WriteLine(message);
+        }
+    }
+
+    public static void Line()
+    {
+        if (!Quiet)
+        {
+            Console.WriteLine();
+        }
+    }
+
+    /// <summary>常驻命令的状态行：不受 <see cref="Quiet"/> 影响（每轮都刷会淹没终端，只在状态变化时用）。</summary>
+    public static void Note(string message) => Console.WriteLine(message);
 
     /// <summary>stderr 一行。诊断、警告、错误都走它 —— stdout 留给可解析的输出。</summary>
     public static void Error(string message) => Console.Error.WriteLine(message);

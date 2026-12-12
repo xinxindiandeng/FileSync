@@ -244,6 +244,7 @@ try
 
         var portText = ArgValue(args, "--port");
         var limitText = ArgValue(args, "--limit-kbps");
+        var intervalText = ArgValue(args, "--interval");
         return await PeerCommand.PullAsync(
             new PeerPullRequest(
                 pullHost,
@@ -256,7 +257,9 @@ try
                 configPath,
                 int.TryParse(limitText, out var limit) ? limit : 0,
                 json,
-                args.Contains("--allow-deletes")),
+                args.Contains("--allow-deletes"),
+                args.Contains("--watch"),
+                int.TryParse(intervalText, out var interval) ? interval : 2),
             CancellationToken.None);
     }
 
@@ -324,7 +327,7 @@ try
         ConsoleOut.Line("      FileSync.Host --serve [--folder <id>|--path <目录>] [--port <端口>] [--bind <地址>] [--id-file <路径>] [--once]");
         ConsoleOut.Line("                          [--allow-unpaired]（临时发布：允许未配对设备读取）");
         ConsoleOut.Line("                          [--allow-public]（--bind 非回环 + 允许未配对时必须显式加）");
-        ConsoleOut.Line("      FileSync.Host --pull <主机> --peer-id <Base32> --into <目录> [--port] [--folder <id>] [--limit-kbps N] [--allow-deletes] [--json]");
+        ConsoleOut.Line("      FileSync.Host --pull <主机> --peer-id <Base32> --into <目录> [--port] [--folder <id>] [--limit-kbps N] [--allow-deletes] [--watch] [--interval 秒] [--json]");
         ConsoleOut.Line("      FileSync.Host --delete <相对路径> [--folder <id>|--path <目录>] [--db] [--config] [--json]");
         ConsoleOut.Line("      FileSync.Host --resolve-conflict <id> --choice local|remote|both [--db] [--config] [--json]");
         ConsoleOut.Line("      FileSync.Host --diagnostics [--out <文件>] [--db] [--config] [--json]");

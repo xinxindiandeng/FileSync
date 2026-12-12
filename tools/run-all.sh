@@ -59,6 +59,7 @@ Core|tests/FileSync.Core.Tests/bin/Debug/net11.0/FileSync.Core.Tests.dll|245
 Engine|tests/FileSync.Engine.Tests/bin/Debug/net11.0/FileSync.Engine.Tests.dll|185
 Integration|tests/FileSync.Integration.Tests/bin/Debug/net11.0/FileSync.Integration.Tests.dll|36
 MultiInstance|tests/FileSync.MultiInstance.Tests/bin/Debug/net11.0/FileSync.MultiInstance.Tests.dll|30
+AutoSync|tests/FileSync.AutoSync.Tests/bin/Debug/net11.0/FileSync.AutoSync.Tests.dll|9
 FaultInjection|tests/FileSync.FaultInjection/bin/Debug/net11.0/FileSync.FaultInjection.dll|13
 Protocol|tests/FileSync.Protocol.Tests/bin/Debug/net11.0/FileSync.Protocol.Tests.dll|64
 Scanner|tests/FileSync.Scanner.Tests/bin/Debug/net11.0/FileSync.Scanner.Tests.dll|60

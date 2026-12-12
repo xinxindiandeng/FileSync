@@ -6,6 +6,7 @@ using FileSync.Core.Diagnostics;
 using FileSync.Engine;
 using FileSync.Protocol;
 using FileSync.Protocol.Wire;
+using FileSync.Scanner;
 using FileSync.Storage;
 using FileSync.Transport;
 using Google.Protobuf;
@@ -253,6 +254,11 @@ internal static class PeerCommand
 
             using var connector = new PeerConnector(identity, capabilities, listen, deviceName: config.Device.Name);
 
+            // 索引不再"启动时算一次、此后再也不变"：FSW → 去抖 → 重扫，连接永远读最新快照。
+            // 用 identity.Short 作为扫描写入的 device 列（与 --scan 的口径一致）。
+            using var refresher = new ServeIndexRefresher(store, folder, identity.Id.Short, snapshot);
+            refresher.Start();
+
             ConsoleOut.Line($"peer-id: {identity.DisplayId}");
             ConsoleOut.Line($"endpoint: {connector.ListenEndPoint}");
             if (!string.IsNullOrWhiteSpace(request.IdFile))
@@ -390,8 +396,9 @@ internal static class PeerCommand
                     // 对端据此在界面上标"只读"，而不是靠猜 —— 协议里没有这个帧时它只是不发而已。
                     await AdvertiseShareAsync(connection, folder, decision, identity, ct).ConfigureAwait(false);
 
-                    var sent = await SendIndexAsync(connection, snapshot, ct).ConfigureAwait(false);
-                    ConsoleOut.Line($"索引已发送：{sent} 批 / {snapshot.Files.Count + snapshot.Directories.Count} 条");
+                    var sent = await SendIndexAsync(connection, refresher.Current, ct).ConfigureAwait(false);
+                    ConsoleOut.Line(
+                        $"索引已发送：{sent} 批 / {refresher.Current.Files.Count + refresher.Current.Directories.Count} 条");
 
                     var served = 0;
                     var failed = 0;
@@ -429,7 +436,7 @@ internal static class PeerCommand
                                         break;
                                     }
 
-                                    var reply = await HandleBlockAsync(snapshot, payload, ct).ConfigureAwait(false);
+                                    var reply = await HandleBlockAsync(refresher.Current, payload, ct).ConfigureAwait(false);
                                     if (reply.Header.Status == BlockFrameStatus.Ok)
                                     {
                                         served++;
@@ -498,7 +505,111 @@ internal static class PeerCommand
         }
     }
 
+    /// <summary>
+    /// <c>--pull</c> 入口。带 <c>--watch</c> 时变常驻拉取：一轮结束等 interval 再拉下一轮。
+    ///
+    /// 注意本协议是"拉"模型，服务端不推送变更，所以**远端改动只能靠轮询发现**；
+    /// 目标目录的 FSW 只用于提前唤醒（本地手工放入的文件尽快进入下一轮对账）。
+    /// <c>ponytail:</c> 每轮重连 + 重新拉索引，代价是一次 TLS 握手 + 一份索引；先用正确性换简单，
+    /// 需要省流量时再升级成"长连接 + 索引指纹比对"。
+    /// </summary>
     public static async Task<int> PullAsync(PeerPullRequest request, CancellationToken ct)
+    {
+        if (!request.Watch)
+        {
+            return await PullOnceAsync(request, ct).ConfigureAwait(false);
+        }
+
+        var target = Path.GetFullPath(request.Into);
+        Directory.CreateDirectory(target);
+
+        var interval = TimeSpan.FromSeconds(Math.Max(1, request.IntervalSeconds));
+        using var wake = new SemaphoreSlim(0, 1);
+        using var watcher = new FswWatcher();
+        IDisposable? subscription = null;
+        try
+        {
+            subscription = watcher.Start(
+                target,
+                _ =>
+                {
+                    if (wake.CurrentCount == 0)
+                    {
+                        wake.Release();
+                    }
+                },
+                _ =>
+                {
+                    if (wake.CurrentCount == 0)
+                    {
+                        wake.Release();
+                    }
+                });
+        }
+        catch (Exception ex) when (ex is DirectoryNotFoundException or IOException or ArgumentException)
+        {
+            ConsoleOut.Error($"目标目录监视未启用（仍是轮询模式）：{ex.Message}");
+        }
+
+        // 每轮的"拨号/索引/传输"是过程日志，常驻模式下会淹没终端；错误仍会打印。
+        ConsoleOut.Quiet = true;
+        ConsoleOut.Note(
+            $"[watch] 常驻拉取 {target} ← {request.Host}:{request.Port}，间隔 {interval.TotalSeconds:F0} s，Ctrl+C 结束");
+
+        var lastOk = true;
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                int code;
+                try
+                {
+                    code = await PullOnceAsync(request, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+
+                // 拉取期间本机写入会产生一批 FSW 事件（正是我们自己写的），先清掉再等；
+                // 否则这批事件会让下一轮立刻开跑，变成自触发空转。
+                while (wake.Wait(0))
+                {
+                }
+
+                if (code == 0 && !lastOk)
+                {
+                    ConsoleOut.Note($"[watch] {DateTimeOffset.Now:HH:mm:ss} 已恢复同步");
+                }
+                else if (code != 0 && lastOk)
+                {
+                    ConsoleOut.Note($"[watch] 同步暂不可用（exit {code}），转入重试");
+                }
+
+                lastOk = code == 0;
+
+                // 失败退避长一些：对端离线时没必要每 2 s 撞一次，错误行也会刷屏。
+                var wait = code == 0 ? interval : TimeSpan.FromSeconds(Math.Max(10, interval.TotalSeconds * 5));
+                try
+                {
+                    await wake.WaitAsync(wait, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+            }
+        }
+        finally
+        {
+            ConsoleOut.Quiet = false;
+            subscription?.Dispose();
+        }
+
+        return 0;
+    }
+
+    private static async Task<int> PullOnceAsync(PeerPullRequest request, CancellationToken ct)
     {
         var target = Path.GetFullPath(request.Into);
 
@@ -1916,7 +2027,9 @@ internal sealed record PeerPullRequest(
     string? ConfigPath,
     int LimitKbps,
     bool Json,
-    bool AllowDeletes = false);
+    bool AllowDeletes = false,
+    bool Watch = false,
+    int IntervalSeconds = 2);
 
 /// <summary>`--delete` 的参数：把"用户确认这个路径已删除"变成一条墓碑。</summary>
 internal sealed record PeerDeleteRequest(

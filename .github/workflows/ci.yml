@@ -49,6 +49,10 @@ jobs:
       - name: Multi-instance tests
         run: dotnet run --project tests/FileSync.MultiInstance.Tests -c Debug
 
+      # 自动同步：serve 侧 FSW 自刷新 + 常驻 --pull --watch（新增/修改/删除自动收敛）。
+      - name: Auto-sync tests
+        run: dotnet run --project tests/FileSync.AutoSync.Tests -c Debug
+
   windows-full:
     name: windows · full
     runs-on: windows-latest
@@ -79,6 +83,9 @@ jobs:
 
       - name: Integration tests
         run: dotnet tests/FileSync.Integration.Tests/bin/Debug/net11.0/FileSync.Integration.Tests.dll
+
+      - name: Auto-sync tests
+        run: dotnet tests/FileSync.AutoSync.Tests/bin/Debug/net11.0/FileSync.AutoSync.Tests.dll
 
       - name: Ui.Core self-check
         run: dotnet tests/FileSync.Ui.Core.SelfCheck/bin/Debug/net11.0/FileSync.Ui.Core.SelfCheck.dll

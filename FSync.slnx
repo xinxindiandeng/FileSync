@@ -13,6 +13,7 @@
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/FileSync.Aot.Guards/FileSync.Aot.Guards.csproj" />
+    <Project Path="tests/FileSync.AutoSync.Tests/FileSync.AutoSync.Tests.csproj" />
     <Project Path="tests/FileSync.Core.Tests/FileSync.Core.Tests.csproj" />
     <Project Path="tests/FileSync.Engine.Tests/FileSync.Engine.Tests.csproj" />
     <Project Path="tests/FileSync.FaultInjection/FileSync.FaultInjection.csproj" />

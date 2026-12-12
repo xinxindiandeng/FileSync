@@ -62,6 +62,7 @@ dotnet run --project tests/FileSync.Transport.Tests
 dotnet run --project tests/FileSync.Engine.Tests
 dotnet run --project tests/FileSync.Integration.Tests
 dotnet run --project tests/FileSync.MultiInstance.Tests
+dotnet run --project tests/FileSync.AutoSync.Tests
 dotnet run --project tests/FileSync.FaultInjection
 dotnet run --project tests/FileSync.Ui.Core.SelfCheck
 dotnet run --project tests/FileSync.Ui.Render
