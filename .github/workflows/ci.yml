@@ -6,11 +6,11 @@ name: CI
 # （见 README「许可/平台」与审计 §56/§57）。
 on:
   push:
-    branches: [ master, ci ]
+    branches: [ main, ci ]
     # 纯文档改动不占 runner：macOS 机器排队常要 10 分钟以上，改 README 不值得占用。
     paths-ignore: [ '**/*.md', 'docs/**' ]
   pull_request:
-    branches: [ master, ci ]
+    branches: [ main, ci ]
     paths-ignore: [ '**/*.md', 'docs/**' ]
   workflow_dispatch:
 
