@@ -414,15 +414,40 @@ try
         !await scheduler.ScheduleScanAsync("sched", default));
 
     // ── P0-2：网络同步任务（Pull）有独立去重键；对端离线 3 次仍按退避重试，恢复后收敛 ──
-    Check("P0-2：安排一次网络同步", await scheduler.SchedulePullAsync("offline", default));
-    Check("P0-2：同步未结算期间重复安排 → 不叠加", !await scheduler.SchedulePullAsync("offline", default));
-    Check("P0-2：扫描与同步的去重键互不挤占", await scheduler.ScheduleScanAsync("offline", default));
+    // 用独立 journal：上面预置了 sched 文件夹的 Push/Pull 对照组，共用一个库会互相领取。
+    using var pstore = IndexStore.Open(Path.Combine(schedBase, "p02.db"));
+    pstore.Migrate();
+    var pscheduler = new JournalScheduler(new JournalStore(pstore));
+
+    Check("P0-2：安排一次网络同步", await pscheduler.SchedulePullAsync("dedupe", default));
+    Check("P0-2：同步未结算期间重复安排 → 不叠加", !await pscheduler.SchedulePullAsync("dedupe", default));
+    var dedupeFirst = await pscheduler.ClaimPullsAsync(4, default);
+    Check("P0-2：只领 Pull",
+        dedupeFirst.Count == 1 && dedupeFirst[0].Action == JournalAction.Pull);
+    await pscheduler.SettleAsync(dedupeFirst[0], JournalState.Done, null, null, default);
+    var dedupeSecond = await pscheduler.ClaimPullsAsync(4, default);
+    Check("P0-2：结算后脏标记补一轮",
+        dedupeSecond.Count == 1 && dedupeSecond[0].Id != dedupeFirst[0].Id);
+    await pscheduler.SettleAsync(dedupeSecond[0], JournalState.Done, null, null, default);
+    Check("P0-2：没有新变更就不再补", (await pscheduler.ClaimPullsAsync(4, default)).Count == 0);
+
+    Check("P0-2：扫描与同步的去重键互不挤占",
+        await pscheduler.ScheduleScanAsync("keys", default)
+        && await pscheduler.SchedulePullAsync("keys", default));
+    var keyScans = await pscheduler.ClaimScansAsync(4, default);
+    var keyPulls = await pscheduler.ClaimPullsAsync(4, default);
+    Check("P0-2：同一文件夹的扫描与同步各领各的", keyScans.Count == 1 && keyPulls.Count == 1);
+    await pscheduler.SettleAsync(keyScans[0], JournalState.Done, null, null, default);
+    await pscheduler.SettleAsync(keyPulls[0], JournalState.Done, null, null, default);
+
+    // 对端离线 3 次：不重复安排（否则脏标记会在结算后补一条、把退避断言搅乱）。
+    Check("P0-2：安排离线对端的同步", await pscheduler.SchedulePullAsync("offline", default));
 
     var backoff = new List<TimeSpan>();
     var offlineRounds = 0;
     for (var attempt = 0; attempt < 3; attempt++)
     {
-        var pulls = await scheduler.ClaimPullsAsync(4, default);
+        var pulls = await pscheduler.ClaimPullsAsync(4, default);
         if (pulls.Count != 1 || pulls[0].Action != JournalAction.Pull || pulls[0].Attempts != attempt)
         {
             Check($"P0-2：第 {attempt + 1} 次领取（尝试次数 {attempt}）", false);
@@ -432,11 +457,11 @@ try
         offlineRounds++;
         var wait = JournalScheduler.NextDelay(pulls[0].Attempts, TimeProvider.System);
         backoff.Add(wait);
-        await scheduler.SettleAsync(pulls[0], JournalState.Failed, "对端离线", wait, default);
+        await pscheduler.SettleAsync(pulls[0], JournalState.Failed, "对端离线", wait, default);
 
         // 退避期间不该重领，到点才允许下一次。
         Check($"P0-2：第 {attempt + 1} 次失败后，退避期内不重领",
-            (await scheduler.ClaimPullsAsync(4, default)).Count == 0);
+            (await pscheduler.ClaimPullsAsync(4, default)).Count == 0);
         await Task.Delay(wait + TimeSpan.FromMilliseconds(150));
     }
 
@@ -445,12 +470,15 @@ try
         backoff.Count == 3 && backoff[2] > backoff[0] * 2);
     Check("P0-2：未到上限，退避仍是有限值", backoff.All(d => d != Timeout.InfiniteTimeSpan));
 
-    var recoveredPull = await scheduler.ClaimPullsAsync(4, default);
+    var recoveredPull = await pscheduler.ClaimPullsAsync(4, default);
     Check("P0-2：第 4 次领到（尝试次数累计 3）",
         recoveredPull.Count == 1 && recoveredPull[0].Attempts == 3);
-    await scheduler.SettleAsync(recoveredPull[0], JournalState.Done, null, null, default);
-    Check("P0-2：对端恢复后同步队列收敛", (await scheduler.ClaimPullsAsync(4, default)).Count == 0);
-    await scheduler.SettleAsync((await scheduler.ClaimScansAsync(4, default))[0], JournalState.Done, null, null, default);
+    await pscheduler.SettleAsync(recoveredPull[0], JournalState.Done, null, null, default);
+    Check("P0-2：对端恢复后同步队列收敛", (await pscheduler.ClaimPullsAsync(4, default)).Count == 0);
+    foreach (var leftover in await pscheduler.ClaimScansAsync(4, default))
+    {
+        await pscheduler.SettleAsync(leftover, JournalState.Done, null, null, default);
+    }
 
     // 手动领取一条 Push 制造 Inflight（模拟上次崩溃遗留），验证启动恢复。
     _ = await sjournal.ClaimAsync(1, default);

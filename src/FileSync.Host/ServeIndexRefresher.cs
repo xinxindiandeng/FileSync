@@ -142,8 +142,9 @@ internal sealed class ServeIndexRefresher : IDisposable
                     var code = await PeerCommand.DeleteAsync(
                             new PeerDeleteRequest(relative, _folder.Id, _folder.LocalPath, _dbPath, _configPath, false), ct)
                         .ConfigureAwait(false);
-                    // 3 = 索引里没有这条（创建后又被删掉、还没扫到）：不算错误。
-                    if (code is not 0 and not 3)
+                    // 3 = 索引里没有这条（创建后又被删掉、还没扫到）；
+                    // 8 = 磁盘上又出现了（编辑器"删了重建"的保存方式）：此时不能写墓碑，否则会把新文件判死。
+                    if (code is not 0 and not 3 and not 8)
                     {
                         ConsoleOut.Error($"删除未落库：{PathGuard.SanitizeForLog(relative)}（exit {code}）");
                     }
