@@ -15,6 +15,27 @@
 - **Native AOT**：单个 exe，冷启动毫秒级；Windows x64 首发。
 - **桌面 UI**：Avalonia 双进程（UI + daemon），经命名管道 IPC 取数。
 
+## 界面
+
+截图由离屏渲染门禁产出（`tests/FileSync.Ui.Render`，Avalonia.Headless + Skia，与运行时同一套 XAML），
+三套主题 × 三套强调色，浅/深双色：
+
+| 概览（浅色） | 概览（深色） |
+|---|---|
+| ![概览·浅色](docs/screenshots/shell-overview-light-blue.png) | ![概览·深色](docs/screenshots/shell-overview-dark-violet.png) |
+
+| 同步与文件 | 冲突 |
+|---|---|
+| ![同步与文件](docs/screenshots/page-files-light-blue.png) | ![冲突](docs/screenshots/shell-conflicts-light-blue.png) |
+
+| 设备 | 同步计划 |
+|---|---|
+| ![设备](docs/screenshots/shell-peers-light-blue.png) | ![同步计划](docs/screenshots/shell-plan-light-blue.png) |
+
+| 活动 | 设置 |
+|---|---|
+| ![活动](docs/screenshots/shell-activity-light-blue.png) | ![设置](docs/screenshots/shell-settings-light-blue.png) |
+
 ## 仓库结构
 
 ```
