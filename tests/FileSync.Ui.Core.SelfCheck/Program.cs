@@ -178,6 +178,26 @@ Check("在线设备照常显示延迟与速率",
 var emptyShell = new ShellViewModel();
 Check("没有版本号时不显示占位", emptyShell.DaemonVersion.Length == 0 && !emptyShell.HasDaemonVersion);
 
+Console.WriteLine("== 能力缺失提示与设备排序 ==");
+var capsVm = new SettingsViewModel(new SyncClient(new StateStore()));
+capsVm.Refresh();
+Check("缺失能力逐项给出中文名（不回显原始位名）",
+    capsVm.MissingCapabilities.Count == 15
+    && capsVm.MissingCapabilities.All(c => c.Label.Length > 0 && !c.Label.Contains('.'))
+    && capsVm.MissingCapabilityCountText == "缺少 15 项能力"
+    && capsVm.CapabilityWarning.Contains("15"));
+
+var peerStore = new StateStore();
+peerStore.Resync(null, [], [], [
+    new PeerDto("z-off", "Zeta", "offline", "192.168.1.9:8443", 0, 0, "v1", now),
+    new PeerDto("b-on", "Beta", "online", "192.168.1.10:8443", 5, 1024, "v1", now),
+    new PeerDto("a-on", "Alpha", "online", "192.168.1.11:8443", 3, 1024, "v1", now),
+], [], null);
+var peersVm = new PeersViewModel(new SyncClient(peerStore));
+peersVm.Refresh();
+Check("设备列表在线优先、同组按名称排序",
+    string.Join(',', peersVm.Peers.Select(p => p.DeviceId)) == "a-on,b-on,z-off");
+
 Console.WriteLine("== 共享设置不被每秒推送覆盖 ==");
 // 每秒一次的 folder.progress 推送会走 Refresh → SyncShareTargets。无条件重建的话，
 // 用户刚勾上的设备/刚选的访问级别会在下一拍被推回旧值，点「应用」发出去的又是旧配置。

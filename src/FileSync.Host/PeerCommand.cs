@@ -823,7 +823,13 @@ internal static class PeerCommand
             // ── 冲突：先把本地败方改名，再把胜方当普通文件拉下来 ──
             // 顺序不能反：先拉胜方会直接覆盖本地未同步的修改，连版本库都来不及留。
             var coordinator = new ConflictCoordinator(
-                new ConflictOptions(folder.Id, folder.RootEntryId, target, identity.Id.Short, Policy: authority),
+                new ConflictOptions(
+                    folder.Id,
+                    folder.RootEntryId,
+                    target,
+                    identity.Id.Short,
+                    Strategy: VersioningPolicy.Resolve(config.Versioning),
+                    Policy: authority),
                 store);
 
             var conflictOutcomes = new List<ConflictOutcome>();
@@ -1038,7 +1044,8 @@ internal static class PeerCommand
 
                 deleteDecision = guard.Check(folder.Id, deletions.Count, liveEntries);
                 var dryRun = deleteDecision != DeleteDecision.Allow;
-                var deleter = new DeleteExecutor(new DeleteOptions(target, identity.Id.Short));
+                var deleter = new DeleteExecutor(
+                    new DeleteOptions(target, identity.Id.Short, VersioningPolicy.Resolve(config.Versioning)));
                 deleteReport = await deleter.ExecuteAsync(folder.Id, deletions, dryRun, ct).ConfigureAwait(false);
 
                 if (dryRun)
@@ -1337,7 +1344,7 @@ internal static class PeerCommand
             return 2;
         }
 
-        var (db, _, code) = await TryOpenStoreAsync(request.DbPath, request.ConfigPath).ConfigureAwait(false);
+        var (db, config, code) = await TryOpenStoreAsync(request.DbPath, request.ConfigPath).ConfigureAwait(false);
         if (code != 0)
         {
             return code;
@@ -1349,7 +1356,10 @@ internal static class PeerCommand
             store.Migrate();
             using var identity = DeviceIdentity.LoadOrCreate(IdentityPath(request.ConfigPath));
 
-            var commands = new ConflictCommands(store, identity.Id.Short);
+            var commands = new ConflictCommands(
+                store,
+                identity.Id.Short,
+                versionStrategy: VersioningPolicy.Resolve(config.Versioning));
             var resolved = await commands.ResolveAsync(request.ConflictId, choice.Value, ct).ConfigureAwait(false);
 
             if (request.Json)

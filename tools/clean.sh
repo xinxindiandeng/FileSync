@@ -12,7 +12,7 @@ for fixed in out .screenshots ui-run.out ui-run.err; do
 done
 while IFS= read -r dir; do
   TARGETS+=("$dir")
-done < <(find src tests spike -maxdepth 2 -type d \( -name bin -o -name obj \) -print 2>/dev/null)
+done < <(find src tests spike tools -maxdepth 2 -type d \( -name bin -o -name obj \) -print 2>/dev/null)
 
 if [ "${#TARGETS[@]}" -eq 0 ]; then
   printf '没有可清理的目录。\n'

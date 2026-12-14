@@ -63,6 +63,9 @@ public sealed class OverviewViewModel(SyncClient client) : PageViewModel(client)
     /// <summary>没有文件夹时的空态。</summary>
     public bool IsEmpty => !IsLoading && Folders.Count == 0;
 
+    /// <summary>标题旁的文件夹数量徽标。</summary>
+    public string FolderCountText => Folders.Count.ToString();
+
     public override void Refresh()
     {
         var snapshot = Client.Snapshot();
@@ -94,6 +97,7 @@ public sealed class OverviewViewModel(SyncClient client) : PageViewModel(client)
         {
             _lastFolders = [.. folders];
             Replace(Folders, folders.Select(f => new FolderItemViewModel(f)));
+            OnPropertyChanged(nameof(FolderCountText));
         }
 
         var recent = snapshot.Events.Take(8).ToArray();

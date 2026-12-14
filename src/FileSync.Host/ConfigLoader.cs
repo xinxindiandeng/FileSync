@@ -259,6 +259,26 @@ public static class ConfigLoader
         var preview = cfg.Preview ?? new PreviewSection();
         var versioning = cfg.Versioning ?? new VersioningSection();
 
+        // 版本策略名以前只写在注释里，运行时既不校验也不生效（死配置）。这里收口到唯一清单，
+        // 并规范回写，组合根按规范名映射到版本库枚举。
+        var versionPolicy = (versioning.Policy ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "off" => "off",
+            "staggered" => "staggered",
+            "simple" => "simple",
+            "keepall" => "keepAll",
+            "trashcan" => "trashcan",
+            _ => throw new ConfigException(
+                $"versioning.policy 只能是 off / staggered / simple / keepAll / trashcan，实得：{versioning.Policy}",
+                ErrorCode.ConfigInvalid),
+        };
+        if (versioning.Keep is < 0 or > 1000)
+        {
+            throw new ConfigException($"versioning.keep 不在 0–1000 之间：{versioning.Keep}", ErrorCode.ConfigInvalid);
+        }
+
+        versioning = versioning with { Policy = versionPolicy };
+
         // 数组在 JSON 里写 null 是合法的（"folders": null），非空类型拦不住；这里统一折成空数组。
         var folders = (cfg.Folders ?? []).Where(f => f is not null).ToArray();
         var peers = (cfg.Peers ?? []).Where(p => p is not null).ToArray();

@@ -879,7 +879,10 @@ public sealed class DaemonData : IAsyncDisposable
                 return new CommandResultDto(false, "冲突状态已变化，请刷新后重试");
             }
 
-            var commands = new ConflictCommands(_store, _deviceShort);
+            var commands = new ConflictCommands(
+                _store,
+                _deviceShort,
+                versionStrategy: VersioningPolicy.Resolve(_config.Versioning));
             var resolved = await commands.ResolveAsync(conflictId, choice.Value, ct).ConfigureAwait(false);
             if (!resolved)
             {
@@ -1261,7 +1264,9 @@ public sealed class DaemonData : IAsyncDisposable
         using var store = IndexStore.Open(_dbPath);
         store.Migrate();
 
-        var scheduler = new JournalScheduler(new JournalStore(store, HostDiagnostics.Log));
+        var journal = new JournalStore(store, HostDiagnostics.Log);
+        var scheduler = new JournalScheduler(journal);
+        var maintenanceFailures = new FailureStore(store, HostDiagnostics.Log);
         lock (_stateGate)
         {
             _scheduler = scheduler;
@@ -1303,8 +1308,17 @@ public sealed class DaemonData : IAsyncDisposable
             }
         }
 
+        var nextMaintenance = Stopwatch.GetTimestamp();
+
         while (!ct.IsCancellationRequested)
         {
+            if (Stopwatch.GetTimestamp() >= nextMaintenance)
+            {
+                nextMaintenance = Stopwatch.GetTimestamp()
+                                  + (long)(DaemonMaintenance.Interval.TotalSeconds * Stopwatch.Frequency);
+                await RunMaintenanceAsync(maintenanceFailures, journal, ct).ConfigureAwait(false);
+            }
+
             var items = await scheduler.ClaimScansAsync(4, ct).ConfigureAwait(false);
             var pulls = await scheduler.ClaimPullsAsync(2, ct).ConfigureAwait(false);
             if (items.Count == 0 && pulls.Count == 0)
@@ -1336,6 +1350,33 @@ public sealed class DaemonData : IAsyncDisposable
             }
         }
 
+    }
+
+    /// <summary>启动先做一轮、之后每小时一轮：修剪版本库、清扫已解决失败记录、回收残留临时文件。</summary>
+    private async ValueTask RunMaintenanceAsync(
+        FailureStore failures,
+        JournalStore journal,
+        CancellationToken ct)
+    {
+        try
+        {
+            var live = await journal.ActiveEntryIdsAsync(ct).ConfigureAwait(false);
+            var report = await DaemonMaintenance
+                .RunAsync(_config, failures, live, TimeProvider.System, ct)
+                .ConfigureAwait(false);
+            if (report.Total > 0)
+            {
+                AddEvent(
+                    "info",
+                    "daemon",
+                    $"周期维护：清理 {report.VersionsPruned} 个历史版本、{report.FailuresSwept} 条已解决失败记录、" +
+                    $"{report.OrphansRemoved} 个残留临时文件");
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or StorageException)
+        {
+            AddEvent("warn", "daemon", $"周期维护未完成：{ex.Message}");
+        }
     }
 
     private async ValueTask ExecuteScanAsync(

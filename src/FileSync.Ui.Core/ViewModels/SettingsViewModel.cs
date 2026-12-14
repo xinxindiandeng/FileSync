@@ -17,6 +17,7 @@ public sealed class SettingsViewModel : PageViewModel
     private bool _restartRequired;
     private string _version = "—";
     private string _capabilityWarning = string.Empty;
+    private IReadOnlyList<CapabilityChip> _missingCapabilities = [];
 
     /// <summary>上一次灌进控件的设置。值没变就不重灌，否则每拍推送都会打断正在编辑的输入框。</summary>
     private SettingsDto? _appliedSettings;
@@ -53,6 +54,39 @@ public sealed class SettingsViewModel : PageViewModel
     }
 
     public bool HasCapabilityWarning => _capabilityWarning.Length > 0;
+
+    /// <summary>缺失的能力位（中文标题 + 原始位名作提示）。逐项成标签，避免把一长串位名糊成一段。</summary>
+    public IReadOnlyList<CapabilityChip> MissingCapabilities
+    {
+        get => _missingCapabilities;
+        private set
+        {
+            _missingCapabilities = value;
+            OnPropertyChanged(nameof(MissingCapabilities));
+            OnPropertyChanged(nameof(MissingCapabilityCountText));
+        }
+    }
+
+    public string MissingCapabilityCountText => $"缺少 {_missingCapabilities.Count} 项能力";
+
+    private static readonly IReadOnlyDictionary<string, string> CapabilityLabels = new Dictionary<string, string>
+    {
+        [IpcProtocol.Caps.FoldersFailures] = "失败项列表",
+        [IpcProtocol.Caps.FoldersManage] = "文件夹管理",
+        [IpcProtocol.Caps.FoldersShare] = "共享权限",
+        [IpcProtocol.Caps.FilesRead] = "文件读取",
+        [IpcProtocol.Caps.FilesPreviewPage] = "预览分页",
+        [IpcProtocol.Caps.FilesPreviewLocate] = "预览定位",
+        [IpcProtocol.Caps.FilesCompareHunks] = "差异块对比",
+        [IpcProtocol.Caps.FilesRemote] = "远端浏览",
+        [IpcProtocol.Caps.FilesRemoteClose] = "关闭远端会话",
+        [IpcProtocol.Caps.SyncPlan] = "同步计划",
+        [IpcProtocol.Caps.ConflictsResolve] = "冲突裁决",
+        [IpcProtocol.Caps.PeersManage] = "设备管理",
+        [IpcProtocol.Caps.SettingsUpdate] = "设置保存",
+        [IpcProtocol.Caps.Diagnostics] = "诊断包导出",
+        [IpcProtocol.Caps.DaemonShutdown] = "服务重启",
+    };
 
     public string Version
     {
@@ -125,7 +159,10 @@ public sealed class SettingsViewModel : PageViewModel
         var missing = Client.MissingCaps;
         CapabilityWarning = missing.Count == 0
             ? string.Empty
-            : $"同步服务版本较旧，缺少 {string.Join("、", missing)}，部分新功能不可用。请更新或重新安装服务。";
+            : $"当前同步服务版本较旧，有 {missing.Count} 项新功能已自动隐藏或降级。请更新或重新安装同步服务。";
+        MissingCapabilities = missing
+            .Select(cap => new CapabilityChip(cap, CapabilityLabels.GetValueOrDefault(cap, cap)))
+            .ToArray();
 
         var settings = Client.Snapshot().Settings;
         if (settings is null || settings == _appliedSettings)
@@ -283,3 +320,6 @@ public sealed class SettingsViewModel : PageViewModel
         }
     }
 }
+
+/// <summary>设置页上的一枚缺失能力标签。<see cref="Key"/> 是协议位名，放在悬停提示里。</summary>
+public sealed record CapabilityChip(string Key, string Label);

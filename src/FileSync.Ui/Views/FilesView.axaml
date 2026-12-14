@@ -39,24 +39,27 @@
                         <ListBox.ItemTemplate>
                             <DataTemplate x:DataType="vm:LocationItemViewModel">
                                 <StackPanel Spacing="4" AutomationProperties.Name="{Binding Name}">
-                                    <StackPanel Orientation="Horizontal" Spacing="8">
-                                        <Border Classes="chip" Classes.accent="{Binding IsRemote}">
+                                    <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8">
+                                        <Border Classes="chip" Classes.accent="{Binding IsRemote}" VerticalAlignment="Center">
                                             <TextBlock Text="{Binding KindText}" Classes="micro" />
                                         </Border>
-                                        <TextBlock Text="{Binding Name}" FontWeight="SemiBold"
-                                                   TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                                        <Border Classes="badge" IsVisible="{Binding HasFailures}">
+                                        <TextBlock Grid.Column="1" Text="{Binding Name}" FontWeight="SemiBold"
+                                                   TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
+                                                   ToolTip.Tip="{Binding Name}" />
+                                        <Border Grid.Column="2" Classes="badge" IsVisible="{Binding HasFailures}"
+                                                VerticalAlignment="Center">
                                             <TextBlock Text="{Binding FailureBadge}" Classes="micro" />
                                         </Border>
-                                    </StackPanel>
+                                    </Grid>
 
                                     <!-- 文件夹的健康度与共享：合并页之后这里是唯一入口，缺一样就得回别处找。 -->
-                                    <StackPanel Orientation="Horizontal" Spacing="8" IsVisible="{Binding IsLocal}">
+                                    <Grid ColumnDefinitions="Auto,Auto,*" ColumnSpacing="4" IsVisible="{Binding IsLocal}">
                                         <TextBlock Text="{Binding StateText}" Classes="micro" VerticalAlignment="Center" />
-                                        <TextBlock Text="·" Classes="micro" VerticalAlignment="Center" />
-                                        <TextBlock Text="{Binding ShareText}" Classes="micro"
-                                                   TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                                    </StackPanel>
+                                        <TextBlock Grid.Column="1" Text="·" Classes="micro" VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="2" Text="{Binding ShareText}" Classes="micro"
+                                                   TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
+                                                   ToolTip.Tip="{Binding ShareText}" />
+                                    </Grid>
 
                                     <TextBlock Text="{Binding Detail}" Classes="micro"
                                                TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Detail}" />

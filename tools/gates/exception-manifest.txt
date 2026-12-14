@@ -6,7 +6,7 @@ src/FileSync.Engine/JournalScheduler.cs	1
 src/FileSync.Engine/TransferExecutor.cs	9
 src/FileSync.Host/ConfigLoader.cs	5
 src/FileSync.Host/CrashGuard.cs	7
-src/FileSync.Host/DaemonData.cs	17
+src/FileSync.Host/DaemonData.cs	18
 src/FileSync.Host/DiagnosticsBundle.cs	7
 src/FileSync.Host/FailureCommands.cs	2
 src/FileSync.Host/FileLogSink.cs	3
@@ -39,7 +39,7 @@ src/FileSync.Storage/IndexStore.cs	3
 src/FileSync.Storage/IndexStore.Deleted.cs	2
 src/FileSync.Storage/IndexStore.Ids.cs	1
 src/FileSync.Storage/IndexStore.Remote.cs	1
-src/FileSync.Storage/JournalStore.cs	4
+src/FileSync.Storage/JournalStore.cs	5
 src/FileSync.Storage/PathRealizer.cs	2
 src/FileSync.Storage/Versioner.cs	2
 src/FileSync.Transport/BlockPipeline.cs	4

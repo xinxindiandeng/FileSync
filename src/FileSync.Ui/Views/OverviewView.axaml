@@ -51,9 +51,12 @@
 
             <!-- 文件夹卡片 -->
             <StackPanel Spacing="8">
-                <Grid ColumnDefinitions="*,Auto">
-                    <TextBlock Text="文件夹" Classes="h2" />
-                    <Button Grid.Column="1" Content="添加文件夹" Classes="link"
+                <Grid ColumnDefinitions="Auto,Auto,*,Auto" ColumnSpacing="8">
+                    <TextBlock Text="文件夹" Classes="h2" VerticalAlignment="Center" />
+                    <Border Grid.Column="1" Classes="chip" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding FolderCountText}" Classes="micro" />
+                    </Border>
+                    <Button Grid.Column="3" Content="添加文件夹" Classes="link"
                             Command="{Binding ShowFoldersCommand}" />
                 </Grid>
 

@@ -688,6 +688,17 @@ public sealed class FilesViewModel : PageViewModel
     }
 
     /// <summary>
+    /// 渲染接缝：灌入失败项与详情统计（正常路径走 IPC）。夹具里位置项标了"N 个失败"，
+    /// 详情卡就必须真的列出 N 条；两处数字不一致比空表更误导评审。
+    /// </summary>
+    internal void SeedFailuresForTests(IReadOnlyList<FailureDto> failures, string stats = "")
+    {
+        OverviewViewModel.Replace(Failures, failures.Select(f => new FailureItemViewModel(f)));
+        FailureSummary = Failures.Count == 0 ? "该文件夹没有失败项" : $"{Failures.Count} 个失败项";
+        DetailStats = stats;
+    }
+
+    /// <summary>
     /// 渲染接缝：直接摆好差异面板（正常路径要先发 IPC 取块，离屏环境没有 daemon）。
     /// 行数由调用方给，是给「一次渲染多少个节点」那条断言用的。
     /// </summary>

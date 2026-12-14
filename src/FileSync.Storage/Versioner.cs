@@ -17,6 +17,9 @@ public enum VersionStrategyKind
 
     /// <summary>只保留删除项的版本（删除流程由引擎负责，本模块不额外修剪）。</summary>
     Trashcan,
+
+    /// <summary>照常快照，但永不修剪（<c>versioning.policy = keepAll</c>）。</summary>
+    KeepAll,
 }
 
 /// <summary>
@@ -141,7 +144,7 @@ public sealed class Versioner
     public ValueTask<int> PruneAsync(string folderId, VersionStrategy strategy, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        if (strategy.Kind is VersionStrategyKind.Off or VersionStrategyKind.Trashcan)
+        if (strategy.Kind is VersionStrategyKind.Off or VersionStrategyKind.Trashcan or VersionStrategyKind.KeepAll)
         {
             return ValueTask.FromResult(0);
         }

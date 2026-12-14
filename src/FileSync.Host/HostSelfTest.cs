@@ -100,7 +100,7 @@ internal static class HostSelfTest
         }
     }
 
-    /// <summary>期望覆盖的检查项数量；少于此数说明自检骨架被删过。当前实测 106。</summary>
+    /// <summary>期望覆盖的检查项数量；少于此数说明自检骨架被删过。当前实测 112。</summary>
     public const int MinimumChecks = 100;
 
     public static async Task<bool> RunAsync(int injectFailure = 0)
@@ -201,6 +201,23 @@ internal static class HostSelfTest
 
         Check("配置：preview.maxBytes 超过 16 MiB 判错", () =>
             ParseThrows("""{"preview":{"maxBytes":16777217},"folders":[]}"""));
+
+        Check("配置：未知 versioning.policy → 判错", () =>
+            ParseThrows("""{"versioning":{"policy":"weird"},"folders":[]}"""));
+
+        Check("配置：versioning.keep 负数判错", () =>
+            ParseThrows("""{"versioning":{"policy":"simple","keep":-1},"folders":[]}"""));
+
+        Check("配置：versioning.policy 大小写归一为 simple", () =>
+            ConfigLoader.Parse("""{"versioning":{"policy":"SIMPLE","keep":3},"folders":[]}""").Versioning.Policy == "simple");
+
+        Check("配置：versioning 缺省映射 staggered", () =>
+            VersioningPolicy.Resolve(ConfigLoader.Parse("""{"folders":[]}""").Versioning).Kind == VersionStrategyKind.Staggered);
+
+        Check("配置：versioning simple keep 映射到 VersionStrategy", () =>
+            VersioningPolicy.Resolve(
+                ConfigLoader.Parse("""{"versioning":{"policy":"simple","keep":3},"folders":[]}""").Versioning)
+            is { Kind: VersionStrategyKind.Simple, KeepRecent: 3 });
 
         Check("索引收件箱：正常两批能收齐", () =>
         {
@@ -1531,6 +1548,51 @@ internal static class HostSelfTest
                 {
                     probe.Stop();
                 }
+            });
+
+            // 周期维护：三个原本没有生产调用点的清理动作（版本修剪 / 失败清扫 / 残留 .part）
+            await CheckAsync("维护：按配置策略修剪版本库并回收残留 .part", async () =>
+            {
+                var maintRoot = Path.Combine(configDir, "maint");
+                Directory.CreateDirectory(maintRoot);
+                var source = Path.Combine(maintRoot, "a.txt");
+                await File.WriteAllTextAsync(source, "v");
+                var versioner = new Versioner(maintRoot);
+                var nowUtc = DateTimeOffset.UtcNow;
+                for (var i = 0; i < 4; i++)
+                {
+                    await versioner.SnapshotAsync(
+                        new VersionRequest("f-maint", "a.txt", 1, VersionStrategy.Staggered, nowUtc.AddHours(-i)),
+                        CancellationToken.None);
+                }
+
+                var tempDir = Path.Combine(maintRoot, AtomicWriter.TempDirectoryName);
+                Directory.CreateDirectory(tempDir);
+                var orphan = Path.Combine(tempDir, "12.deadbeef.part");
+                var live = Path.Combine(tempDir, "11.aaaaaaaa.part");
+                await File.WriteAllBytesAsync(orphan, [1]);
+                await File.WriteAllBytesAsync(live, [1]);
+
+                var maintDb = Path.Combine(configDir, "maint.db");
+                using var store = IndexStore.Open(maintDb);
+                store.Migrate();
+                var maintConfig = new AppConfig
+                {
+                    Folders = [new FolderSection { Id = "f-maint", Label = "m", Path = maintRoot }],
+                    Versioning = new VersioningSection { Policy = "simple", Keep = 2 },
+                };
+                var report = await DaemonMaintenance.RunAsync(
+                    maintConfig,
+                    new FailureStore(store),
+                    new HashSet<long> { 11 },
+                    TimeProvider.System,
+                    CancellationToken.None);
+                var left = await versioner.ListAsync("f-maint", "a.txt", CancellationToken.None);
+                return report.VersionsPruned == 2
+                       && report.OrphansRemoved == 1
+                       && left.Count == 2
+                       && !File.Exists(orphan)
+                       && File.Exists(live);
             });
         }
         finally

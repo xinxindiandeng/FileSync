@@ -254,6 +254,40 @@ public sealed class JournalStore
     }
 
     /// <summary>
+    /// 仍在队列里（Pending / Inflight）的条目 id 集合。
+    /// 启动清理 <c>.fsync-tmp</c> 孤儿时用它当白名单：有条目的旧式 <c>&lt;entryId&gt;.&lt;hex&gt;.part</c>
+    /// 还可能有在途写入，其余都是断电/放弃留下的残留。
+    /// </summary>
+    public async ValueTask<IReadOnlySet<long>> ActiveEntryIdsAsync(CancellationToken ct)
+    {
+        await _store.WriteGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            using var command = _store.Connection.CreateCommand();
+            command.CommandText =
+                "SELECT DISTINCT entry_id FROM journal WHERE state IN ($pending, $inflight) AND entry_id IS NOT NULL";
+            command.Parameters.AddWithValue("$pending", (int)JournalState.Pending);
+            command.Parameters.AddWithValue("$inflight", (int)JournalState.Inflight);
+            var ids = new HashSet<long>();
+            using var reader = command.ExecuteReader();
+            while (reader.Read())
+            {
+                ids.Add(reader.GetInt64(0));
+            }
+
+            return ids;
+        }
+        catch (SqliteException ex)
+        {
+            throw new StorageException("读取活跃 journal 条目失败", ex);
+        }
+        finally
+        {
+            _store.WriteGate.Release();
+        }
+    }
+
+    /// <summary>
     /// 结算一条任务。
     /// <list type="bullet">
     /// <item><c>Done</c>：终态，不再领取；</item>

@@ -192,8 +192,9 @@ public sealed record LimitSection
 }
 
 /// <summary>
-/// 版本库策略：<c>keepAll</c> / <c>staggered</c> / <c>off</c>。
-/// 与 <c>VersionStrategy</c> 的字符串一一对应，映射在组合根做（配置层不认识业务枚举）。
+/// 版本库策略：<c>off</c>（不备份）/ <c>staggered</c>（默认）/ <c>simple</c>（留最近 <see cref="Keep"/> 份）/
+/// <c>keepAll</c>（备份但不修剪）/ <c>trashcan</c>（仅删项备份）。
+/// 与 <c>VersionStrategyKind</c> 的映射在组合根做（配置层不认识业务枚举）。
 /// </summary>
 public sealed record VersioningSection
 {

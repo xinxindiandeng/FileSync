@@ -24,14 +24,20 @@ public sealed class ConflictCommands
     private readonly ConflictStore _conflicts;
     private readonly ulong _deviceShort;
     private readonly TimeProvider _clock;
+    private readonly VersionStrategy _versionStrategy;
 
-    public ConflictCommands(IndexStore store, ulong deviceShort, TimeProvider? clock = null)
+    public ConflictCommands(
+        IndexStore store,
+        ulong deviceShort,
+        TimeProvider? clock = null,
+        VersionStrategy? versionStrategy = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _folders = new FolderStore(store);
         _conflicts = new ConflictStore(store);
         _deviceShort = deviceShort;
         _clock = clock ?? TimeProvider.System;
+        _versionStrategy = versionStrategy ?? VersionStrategy.Staggered;
     }
 
     /// <summary>冲突不存在或已裁决返回 false —— 调用方据此提示"状态已变，请刷新"。</summary>
@@ -106,7 +112,7 @@ public sealed class ConflictCommands
                             folder.Id,
                             conflict.LoserPath,
                             _deviceShort,
-                            VersionStrategy.Staggered),
+                            _versionStrategy),
                         ct)
                     .ConfigureAwait(false);
 
@@ -198,7 +204,7 @@ public sealed class ConflictCommands
                             folder.Id,
                             conflict.Path,
                             _deviceShort,
-                            VersionStrategy.Staggered),
+                            _versionStrategy),
                         ct)
                     .ConfigureAwait(false);
 

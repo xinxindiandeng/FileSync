@@ -515,6 +515,7 @@ try
     Check("staggered 按槽修剪", await stagger.PruneAsync("f9", VersionStrategy.Staggered, default) == 3);
     Check("staggered 修剪后剩 4 个", (await stagger.ListAsync("f9", "a.txt", default)).Count == 4);
     Check("Off 不修剪", await stagger.PruneAsync("f9", VersionStrategy.Off, default) == 0);
+    Check("KeepAll 不修剪", await stagger.PruneAsync("f9", new VersionStrategy(VersionStrategyKind.KeepAll), default) == 0);
 
     Console.WriteLine("== 索引连接与迁移 ==");
     var dbPath = Path.Join(root, "index.db");
@@ -778,8 +779,10 @@ try
         Check("Claim 保留 payload",
             claimed[0].Id == id1 && claimed[0].Payload!.SequenceEqual(new byte[] { 1, 2 }));
         Check("Claim 是原子的（第二次为空）", (await journal.ClaimAsync(10, default)).Count == 0);
+        Check("活跃条目 id 含 Pending 与 Inflight", (await journal.ActiveEntryIdsAsync(default)).SetEquals([10L, 11L, 12L]));
 
         await journal.SettleAsync(id1, JournalState.Done, null, null, default);
+        Check("已结算 Done 的条目退出活跃集", !(await journal.ActiveEntryIdsAsync(default)).Contains(10));
         await journal.SettleAsync(id2, JournalState.Failed, "boom", TimeSpan.FromHours(1), default);
         Check("Done 与退避中的项都不领取", (await journal.ClaimAsync(10, default)).Count == 0);
 

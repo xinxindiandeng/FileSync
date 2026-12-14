@@ -259,6 +259,12 @@ foreach (var key in new[] { "conflicts", "peers", "permissions", "activity", "se
     Shot(new ShellWindow { DataContext = shell }, $"shell-{key}-light-blue");
 }
 
+Check("设置页：缺失能力位拆成中文标签而不是位名长串",
+    shell.Settings.MissingCapabilities.Count == 15
+    && shell.Settings.MissingCapabilities.All(c => c.Label.Length > 0 && !c.Label.Contains('.'))
+    && shell.Settings.MissingCapabilityCountText == "缺少 15 项能力");
+Check("概览：文件夹标题带数量徽标", shell.Overview.FolderCountText == "3");
+
 // ── 文件页：树要靠 IPC 拉，这里预置节点后单独渲染（见 README 的诚实边界）──────
 // 位置列表与目录树都直接灌：走 Refresh/LoadTreeAsync 会发 IPC 并清空树，
 // 截出来是一屏"读取失败"，那不是布局问题，是没服务——对评审没价值。
@@ -280,9 +286,16 @@ SeedTree(filesVm);
 
 // 第一屏：选中文件夹、不选文件 → 右栏是「文件夹详情 + 共享与权限 + 失败项」。
 filesVm.SelectForTests(filesVm.Locations[0]);
+filesVm.SeedFailuresForTests(
+[
+    new FailureDto(@"docs\预算表.xlsx", "write", "FS-3005", "目标磁盘空间不足", 3, "quarantined"),
+    new FailureDto(@"docs\季度报告.docx", "verify", "FS-5002", "校验和不一致，已隔离", 1, "quarantined"),
+], "待重试 0 · 已隔离 2 · 已跳过 0");
 Check("合并页：选中文件夹时右栏是详情", filesVm.IsFolderDetailVisible && !filesVm.IsPreviewVisible);
 Check("合并页：位置项带上失败数与共享说明",
     filesVm.Locations[0].HasFailures && filesVm.Locations[0].ShareText.Length > 0);
+Check("合并页：位置项失败数与详情列表一致",
+    filesVm.Failures.Count == filesVm.Locations[0].Failures && filesVm.FailureSummary == "2 个失败项");
 Shot(new Window { Width = 1100, Height = 700, Content = new FilesView { DataContext = filesVm } },
     "page-files-light-blue");
 

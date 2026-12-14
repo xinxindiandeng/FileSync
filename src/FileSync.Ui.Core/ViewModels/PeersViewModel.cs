@@ -72,7 +72,11 @@ public sealed class PeersViewModel : PageViewModel
         }
 
         _last = [.. peers];
-        OverviewViewModel.Replace(Peers, peers.Select(p => new PeerItemViewModel(p, RemoveAsync)));
+        // 在线设备优先，同组按名称排序：离线设备排在最前会让人误以为"同步断了"。
+        var ordered = peers
+            .OrderByDescending(p => string.Equals(p.State, "online", StringComparison.Ordinal))
+            .ThenBy(p => p.Name, StringComparer.CurrentCultureIgnoreCase);
+        OverviewViewModel.Replace(Peers, ordered.Select(p => new PeerItemViewModel(p, RemoveAsync)));
         OnPropertyChanged(nameof(IsEmpty));
     }
 
