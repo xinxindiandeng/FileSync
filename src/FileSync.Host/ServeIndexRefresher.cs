@@ -93,10 +93,15 @@ internal sealed class ServeIndexRefresher : IDisposable
 
     private void Signal()
     {
-        // 满了就说明已经有一轮排队，合并不丢信息。
-        if (_wake.CurrentCount == 0)
+        try
         {
+            // 满了就说明已经有一轮排队，合并不丢信息。
+            // 不能用 CurrentCount 先查后 Release：FSW 是多线程回调，两个线程同时通过检查时
+            // 第二次 Release 会抛 SemaphoreFullException（上限 1），异常直接落在线程池回调上。
             _wake.Release();
+        }
+        catch (SemaphoreFullException)
+        {
         }
     }
 
@@ -139,14 +144,32 @@ internal sealed class ServeIndexRefresher : IDisposable
 
                 foreach (var relative in dead)
                 {
-                    var code = await PeerCommand.DeleteAsync(
-                            new PeerDeleteRequest(relative, _folder.Id, _folder.LocalPath, _dbPath, _configPath, false), ct)
-                        .ConfigureAwait(false);
-                    // 3 = 索引里没有这条（创建后又被删掉、还没扫到）；
-                    // 8 = 磁盘上又出现了（编辑器"删了重建"的保存方式）：此时不能写墓碑，否则会把新文件判死。
-                    if (code is not 0 and not 3 and not 8)
+                    try
                     {
-                        ConsoleOut.Error($"删除未落库：{PathGuard.SanitizeForLog(relative)}（exit {code}）");
+                        var code = await PeerCommand.DeleteAsync(
+                                new PeerDeleteRequest(relative, _folder.Id, _folder.LocalPath, _dbPath, _configPath, false), ct)
+                            .ConfigureAwait(false);
+                        // 3 = 索引里没有这条（创建后又被删掉、还没扫到）；
+                        // 8 = 磁盘上又出现了（编辑器"删了重建"的保存方式）：此时不能写墓碑，否则会把新文件判死。
+                        if (code is not 0 and not 3 and not 8)
+                        {
+                            ConsoleOut.Error($"删除未落库：{PathGuard.SanitizeForLog(relative)}（exit {code}）");
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        // 删不掉的放回清单等下一轮：FSW 是删除意图的**唯一**来源，
+                        // 在这里丢掉就再没有第二次机会（清单已在上面 Clear 过）。
+                        lock (_pendingDeletes)
+                        {
+                            _pendingDeletes.Add(relative);
+                        }
+
+                        ConsoleOut.Error($"删除失败，稍后重试：{PathGuard.SanitizeForLog(relative)}（{ex.Message}）");
                     }
                 }
 

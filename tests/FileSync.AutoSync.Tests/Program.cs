@@ -83,6 +83,39 @@ try
     Check("watch 全程未退出", !watch.HasExited);
     Check("同步后无 .part 残留", NoParts(dst));
 
+    // ---------- ④ 本地墓碑 vs 对端修改：修改赢，内容必须回来（审计 §67）----------
+    // 旧实现返回 PushToPeer（本地是墓碑、没有内容可推），推送通路只计数不动作，
+    // 结果对端的新内容永远不回来。这一段用真进程验证"拉回"这条路径。
+    Console.WriteLine("== 墓碑 vs 修改（§67）==");
+    var (homeTombS, srcTomb) = NewHome(root, "TS", new string('4', 52));
+    var (homeTombC, dstTomb) = NewHome(root, "TC", new string('5', 52));
+
+    await File.WriteAllTextAsync(Path.Combine(srcTomb, "revive.txt"), "v1");
+    Check("墓碑前置：源端扫描成功", (await ScanAsync(homeTombS, srcTomb)).Exit == 0);
+    var nodeTomb = await StartServeNodeAsync(homeTombS, srcTomb, "revive");
+    var tombBase = await PullAsync(homeTombC, dstTomb, nodeTomb.Port, nodeTomb.PeerId);
+    Check("墓碑前置：基线已同步", tombBase.Exit == 0 && Read(Path.Combine(dstTomb, "revive.txt")) == "v1");
+
+    // 目标端删掉本地文件，并用 --delete 写墓碑（单纯 File.Delete 不会改索引，测不到墓碑分支）。
+    File.Delete(Path.Combine(dstTomb, "revive.txt"));
+    var tombDel = await RunHostAsync(
+        $"--delete \"revive.txt\" --folder test --path \"{dstTomb}\" " +
+        $"--db \"{Path.Combine(homeTombC, "index.db")}\" --config \"{Path.Combine(homeTombC, "fsync.json")}\"");
+    Check("墓碑：本地删除已记入索引", tombDel.Exit == 0, tombDel.Err.Trim());
+
+    // 源端随后修改：远端版本严格新于墓碑 → 修改赢，应把内容拉回来（而不是把删除推出去）。
+    await File.WriteAllTextAsync(Path.Combine(srcTomb, "revive.txt"), "v2-after-delete");
+    Check("墓碑：源端修改已重新扫描", (await ScanAsync(homeTombS, srcTomb)).Exit == 0);
+    // serve 侧要靠 FSW 重扫才能看到新版本，pull 可能早于它完成 —— 用轮询而不是一次定生死。
+    var revived = await PullUntilAsync(
+        () => Read(Path.Combine(dstTomb, "revive.txt")) == "v2-after-delete",
+        () => PullAsync(homeTombC, dstTomb, nodeTomb.Port, nodeTomb.PeerId),
+        TimeSpan.FromSeconds(20));
+    Check("本地墓碑 + 对端修改 → 内容被拉回（撤销本机删除）",
+        revived,
+        Read(Path.Combine(dstTomb, "revive.txt")) ?? "<缺失>");
+    await StopAsync(nodeTomb.Serve);
+
     // ---------- ③ .part 跨会话续传（P0-3）----------
     // 判据是**第二段传输量**，不是"最终文件对不对"—— 整份重传也能让内容正确。
     // 用独立的一对 home：这一段的成败不能被"serve 什么时候扫到大文件"决定。

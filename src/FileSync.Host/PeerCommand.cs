@@ -527,24 +527,24 @@ internal static class PeerCommand
         using var wake = new SemaphoreSlim(0, 1);
         using var watcher = new FswWatcher();
         IDisposable? subscription = null;
+
+        void Wake()
+        {
+            try
+            {
+                // 满了就说明已经有一轮在跑，合并即可。
+                // 不能用 CurrentCount 先查后 Release：FSW 是多线程回调，两个线程同时通过检查时
+                // 第二次 Release 会抛 SemaphoreFullException（上限 1），异常落在线程池回调上无人接。
+                wake.Release();
+            }
+            catch (SemaphoreFullException)
+            {
+            }
+        }
+
         try
         {
-            subscription = watcher.Start(
-                target,
-                _ =>
-                {
-                    if (wake.CurrentCount == 0)
-                    {
-                        wake.Release();
-                    }
-                },
-                _ =>
-                {
-                    if (wake.CurrentCount == 0)
-                    {
-                        wake.Release();
-                    }
-                });
+            subscription = watcher.Start(target, _ => Wake(), _ => Wake());
         }
         catch (Exception ex) when (ex is DirectoryNotFoundException or IOException or ArgumentException)
         {
@@ -944,7 +944,24 @@ internal static class PeerCommand
             var allocBefore = GC.GetTotalAllocatedBytes(precise: false);
             var gen2Before = GC.CollectionCount(2);
             var transferClock = Stopwatch.StartNew();
-            var report = await executor.ExecuteAsync(plan, ct).ConfigureAwait(false);
+            TransferReport report;
+            try
+            {
+                report = await executor.ExecuteAsync(plan, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // 取消/暂停时胜方一个都没落盘，必须把败方从冲突副本名移回原名：
+                // 否则原路径空着、内容只剩在 .sync-conflict 副本里，用户会以为文件丢了。
+                // 回滚传 None —— 这个 ct 已经取消，再传它只会立刻抛。
+                foreach (var pending in pendingConflicts)
+                {
+                    _ = await coordinator.RollbackAsync(pending, CancellationToken.None).ConfigureAwait(false);
+                }
+
+                throw;
+            }
+
             transferClock.Stop();
             var transferMs = transferClock.ElapsedMilliseconds;
             var transferCpuMs = CpuMs() - transferCpu;

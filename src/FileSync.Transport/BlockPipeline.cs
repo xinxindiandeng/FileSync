@@ -344,10 +344,11 @@ public sealed class BlockPipeline : IDisposable
     /// <summary>把所有在途请求判红。连接关闭时由读循环的 finally 调用。</summary>
     public void FailAll(BlockFetchStatus status)
     {
-        var reason = new IOException($"块流水线已终止（{status}）");
         foreach (var (id, pending) in _pending)
         {
-            pending.Completion.TrySetException(reason);
+            // 用**结果**而不是异常表达：RequestAsync 把 IOException 一律翻译成 PeerError，
+            // 那样"本地关闭"（Cancelled）与"对端坏"就不可分辨，Cancelled 永远不可达。
+            pending.Completion.TrySetResult(BlockFetchResult.Fail(status));
             _pending.TryRemove(id, out _);
         }
     }
@@ -366,7 +367,11 @@ public sealed class BlockPipeline : IDisposable
         // 让"是谁关的"这个语义变得不可分辨。
         _closedRegistration.Dispose();
         FailAll(BlockFetchStatus.Cancelled);
-        _credits.Dispose();
+
+        // **不 Dispose _credits**：在途请求的 finally 还要 Release()，而 SemaphoreSlim 释放后
+        // Release 会抛 ObjectDisposedException —— RequestAsync 承诺"不抛"，这条会在关闭连接时
+        // 把一次正常收尾变成异常轰炸（且掩盖真正原因）。本类从未用过 AvailableWaitHandle，
+        // 不持有内核句柄，交给 GC 即可。
     }
 
     /// <summary>

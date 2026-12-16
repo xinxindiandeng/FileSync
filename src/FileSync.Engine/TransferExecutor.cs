@@ -210,8 +210,16 @@ public sealed class TransferExecutor
                 continue;
             }
 
-            Directory.CreateDirectory(full);
-            created++;
+            try
+            {
+                Directory.CreateDirectory(full);
+                created++;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // 一个目录建不出来不该让整轮 pull 中断（ExecuteAsync 承诺"单条失败不中断"）：
+                // 该目录下的文件会各自失败并记进 failures，比整轮 abort 更容易定位。
+            }
         }
 
         return created;

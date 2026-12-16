@@ -53,11 +53,13 @@ public static class NeedCalculator
             }
 
             // 本地墓碑 vs 远端内容：远端在删除之后又改过（Greater）或与之并发（Concurrent）
-            // → 内容赢，推回去（§12.2 第 6 行：修改 vs 删除，修改赢）。
+            // → **修改赢**（§12.2 第 6 行）：把远端内容拉回来，本机删除被撤销。
+            // 这里曾返回 Need.Push —— 但本地是墓碑、没有任何内容可推，推送通路只计数不动作，
+            // 结果是"对端的新内容永远不回来"（审计 §66.2 / §67）。
             // 只有"远端不比墓碑新"才允许把删除传播出去。
             var relation = remote.Version.Vector.Compare(l.Version.Vector);
             return relation is VersionRelation.Greater or VersionRelation.Concurrent
-                ? Need.Push
+                ? Need.All
                 : Need.DeletePropagate;
         }
 

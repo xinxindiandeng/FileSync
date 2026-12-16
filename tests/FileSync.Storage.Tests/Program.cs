@@ -849,15 +849,21 @@ try
         var dupC = await journal.EnqueueAsync(scanDup, default);
         Check("Inflight 期间重复入队仍复用", dupClaimed.Count == 1 && dupC == dupA);
 
-        // 未到期的重试项不该吞掉"现在就要扫"的新事件。
+        // 退避中又有新事件：复用同一行并把它**提前叫醒**（attempts 保留）。
+        // 旧行为是另插一条 attempts=0 的行 —— 那会让退避与死信上限一起失效（审计 §67）。
         await journal.SettleAsync(dupA, JournalState.Pending, null, TimeSpan.FromHours(1), default);
         var dupDue = await journal.EnqueueAsync(scanDup, default);
-        Check("退避未到期的旧项不复用", dupDue != dupA);
+        Check("退避未到期的旧项被复用（提前叫醒，attempts 不归零）", dupDue == dupA);
 
         using (var raw = OpenRaw(journalDb))
         {
-            Check("退避项与新事件并存两行",
-                Convert.ToInt64(Scalar(raw, "SELECT COUNT(*) FROM journal WHERE folder_id = 'scan-dup'")) == 2);
+            Check("退避项与新事件合并为一行（不再并存两行）",
+                Convert.ToInt64(Scalar(raw, "SELECT COUNT(*) FROM journal WHERE folder_id = 'scan-dup'")) == 1);
+
+            var notBefore = Convert.ToInt64(
+                Scalar(raw, "SELECT not_before FROM journal WHERE folder_id = 'scan-dup'"));
+            Check("复用后 not_before 已提前到现在（不是一小时后的退避点）",
+                notBefore <= DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 5_000);
         }
     }
 

@@ -121,11 +121,11 @@ Check("本地墓碑 + 远端墓碑 → None",
 Check("本地墓碑 + 远端未更新 → DeletePropagate（删除是意图，需传播）",
     NeedCalculator.Calculate(new LocalEntry(V(v1v2), true, false, []), new FileEntry("a.txt", V(v1), false, false, remoteBlocks)).Kind == NeedKind.DeletePropagate);
 
-Check("本地墓碑 + 远端删除后又改过 → PushToPeer（事实优先于意图）",
-    NeedCalculator.Calculate(new LocalEntry(V(v1), true, false, []), new FileEntry("a.txt", V(v1v2), false, false, remoteBlocks)).Kind == NeedKind.PushToPeer);
+Check("本地墓碑 + 远端删除后又改过 → All（修改赢：把内容拉回来，撤销本机删除）",
+    NeedCalculator.Calculate(new LocalEntry(V(v1), true, false, []), new FileEntry("a.txt", V(v1v2), false, false, remoteBlocks)).Kind == NeedKind.All);
 
-Check("本地墓碑 + 远端并发 → PushToPeer（删除不覆盖并发修改）",
-    NeedCalculator.Calculate(new LocalEntry(V(v1), true, false, []), new FileEntry("a.txt", V(v2only), false, false, remoteBlocks)).Kind == NeedKind.PushToPeer);
+Check("本地墓碑 + 远端并发 → All（删除不覆盖并发修改，内容赢）",
+    NeedCalculator.Calculate(new LocalEntry(V(v1), true, false, []), new FileEntry("a.txt", V(v2only), false, false, remoteBlocks)).Kind == NeedKind.All);
 
 Check("远端墓碑 + 本地未动 → RemoteDeleted",
     NeedCalculator.Calculate(localSame, new FileEntry("a.txt", V(v1), true, false, [])).Kind == NeedKind.RemoteDeleted);
@@ -403,11 +403,11 @@ try
     Check("调度：失败退避期间不重领",
         (await scheduler.ClaimScansAsync(10, default)).Count == 0);
 
-    // 退避中又有新变更：调度器已释放文件夹，允许再入队一条（扫描幂等，多扫一次无害）。
+    // 退避中又有新变更：复用**同一行**并把 not_before 提前（立即重试），attempts 保留。
     Check("调度：退避期内新变更可以重新安排", await scheduler.ScheduleScanAsync("sched", default));
     var retriedScan = await scheduler.ClaimScansAsync(10, default);
-    Check("调度：未到期的那条不会阻塞新入队",
-        retriedScan.Count == 1 && retriedScan[0].Id != failingScan[0].Id);
+    Check("调度：退避期内新变更复用同一行（不再插 attempts=0 的新行，死信上限才有效）",
+        retriedScan.Count == 1 && retriedScan[0].Id == failingScan[0].Id);
 
     await scheduler.SettleAsync(retriedScan[0], JournalState.Pending, null, TimeSpan.FromSeconds(1), default);
     Check("调度：Pending 退避期间保持占用",

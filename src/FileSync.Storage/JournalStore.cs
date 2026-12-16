@@ -109,9 +109,10 @@ public sealed class JournalStore
 
     /// <summary>
     /// 入队并返回 id（供 <see cref="SettleAsync"/> 对账）。状态恒为 Pending。
-    /// 同一 <c>(folder_id, entry_id, action)</c> 已有**到期**的 Pending 或 Inflight 项时复用其 id：
+    /// 同一 <c>(folder_id, entry_id, action)</c> 已有 Pending 或 Inflight 项时**复用其 id**：
     /// 崩溃恢复后重新安排 Scan 是重复全盘扫描的唯一来源，而内存去重跨不过重启。
-    /// 未到期的重试项不复用 —— 新的事件代表"现在就要扫"，不该被退避时间压住。
+    /// 退避中的行也复用，但把 <c>not_before</c> 提前到现在 —— 新事件代表"现在就处理"，
+    /// 又不该清掉 attempts（清了就再也不会转死信，见审计 §67）。
     /// </summary>
     public async ValueTask<long> EnqueueAsync(JournalItem item, CancellationToken ct)
     {
@@ -129,7 +130,7 @@ public sealed class JournalStore
                 existing.CommandText = """
                     SELECT id FROM journal
                     WHERE folder_id = $folder AND action = $action AND entry_id IS $entry
-                      AND (state = $inflight OR (state = $pending AND not_before <= $now))
+                      AND (state = $inflight OR state = $pending)
                     LIMIT 1
                     """;
                 existing.Parameters.AddWithValue("$folder", item.FolderId);
@@ -137,13 +138,23 @@ public sealed class JournalStore
                 existing.Parameters.AddWithValue("$entry", (object?)item.EntryId ?? DBNull.Value);
                 existing.Parameters.AddWithValue("$pending", (int)JournalState.Pending);
                 existing.Parameters.AddWithValue("$inflight", (int)JournalState.Inflight);
-                existing.Parameters.AddWithValue("$now", NowMs());
 
                 var found = existing.ExecuteScalar();
                 if (found is not null and not DBNull)
                 {
+                    var reused = Convert.ToInt64(found, System.Globalization.CultureInfo.InvariantCulture);
+
+                    // 提前叫醒：把退避截止时间拉到现在，attempts 原样保留。
+                    // 以前这里是"未到期的不复用、另插一行 attempts=0"，于是每次新事件都重置退避。
+                    using var wake = _store.Connection.CreateCommand();
+                    wake.Transaction = transaction;
+                    wake.CommandText = "UPDATE journal SET not_before = $now WHERE id = $id";
+                    wake.Parameters.AddWithValue("$now", NowMs());
+                    wake.Parameters.AddWithValue("$id", reused);
+                    wake.ExecuteNonQuery();
+
                     transaction.Commit();
-                    return Convert.ToInt64(found, System.Globalization.CultureInfo.InvariantCulture);
+                    return reused;
                 }
             }
 

@@ -146,7 +146,9 @@ public sealed class PartWriter : IDisposable
 
         try
         {
-            if (!reuse)
+            // 打开后按**真实长度**复核一次：stat 与 Open 之间有窗口（别的进程截断/追加），
+            // FileInfo 也可能是缓存值。不复核就会把长度不符的半成品提交出去。
+            if (!reuse || RandomAccess.GetLength(handle) != expectedSize)
             {
                 RandomAccess.SetLength(handle, expectedSize);
             }

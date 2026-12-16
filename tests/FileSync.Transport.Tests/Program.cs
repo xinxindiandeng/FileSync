@@ -556,6 +556,30 @@ var pendingBlock = dropPipeline.RequestAsync(
 // 让请求真的发出去、进入在途状态，否则测的是"还没发就断了"。
 await Task.Delay(150);
 
+// 本地 Dispose（区别于对端断线）：在途请求必须安静地以 Cancelled 结束。
+// 旧实现在 Dispose 里释放信用信号量，在途请求的 finally 再 Release() 会抛 ObjectDisposedException ——
+// 那条异常会从 RequestAsync 冒出来，违背"不抛"的契约。
+using var localPipeline = new BlockPipeline(dropConn, credits: 4, timeout: TimeSpan.FromSeconds(30));
+var localPending = localPipeline.RequestAsync(
+    new BlockRequest { Folder = "tree", Path = "a.txt", BlockIdx = 4 },
+    CancellationToken.None).AsTask();
+await Task.Delay(150);
+localPipeline.Dispose();
+
+var locallyClosed = true;
+var localStatus = BlockFetchStatus.PeerError;
+try
+{
+    localStatus = (await localPending).Status;
+}
+catch (ObjectDisposedException)
+{
+    locallyClosed = false;
+}
+
+Check("本地 Dispose：在途块判 Cancelled 且不抛 ObjectDisposedException",
+    locallyClosed && localStatus == BlockFetchStatus.Cancelled);
+
 var stopwatch = System.Diagnostics.Stopwatch.StartNew();
 await dropServing.DisposeAsync();
 var dropped = await pendingBlock;

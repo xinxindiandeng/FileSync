@@ -52,6 +52,13 @@ public sealed class DaemonData : IAsyncDisposable
     private readonly List<EventDto> _pendingEvents = [];
     private readonly HashSet<string> _scanning = new(StringComparer.Ordinal);
     private readonly Dictionary<string, FolderWatch> _watches = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// 每个文件夹一份"在途工作"的取消源：暂停/移除时取消，恢复时换新的。
+    /// 暂停原来只停调度，已经在跑的 <c>PullAsync</c> 会继续把对端内容写进本地 ——
+    /// 用户点了"暂停"，文件却还在变（审计 §66.2）。
+    /// </summary>
+    private readonly Dictionary<string, CancellationTokenSource> _folderWork = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _workSignal = new(0, int.MaxValue);
     private readonly string _configPath;
     private readonly string _dbPath;
@@ -727,6 +734,7 @@ public sealed class DaemonData : IAsyncDisposable
         var folder = FindFolder(id);
         await SetPausedAsync(folder.Id, paused: true, ct).ConfigureAwait(false);
         StopWatch(folder.Id);
+        CancelFolderWork(folder.Id);
         AddEvent("info", folder.Label, "已暂停同步");
         return new CommandResultDto(true, "已暂停");
     }
@@ -1059,12 +1067,30 @@ public sealed class DaemonData : IAsyncDisposable
 
     public PageDto<EventDto> Events(EventQueryDto query)
     {
+        // 事件里存的是**显示名**（label），客户端传的是文件夹 id：先按 id 解析出 label，
+        // 同时保留"直接传 label"的匹配（手工调用/旧客户端）。以前直接拿 id 比 label，
+        // 按文件夹筛选永远是空列表（审计 §66.2）。
+        string? folderLabel = null;
+        if (!string.IsNullOrEmpty(query.FolderId))
+        {
+            foreach (var section in _config.Folders)
+            {
+                if (string.Equals(section.Id, query.FolderId, StringComparison.OrdinalIgnoreCase))
+                {
+                    folderLabel = Label(section);
+                    break;
+                }
+            }
+        }
+
         lock (_eventGate)
         {
             var items = _events
                 .Where(e => query.Since is null || e.Seq > query.Since)
                 .Where(e => string.IsNullOrEmpty(query.Level) || e.Level == query.Level)
-                .Where(e => string.IsNullOrEmpty(query.FolderId) || e.Folder == query.FolderId)
+                .Where(e => string.IsNullOrEmpty(query.FolderId)
+                    || e.Folder == query.FolderId
+                    || (folderLabel is not null && e.Folder == folderLabel))
                 .Take(Math.Clamp(query.Limit, 1, 500))
                 .ToArray();
             return new PageDto<EventDto>(items, null);
@@ -1441,8 +1467,10 @@ public sealed class DaemonData : IAsyncDisposable
         {
             throw;
         }
-        catch (Exception ex) when (ex is StorageException or IOException or UnauthorizedAccessException)
+        catch (Exception ex)
         {
+            // 兜住所有非取消异常：漏掉一类就会让这项 journal 永远停在 Inflight
+            // （领取只认 Pending），下一次 is not 重启就是"这个文件夹再也不自动扫"。
             var delay = JournalScheduler.NextDelay(item.Attempts, TimeProvider.System);
             await scheduler.SettleAsync(
                 item,
@@ -1496,6 +1524,11 @@ public sealed class DaemonData : IAsyncDisposable
     /// </summary>
     private async ValueTask ExecutePullAsync(JournalScheduler scheduler, JournalItem item, CancellationToken ct)
     {
+        // 调用方令牌与"本文件夹暂停令牌"合流：任一取消都立刻停下（在途块发完即停，
+        // .part 留在磁盘上等下次续传）。这样"暂停"对已经在跑的同步也立即生效。
+        using var stopping = CancellationTokenSource.CreateLinkedTokenSource(ct, FolderWorkCts(item.FolderId).Token);
+        var work = stopping.Token;
+
         var folder = _config.Folders.FirstOrDefault(f => f.Id == item.FolderId);
         var modeOk = folder is not null
             && FolderModes.TryParse(folder.Mode, out var mode)
@@ -1519,7 +1552,7 @@ public sealed class DaemonData : IAsyncDisposable
         var failures = new List<string>();
         foreach (var peer in peers)
         {
-            ct.ThrowIfCancellationRequested();
+            work.ThrowIfCancellationRequested();
 
             var (host, port) = SplitPeerAddress(peer.Address);
             var request = new PeerPullRequest(
@@ -1541,7 +1574,19 @@ public sealed class DaemonData : IAsyncDisposable
             int code;
             try
             {
-                code = await PeerCommand.PullAsync(request, ct).ConfigureAwait(false);
+                code = await PeerCommand.PullAsync(request, work).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                // 只是这个文件夹被暂停/移除：任务作废并退回 Pending，**不能**把取消抛给后台循环
+                // （抛出去会让所有文件夹的自动同步一起停）。
+                await scheduler.SettleAsync(
+                    item,
+                    JournalState.Pending,
+                    "已暂停",
+                    TimeSpan.FromSeconds(1),
+                    CancellationToken.None).ConfigureAwait(false);
+                return;
             }
             catch (OperationCanceledException)
             {
@@ -1748,6 +1793,37 @@ public sealed class DaemonData : IAsyncDisposable
         }
     }
 
+    /// <summary>取该文件夹当前的工作令牌。已取消的（上次暂停留下的）不复用：令牌一旦取消就永久取消。</summary>
+    private CancellationTokenSource FolderWorkCts(string folderId)
+    {
+        lock (_stateGate)
+        {
+            if (!_folderWork.TryGetValue(folderId, out var cts) || cts.IsCancellationRequested)
+            {
+                cts = new CancellationTokenSource();
+                _folderWork[folderId] = cts;
+            }
+
+            return cts;
+        }
+    }
+
+    /// <summary>取消该文件夹正在跑的传输（暂停/移除/退出）。</summary>
+    private void CancelFolderWork(string folderId)
+    {
+        CancellationTokenSource? cts = null;
+        lock (_stateGate)
+        {
+            if (_folderWork.Remove(folderId, out var found))
+            {
+                cts = found;
+            }
+        }
+
+        // Cancel 放在锁外：它会同步执行已注册的回调，别让回调等这把锁。
+        cts?.Cancel();
+    }
+
     private bool TryBeginScan(string folderId)
     {
         lock (_stateGate)
@@ -1776,16 +1852,26 @@ public sealed class DaemonData : IAsyncDisposable
         CancellationTokenSource? background;
         Task? backgroundTask;
         FolderWatch[] watches;
+        CancellationTokenSource[] works;
         lock (_stateGate)
         {
             background = _backgroundCts;
             backgroundTask = _backgroundTask;
             watches = [.. _watches.Values];
             _watches.Clear();
+            works = [.. _folderWork.Values];
+            _folderWork.Clear();
             _scheduler = null;
         }
 
         background?.Cancel();
+
+        // 先把文件夹级传输停下来，再等后台循环：否则退出时还在写的 .part 会变成"半截但没人知道"。
+        foreach (var work in works)
+        {
+            work.Cancel();
+            work.Dispose();
+        }
         foreach (var watch in watches)
         {
             watch.Dispose();

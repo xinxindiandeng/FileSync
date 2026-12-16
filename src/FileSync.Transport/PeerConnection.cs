@@ -327,6 +327,18 @@ public sealed class PeerConnection : IAsyncDisposable
             // 写泵异常已经在 PumpAsync 内处理，这里只等它退出。
         }
 
+        // 这两条 Pipe 是我们自己创建的：不 Complete 等于把池化段留在池外，重连频繁时白涨内存。
+        // Complete 会 flush 写侧残留，半开连接上可能抛 —— 关闭路径不该因此失败。
+        try
+        {
+            _writer.Complete();
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+        {
+        }
+
+        _reader.Complete();
+
         _ssl.Dispose();
         _tcp.Dispose();
         _lifetime.Dispose();
