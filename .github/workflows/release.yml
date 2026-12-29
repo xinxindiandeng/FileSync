@@ -1,9 +1,14 @@
 name: Release
 
-# 发布版本：tag（v*）触发，编译 Windows x64 AOT 产物（Host + UI）并创建 GitHub Release。
-# 必须用 Windows runner：Host/UI 是 Windows 专用（Win32 / Avalonia 桌面），且 Native AOT
-# 不能跨 OS 编译 —— Linux/macOS runner 产不出 win-x64 的 AOT 可执行文件。
-# 与 tools/publish.ps1 等价（先 vcvars64 再 publish）：ILC 链接需要 MSVC 的 lib 路径。
+# 发布版本：tag（v*）触发；workflow_dispatch 只产 artifact，不建 Release。
+#
+# 三平台各出两个产物：
+#   fsync-host-<平台>.zip     —— daemon（FileSync.Host）
+#   fsync-desktop-<平台>.zip  —— 桌面端（FSync.Desktop，目录内带一份同次构建的 daemon）
+# 全部为 Native AOT。**AOT 不能跨 OS 编译**，所以每个平台必须在自己的 runner 上构建：
+#   windows-latest -> win-x64（ILC 链接需要 MSVC 的 lib 路径，先 call vcvars64）
+#   ubuntu-latest  -> linux-x64
+#   macos-latest   -> osx-arm64（Apple Silicon）
 on:
   push:
     tags: [ 'v*' ]
@@ -17,9 +22,29 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  windows-aot:
-    name: windows · AOT release
-    runs-on: windows-latest
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows-x64
+            rid: win-x64
+            host: FileSync.Host.exe
+            desktop: FSync.Desktop.exe
+          - os: ubuntu-latest
+            name: linux-x64
+            rid: linux-x64
+            host: FileSync.Host
+            desktop: FSync.Desktop
+          - os: macos-latest
+            name: macos-arm64
+            rid: osx-arm64
+            host: FileSync.Host
+            desktop: FSync.Desktop
+
     steps:
       - uses: actions/checkout@v4
 
@@ -27,9 +52,9 @@ jobs:
         with:
           dotnet-version: 11.0.x
 
-      # 与 publish.ps1 同一套路：在同一个 cmd 进程里 call vcvars64 && dotnet publish，
-      # 环境变量只在那个进程里生效。找不到 vcvars64 就让这一步直接失败，别静默降级。
+      # ---- Windows：ILC 链接需要 MSVC 的 lib 路径，必须在同一个 cmd 进程里 call vcvars64 ----
       - name: Publish Host + UI (AOT)
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -47,68 +72,129 @@ jobs:
             $project = $pair[0]
             $output = $pair[1]
             Write-Host "==> publish $project -> $output"
-            $line = 'call "{0}" >nul 2>&1 && dotnet publish "{1}" -c Release -r win-x64 -o "{2}" -v m --disable-build-servers' -f $vcvars, $project, $output
+            $line = 'call "{0}" >nul 2>&1 && dotnet publish "{1}" -c Release -r ${{ matrix.rid }} -o "{2}" -v m --disable-build-servers' -f $vcvars, $project, $output
             & cmd.exe /c $line
             if ($LASTEXITCODE -ne 0) { throw "发布失败：$project（exit=$LASTEXITCODE）" }
           }
 
-      # UI 目录必须带一份同一次构建的 daemon：DaemonLauncher 优先启动 UI 同目录的 exe。
-      # e_sqlite3.dll 是 Host 的原生依赖（SQLite 无法静态链进 AOT）。
+      # ---- Linux / macOS：runner 自带 clang 与 zlib，直接 publish 即可 ----
+      - name: Publish Host + UI (AOT)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for pair in "src/FileSync.Host/FileSync.Host.csproj out/aot-host" "src/FileSync.Ui/FileSync.Ui.csproj out/aot-ui"; do
+            set -- $pair
+            echo "==> publish $1 -> $2"
+            dotnet publish "$1" -c Release -r "${{ matrix.rid }}" -o "$2" -v m --disable-build-servers
+          done
+
+      # UI 目录必须带一份同一次构建的 daemon：DaemonLauncher 优先启动 UI 同目录的可执行文件。
+      # SQLite 是 Host 的原生依赖（无法静态链进 AOT），各平台的库文件名不同：
+      #   Windows: e_sqlite3.dll / Linux: libe_sqlite3.so / macOS: libe_sqlite3.dylib
       - name: Align Host into UI directory
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          foreach ($file in 'FileSync.Host.exe', 'e_sqlite3.dll') {
+          foreach ($file in '${{ matrix.host }}', 'e_sqlite3.dll') {
             $source = Join-Path 'out\aot-host' $file
             if (-not (Test-Path $source)) { throw "Host 产物缺少 $file，无法同步到 UI 目录" }
             Copy-Item $source (Join-Path 'out\aot-ui' $file) -Force
           }
-          $hostUi = (Get-Item 'out\aot-ui\FileSync.Host.exe').Length
-          $hostRef = (Get-Item 'out\aot-host\FileSync.Host.exe').Length
+          $hostUi = (Get-Item "out\aot-ui\${{ matrix.host }}").Length
+          $hostRef = (Get-Item "out\aot-host\${{ matrix.host }}").Length
           if ($hostUi -ne $hostRef) { throw "UI 目录的 Host 与 aot-host 不一致（$hostUi != $hostRef）" }
 
-      # AOT 产物冒烟：daemon 自检（--selftest）必须在发布出来的 exe 上通过。
+      - name: Align Host into UI directory
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp -f "out/aot-host/${{ matrix.host }}" "out/aot-ui/${{ matrix.host }}"
+          copied=0
+          for lib in out/aot-host/e_sqlite3.dll out/aot-host/libe_sqlite3.*; do
+            [ -e "$lib" ] || continue
+            cp -f "$lib" out/aot-ui/
+            copied=$((copied + 1))
+          done
+          if [ "$copied" -eq 0 ]; then
+            echo "Host 产物缺少 SQLite 原生库（e_sqlite3.dll / libe_sqlite3.*）" >&2
+            exit 1
+          fi
+          cmp "out/aot-host/${{ matrix.host }}" "out/aot-ui/${{ matrix.host }}"
+
+      # AOT 产物冒烟：daemon 自检（--selftest）必须在发布出来的可执行文件上通过。
       - name: Smoke test (AOT selftest)
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          & 'out\aot-host\FileSync.Host.exe' --selftest | Tee-Object -FilePath out\aot-selftest.log
+          & 'out\aot-host\${{ matrix.host }}' --selftest | Tee-Object -FilePath 'out\selftest-${{ matrix.name }}.log'
           if ($LASTEXITCODE -ne 0) { throw "AOT --selftest 失败（exit=$LASTEXITCODE）" }
 
+      - name: Smoke test (AOT selftest)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          "out/aot-host/${{ matrix.host }}" --selftest | tee "out/selftest-${{ matrix.name }}.log"
+          test "${PIPESTATUS[0]}" -eq 0
+
       - name: Package
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          Compress-Archive -Path 'out\aot-host\*' -DestinationPath 'out\fsync-host-win-x64.zip' -Force
-          Compress-Archive -Path 'out\aot-ui\*'   -DestinationPath 'out\fsync-desktop-win-x64.zip' -Force
-          $lines = foreach ($f in 'out\fsync-host-win-x64.zip', 'out\fsync-desktop-win-x64.zip') {
-            '{0}  {1}' -f (Get-FileHash $f -Algorithm SHA256).Hash.ToLowerInvariant(), (Split-Path $f -Leaf)
-          }
-          $lines | Set-Content -Path 'out\SHA256SUMS.txt' -Encoding ascii
+          Compress-Archive -Path 'out\aot-host\*' -DestinationPath "out\fsync-host-${{ matrix.name }}.zip" -Force
+          Compress-Archive -Path 'out\aot-ui\*'   -DestinationPath "out\fsync-desktop-${{ matrix.name }}.zip" -Force
           Get-ChildItem 'out\*.zip' | ForEach-Object { '{0}: {1:N1} MB' -f $_.Name, ($_.Length / 1MB) }
+
+      - name: Package
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd out/aot-host && zip -q -r "../fsync-host-${{ matrix.name }}.zip" .)
+          (cd out/aot-ui && zip -q -r "../fsync-desktop-${{ matrix.name }}.zip" .)
+          ls -l out/*.zip
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: fsync-win-x64
+          name: fsync-${{ matrix.name }}
           path: |
-            out/fsync-host-win-x64.zip
-            out/fsync-desktop-win-x64.zip
-            out/SHA256SUMS.txt
-            out/aot-selftest.log
+            out/fsync-host-${{ matrix.name }}.zip
+            out/fsync-desktop-${{ matrix.name }}.zip
+            out/selftest-${{ matrix.name }}.log
           if-no-files-found: error
 
-      # tag 推送才建 Release；workflow_dispatch 只产 artifact。
+  # tag 推送才建 Release；workflow_dispatch 只产 artifact。
+  release:
+    name: GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: fsync-*
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -l
+          sha256sum *.zip | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
       - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
-        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          gh release create "${{ github.ref_name }}" `
-            'out/fsync-host-win-x64.zip' `
-            'out/fsync-desktop-win-x64.zip' `
-            'out/SHA256SUMS.txt' `
-            --title "FSync ${{ github.ref_name }}" `
+          set -euo pipefail
+          gh release create "${{ github.ref_name }}" \
+            dist/fsync-host-*.zip dist/fsync-desktop-*.zip dist/SHA256SUMS.txt dist/selftest-*.log \
+            --title "FSync ${{ github.ref_name }}" \
             --generate-notes
-          if ($LASTEXITCODE -ne 0) { throw "gh release create 失败（exit=$LASTEXITCODE）" }
