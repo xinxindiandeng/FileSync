@@ -85,6 +85,7 @@ dotnet run --project tests/FileSync.Integration.Tests
 dotnet run --project tests/FileSync.MultiInstance.Tests
 dotnet run --project tests/FileSync.AutoSync.Tests
 dotnet run --project tests/FileSync.FaultInjection
+dotnet run --project tests/FileSync.FullChain.Tests
 dotnet run --project tests/FileSync.Ui.Core.SelfCheck
 dotnet run --project tests/FileSync.Ui.Render
 
@@ -113,6 +114,8 @@ pwsh tools/publish.ps1
 ```
 
 产物在 `out/aot-host`（daemon）与 `out/aot-ui`（桌面端 + 同源 daemon）。
+
+发布版本由 GitHub Actions 生成：推送 `v*` 标签触发 `Release` 工作流（`.github/workflows/release.yml`），在 `windows-latest` 上编译 AOT 产物、跑 `--selftest` 冒烟，并创建 GitHub Release（`fsync-host-win-x64.zip`、`fsync-desktop-win-x64.zip`、`SHA256SUMS.txt`）。
 脚本会先停掉占用进程、清空输出目录，并保证两端来自同一次构建。
 
 ## 文档

@@ -345,7 +345,25 @@ static int FreePort()
     return port;
 }
 
-static string? Read(string path) => File.Exists(path) ? File.ReadAllText(path) : null;
+static string? Read(string path)
+{
+    // 轮询助手：目标端文件可能正处在替换窗口里（原子写把新文件改名到位 / daemon 正在写），
+    // 此时 File.Exists 刚为真，ReadAllText 却会抛共享冲突（Windows runner 实测：
+    // "The process cannot access the file ... because it is being used by another process"）。
+    // 轮询语义里这就是"还没就绪" —— 返回 null 让调用方下一轮再试，而不是整个测试进程崩掉。
+    try
+    {
+        return File.Exists(path) ? File.ReadAllText(path) : null;
+    }
+    catch (IOException)
+    {
+        return null;
+    }
+    catch (UnauthorizedAccessException)
+    {
+        return null;
+    }
+}
 
 static string Describe((int Exit, string Out, string Err) pull) =>
     $"exit={pull.Exit} out={pull.Out.Trim()} err={pull.Err.Trim()}";
