@@ -204,24 +204,26 @@ internal static class TransportFullChainChecks
 
         var data = TestLink.RandomBytes(4 << 20, 42);
         var p = CdcParams.ForFileSize(data.Length);
-        var cuts = new int[512];
+        var cuts = new int[4096];
         var cutCount = FastCdc.Split(data, p, cuts);
-        if (cutCount == 0)
-        {
-            cuts[0] = data.Length;
-            cutCount = 1;
-        }
 
-        var starts = new int[cutCount];
-        var lengths = new int[cutCount];
-        var hashes = new BlockHash[cutCount];
+        // FastCdc.Split 的契约：切点**不含**末尾，末尾由调用方按文件长度补齐。
+        // 少补这一处会丢掉最后一段（CI 实测：4 MiB 只切出 11 个内部切点，末块被截掉）。
+        var ends = new int[cutCount + 1];
+        cuts.AsSpan(0, cutCount).CopyTo(ends);
+        ends[cutCount] = data.Length;
+        var blockCount = ends.Length;
+
+        var starts = new int[blockCount];
+        var lengths = new int[blockCount];
+        var hashes = new BlockHash[blockCount];
         var prev = 0;
-        for (var i = 0; i < cutCount; i++)
+        for (var i = 0; i < blockCount; i++)
         {
             starts[i] = prev;
-            lengths[i] = cuts[i] - prev;
+            lengths[i] = ends[i] - prev;
             hashes[i] = BlockHasher.Compute(data.AsSpan(prev, lengths[i]));
-            prev = cuts[i];
+            prev = ends[i];
         }
 
         var link = await TestLink.OpenBlockLinkAsync(async (conn, request, ct) =>
@@ -239,8 +241,8 @@ internal static class TransportFullChainChecks
         await using (link)
         {
             var assembled = new byte[data.Length];
-            var results = new bool[cutCount];
-            var tasks = Enumerable.Range(0, cutCount).Select(i => Task.Run(async () =>
+            var results = new bool[blockCount];
+            var tasks = Enumerable.Range(0, blockCount).Select(i => Task.Run(async () =>
             {
                 var request = new BlockRequest
                 {
@@ -274,13 +276,13 @@ internal static class TransportFullChainChecks
             var assembledDigest = SHA256.HashData(assembled);
             Suite.Check(
                 "全链路：CDC 切块 → 逐块传输 → 重组（逐块 Ok）",
-                completed && cutCount > 0 && results.All(x => x),
-                $"chunks={cutCount} ok={results.Count(x => x)}/{cutCount}");
+                completed && blockCount > 0 && results.All(x => x),
+                $"chunks={blockCount} ok={results.Count(x => x)}/{blockCount}");
             Suite.Check(
                 "全链路：重组结果与原文件逐字节一致（含整文件 SHA-256）",
                 assembled.AsSpan().SequenceEqual(data) && assembledDigest.AsSpan().SequenceEqual(originalDigest));
 
-            Suite.Metric("fullchain_chunks", $"{cutCount}");
+            Suite.Metric("fullchain_chunks", $"{blockCount}");
             Suite.Metric("fullchain_bytes", $"{data.Length}");
         }
     }

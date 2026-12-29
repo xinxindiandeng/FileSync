@@ -126,7 +126,10 @@ internal static class ConcurrencyAndPerfChecks
         Suite.Check("令牌桶：默认容量 = max(rate, 1 MiB)", bucket.Capacity == TokenBucket.MinCapacity);
 
         var drained = bucket.TryConsume(1 << 20);
-        Suite.Check("令牌桶：初始可一次取满容量", drained && bucket.Tokens <= 1, $"tokens={bucket.Tokens:F1}");
+        // 取满之后桶按速率继续回填：从构造到扣减只要隔几毫秒就会补上几百字节（实测 67–127 B）。
+        // 所以断言只锁"没有凭空多给"：残余 < 64 KiB（约 64 ms 的回填量），不是 == 0。
+        Suite.Check("令牌桶：初始可一次取满容量（残余 < 64 KiB 回填量）",
+            drained && bucket.Tokens < 64 * 1024, $"tokens={bucket.Tokens:F1}");
 
         var sw = Stopwatch.StartNew();
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
