@@ -115,8 +115,17 @@ pwsh tools/publish.ps1
 
 产物在 `out/aot-host`（daemon）与 `out/aot-ui`（桌面端 + 同源 daemon）。
 
-发布版本由 GitHub Actions 生成：推送 `v*` 标签触发 `Release` 工作流（`.github/workflows/release.yml`），在 `windows-latest` 上编译 AOT 产物、跑 `--selftest` 冒烟，并创建 GitHub Release（`fsync-host-win-x64.zip`、`fsync-desktop-win-x64.zip`、`SHA256SUMS.txt`）。
-脚本会先停掉占用进程、清空输出目录，并保证两端来自同一次构建。
+旧版本地脚本 `pwsh tools/publish.ps1` 只编 Windows；脚本会先停掉占用进程、清空输出目录，并保证两端来自同一次构建。产物在 `out/aot-host`（daemon）与 `out/aot-ui`（桌面端 + 同源 daemon）。
+
+发布版本由 GitHub Actions 生成：推送 `v*` 标签触发 `Release` 工作流（`.github/workflows/release.yml`），矩阵在各自 runner 上编译三平台 Native AOT 产物（AOT 不能跨 OS 编译）并跑 `--selftest` 冒烟，全部通过后创建 GitHub Release：
+
+| 平台 | 资产 |
+|---|---|
+| windows-latest → `win-x64` | `fsync-host-windows-x64.zip`、`fsync-desktop-windows-x64.zip` |
+| ubuntu-latest → `linux-x64` | `fsync-host-linux-x64.zip`、`fsync-desktop-linux-x64.zip` |
+| macos-latest → `osx-arm64` | `fsync-host-macos-arm64.zip`、`fsync-desktop-macos-arm64.zip` |
+
+另附 `SHA256SUMS.txt` 与三份 `selftest-<平台>.log`。`workflow_dispatch` 只产 artifact，不建 Release。
 
 ## 文档
 
