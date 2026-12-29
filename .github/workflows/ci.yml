@@ -48,6 +48,7 @@ jobs:
       # 全链路：协议边界矩阵 → 能力/准入/共享策略 → TLS 握手 → 块流水线（乱序/重复/哈希不符/
       # 超时/取消/断连/管线关闭）→ 信用窗口并发 → 性能/GC/延迟。纯回环 + 内存，不碰文件系统。
       - name: Full-chain tests
+        timeout-minutes: 15
         run: dotnet run --project tests/FileSync.FullChain.Tests -c Debug
 
       # 多实例 + 并发：同机跑 2~3 个真实 Host 进程（多开、并发拉取、三端收敛、冲突双保留）。
@@ -90,6 +91,7 @@ jobs:
         run: dotnet tests/FileSync.Integration.Tests/bin/Debug/net11.0/FileSync.Integration.Tests.dll
 
       - name: Full-chain tests
+        timeout-minutes: 15
         run: dotnet tests/FileSync.FullChain.Tests/bin/Debug/net11.0/FileSync.FullChain.Tests.dll
 
       - name: Auto-sync tests

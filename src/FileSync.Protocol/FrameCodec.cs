@@ -175,6 +175,21 @@ public sealed class FrameReader
                 $"缓冲 {buffer.Memory.Length} B 小于帧声明的 {header.Length} B");
         }
 
+        // 零长度 payload 是合法帧（如空载荷的 Ping/Close）：它不产生任何可读字节，
+        // 必须在这一步直接收尾，不能落到下面的 ReadAtLeastAsync(…, 0)。
+        // ⚠ 后者第一步是 await src.ReadAsync()，没有后续帧时会一直等（或等 EOF）：
+        // 对端"发空帧 → 等回应"就是双方互等 —— 这是实测挂死过的一条路径。
+        if (header.Length == 0)
+        {
+            if (Crc32C.Compute(ReadOnlySpan<byte>.Empty) != header.Crc32C)
+            {
+                return FrameReadResult.BadChecksum;
+            }
+
+            LastHeader = header;
+            return FrameReadResult.Ok;
+        }
+
         var payloadBuffer = await ReadAtLeastAsync(src, header.Length, ct)
             .ConfigureAwait(false);
 
@@ -211,6 +226,12 @@ public sealed class FrameReader
         int minimum,
         CancellationToken ct)
     {
+        // 兜底：minimum <= 0 时"已够"是立即成立的，不能先 await 一段数据（见 ReadAsync 的零长度分支）。
+        if (minimum <= 0)
+        {
+            return new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: false, isCompleted: false);
+        }
+
         while (true)
         {
             var result = await src.ReadAsync(ct).ConfigureAwait(false);
