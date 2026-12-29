@@ -156,9 +156,13 @@ internal static class HostSelfTest
 
         // 热重载走 ConfigLoader.Parse（解析已读到的文本），不走 LoadAsync（会再读一次文件）。
         // 两条路径必须同一套校验与文案，否则"文件加载能过、热重载判死"只会在改配置时暴露。
+        // 夹具用平台绝对路径：Windows 的 C:/data 在 Unix 上不是绝对路径（Path.IsPathFullyQualified=false）。
+        // 否则非 Windows 上两条断言都会先撞"必须是绝对路径"，重复 id 那条会被误判通过。
+        static string AbsPath(string leaf) => OperatingSystem.IsWindows() ? $"C:/{leaf}" : $"/{leaf}";
+
         Check("配置：文本解析与文件读取同一套校验", () =>
             ConfigLoader.Parse(
-                    """{"folders":[{"id":"f1","path":"C:/data","mode":"sendReceive"}]}""")
+                    $$"""{"folders":[{"id":"f1","path":"{{AbsPath("data")}}","mode":"sendReceive"}]}""")
                 .Folders is [{ Id: "f1" }]);
 
         Check("配置：文本解析同样执行语义校验（重复 id 判死）", () =>
@@ -166,7 +170,7 @@ internal static class HostSelfTest
             try
             {
                 ConfigLoader.Parse(
-                    """{"folders":[{"id":"dup","path":"C:/a"},{"id":"dup","path":"C:/b"}]}""");
+                    $$"""{"folders":[{"id":"dup","path":"{{AbsPath("a")}}"},{"id":"dup","path":"{{AbsPath("b")}}"}]}""");
                 return false;
             }
             catch (ConfigException)
