@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    全链路自检（跨平台）：协议边界矩阵 → 能力/准入/共享策略 → TLS 握手 → 块流水线 →
+    并发/线程调度 → 性能/GC/延迟。
+    不引入测试框架：`dotnet run` 即可，退出码非 0 即失败；CI 在 windows / ubuntu / macos 都跑。
+    只引用被测层（Core / Protocol / Transport），不引用 Host / UI。
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>FileSync.FullChain.Tests</RootNamespace>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\FileSync.Core\FileSync.Core.csproj" />
+    <ProjectReference Include="..\..\src\FileSync.Protocol\FileSync.Protocol.csproj" />
+    <ProjectReference Include="..\..\src\FileSync.Transport\FileSync.Transport.csproj" />
+  </ItemGroup>
+</Project>

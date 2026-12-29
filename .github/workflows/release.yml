@@ -1,0 +1,114 @@
+name: Release
+
+# 发布版本：tag（v*）触发，编译 Windows x64 AOT 产物（Host + UI）并创建 GitHub Release。
+# 必须用 Windows runner：Host/UI 是 Windows 专用（Win32 / Avalonia 桌面），且 Native AOT
+# 不能跨 OS 编译 —— Linux/macOS runner 产不出 win-x64 的 AOT 可执行文件。
+# 与 tools/publish.ps1 等价（先 vcvars64 再 publish）：ILC 链接需要 MSVC 的 lib 路径。
+on:
+  push:
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-aot:
+    name: windows · AOT release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+
+      # 与 publish.ps1 同一套路：在同一个 cmd 进程里 call vcvars64 && dotnet publish，
+      # 环境变量只在那个进程里生效。找不到 vcvars64 就让这一步直接失败，别静默降级。
+      - name: Publish Host + UI (AOT)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path $vswhere)) { throw "找不到 vswhere.exe：$vswhere" }
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw '未找到带 C++ 工具链的 Visual Studio 实例' }
+          $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
+          if (-not (Test-Path $vcvars)) { throw "找不到 vcvars64.bat：$vcvars" }
+
+          foreach ($pair in @(
+              @('src\FileSync.Host\FileSync.Host.csproj', 'out\aot-host'),
+              @('src\FileSync.Ui\FileSync.Ui.csproj', 'out\aot-ui'))) {
+            $project = $pair[0]
+            $output = $pair[1]
+            Write-Host "==> publish $project -> $output"
+            $line = 'call "{0}" >nul 2>&1 && dotnet publish "{1}" -c Release -r win-x64 -o "{2}" -v m --disable-build-servers' -f $vcvars, $project, $output
+            & cmd.exe /c $line
+            if ($LASTEXITCODE -ne 0) { throw "发布失败：$project（exit=$LASTEXITCODE）" }
+          }
+
+      # UI 目录必须带一份同一次构建的 daemon：DaemonLauncher 优先启动 UI 同目录的 exe。
+      # e_sqlite3.dll 是 Host 的原生依赖（SQLite 无法静态链进 AOT）。
+      - name: Align Host into UI directory
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($file in 'FileSync.Host.exe', 'e_sqlite3.dll') {
+            $source = Join-Path 'out\aot-host' $file
+            if (-not (Test-Path $source)) { throw "Host 产物缺少 $file，无法同步到 UI 目录" }
+            Copy-Item $source (Join-Path 'out\aot-ui' $file) -Force
+          }
+          $hostUi = (Get-Item 'out\aot-ui\FileSync.Host.exe').Length
+          $hostRef = (Get-Item 'out\aot-host\FileSync.Host.exe').Length
+          if ($hostUi -ne $hostRef) { throw "UI 目录的 Host 与 aot-host 不一致（$hostUi != $hostRef）" }
+
+      # AOT 产物冒烟：daemon 自检（--selftest）必须在发布出来的 exe 上通过。
+      - name: Smoke test (AOT selftest)
+        shell: pwsh
+        run: |
+          & 'out\aot-host\FileSync.Host.exe' --selftest | Tee-Object -FilePath out\aot-selftest.log
+          if ($LASTEXITCODE -ne 0) { throw "AOT --selftest 失败（exit=$LASTEXITCODE）" }
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Compress-Archive -Path 'out\aot-host\*' -DestinationPath 'out\fsync-host-win-x64.zip' -Force
+          Compress-Archive -Path 'out\aot-ui\*'   -DestinationPath 'out\fsync-desktop-win-x64.zip' -Force
+          $lines = foreach ($f in 'out\fsync-host-win-x64.zip', 'out\fsync-desktop-win-x64.zip') {
+            '{0}  {1}' -f (Get-FileHash $f -Algorithm SHA256).Hash.ToLowerInvariant(), (Split-Path $f -Leaf)
+          }
+          $lines | Set-Content -Path 'out\SHA256SUMS.txt' -Encoding ascii
+          Get-ChildItem 'out\*.zip' | ForEach-Object { '{0}: {1:N1} MB' -f $_.Name, ($_.Length / 1MB) }
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: fsync-win-x64
+          path: |
+            out/fsync-host-win-x64.zip
+            out/fsync-desktop-win-x64.zip
+            out/SHA256SUMS.txt
+            out/aot-selftest.log
+          if-no-files-found: error
+
+      # tag 推送才建 Release；workflow_dispatch 只产 artifact。
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gh release create "${{ github.ref_name }}" `
+            'out/fsync-host-win-x64.zip' `
+            'out/fsync-desktop-win-x64.zip' `
+            'out/SHA256SUMS.txt' `
+            --title "FSync ${{ github.ref_name }}" `
+            --generate-notes
+          if ($LASTEXITCODE -ne 0) { throw "gh release create 失败（exit=$LASTEXITCODE）" }
