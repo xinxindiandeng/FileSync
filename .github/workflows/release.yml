@@ -192,6 +192,9 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          # release job 不 checkout（只下载 artifact）：不给 GH_REPO 时 gh 会去找 .git，
+          # 报 `failed to run git: fatal: not a git repository`。
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           gh release create "${{ github.ref_name }}" \
