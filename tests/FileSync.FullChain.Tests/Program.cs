@@ -11,6 +11,7 @@ await ProtocolBoundaryChecks.RunAsync();
 PolicyAndSecurityChecks.Run();
 await TransportFullChainChecks.RunAsync();
 await ConcurrencyAndPerfChecks.RunAsync();
+await SchedulingAndGcChecks.RunAsync();
 
 sw.Stop();
 Console.WriteLine($"\nelapsed={sw.Elapsed.TotalSeconds:F1}s");

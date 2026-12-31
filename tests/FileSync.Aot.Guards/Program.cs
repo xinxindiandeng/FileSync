@@ -69,6 +69,20 @@ var wrongAot = Directory.EnumerateFiles(srcRoot, "*.csproj", SearchOption.AllDir
     .ToList();
 Check("PublishAot=true 只出现在 Host", wrongAot.Count == 0, string.Join(", ", wrongAot));
 
+// 4. 安全 §19.1：IPC 命名管道必须按当前用户隔离。删掉 CurrentUserOnly 不会让编译失败，
+//    只会让同机其它用户能连上 daemon —— 只能静态守住（这段守卫跑在 CI 的 windows · full）。
+var pipeServers = Directory.EnumerateFiles(srcRoot, "*.cs", SearchOption.AllDirectories)
+    .Where(f => File.ReadAllText(f).Contains("new NamedPipeServerStream(", StringComparison.Ordinal))
+    .ToList();
+var unguarded = pipeServers
+    .Where(f => !File.ReadAllText(f).Contains("PipeOptions.CurrentUserOnly", StringComparison.Ordinal))
+    .Select(Path.GetFileName)
+    .ToList();
+Check(
+    $"IPC 命名管道服务端全部按当前用户隔离（{pipeServers.Count} 处）",
+    pipeServers.Count > 0 && unguarded.Count == 0,
+    pipeServers.Count == 0 ? "未找到 NamedPipeServerStream，守卫失效" : string.Join(", ", unguarded) + " 缺少 PipeOptions.CurrentUserOnly");
+
 Console.WriteLine(failures == 0 ? $"反射断言通过：{checks} 项" : $"反射断言失败：{failures}/{checks} 项");
 return failures == 0 ? 0 : 1;
 

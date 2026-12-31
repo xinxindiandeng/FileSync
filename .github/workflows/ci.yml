@@ -1,9 +1,12 @@
 name: CI
 
-# 三平台验证：Protocol、Transport、多实例并发（MultiInstance）在 Windows/Linux/macOS 都跑。macOS 的 TLS 栈
+# 三平台验证：Protocol、Transport、多实例并发（MultiInstance）在 Windows/Linux 都跑。macOS 的 TLS 栈
 # （Apple SecureTransport）没有 1.3，握手会协商到 1.2（见审计 §57/§58，不是失败）。
 # Core 及其它文件系统相关层依赖 NTFS FileId、USN、user32 与 Win32 路径语义，只能在 Windows 上跑
 # （见 README「许可/平台」与审计 §56/§57）。
+#
+# macOS 暂时不跑（§69.2 #3：托管 macOS runner 容量紧张，5 次里 3 次排队 15 分钟后被取消，
+# 反复重试只能等）。恢复方式：把 macos-latest 加回下面的 matrix.os。
 on:
   push:
     branches: [ main, ci ]
@@ -28,7 +31,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        # macOS 暂时跳过（runner 排队 15 分钟被取消，见文件头注释）；恢复只需加回 macos-latest。
+        os: [windows-latest, ubuntu-latest]
     steps:
       - uses: actions/checkout@v4
 
@@ -102,6 +106,10 @@ jobs:
 
       - name: Ui render
         run: dotnet tests/FileSync.Ui.Render/bin/Debug/net11.0/FileSync.Ui.Render.dll
+
+      # 静态守卫：IPC 管道必须 CurrentUserOnly、PublishAot 只允许 Host、DTO 全部注册进 JSON 源生成。
+      - name: AOT guards
+        run: dotnet tests/FileSync.Aot.Guards/bin/Debug/net11.0/FileSync.Aot.Guards.dll
 
       - name: Host selftest
         run: dotnet src/FileSync.Host/bin/Debug/net11.0/FileSync.Host.dll --selftest
