@@ -271,7 +271,14 @@ internal static class PeerCommand
 
             // 索引不再"启动时算一次、此后再也不变"：FSW → 去抖 → 重扫，连接永远读最新快照。
             // 用 identity.Short 作为扫描写入的 device 列（与 --scan 的口径一致）。
-            using var refresher = new ServeIndexRefresher(store, folder, identity.Id.Short, db, request.ConfigPath, snapshot);
+            //
+            // allowDelete 与 --delete 同一道闸：receiveOnly 上面已经拒绝启动，这里只剩权威轴。
+            // 不判它的话，mirror/backup 的从端会把"本地被删"当成事实外传 —— 而 authority 的整个意义
+            // 就是"从端的本地改动不传播"。启动时算一次：authority 变化本来就要重启。
+            _ = Authority.TryParseDevice(config.Device.Id, out var selfDevice);
+            var allowDelete = Authority.AllowDelete(ResolveAuthority(config, folder.Id), selfDevice);
+            using var refresher = new ServeIndexRefresher(
+                store, folder, identity.Id.Short, db, request.ConfigPath, snapshot, allowDelete);
             refresher.Start();
 
             ConsoleOut.Line($"peer-id: {identity.DisplayId}");

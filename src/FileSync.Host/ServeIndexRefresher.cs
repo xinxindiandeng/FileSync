@@ -12,6 +12,9 @@ namespace FileSync.Host;
 /// 每发布一份快照就 <see cref="Seq"/> +1 并唤醒所有等待方：客户端的长轮询（<c>IndexWatch</c>）
 /// 靠这一个序号把"远端什么时候变了"变成事件级通知，而不是等下一个轮询间隔。
 ///
+/// 一轮 = 扫描落库 + 删除核对（<see cref="SweepMissingAsync"/>）+ 重建快照。启动时主动跑一轮
+/// （见 <see cref="Start"/>），所以"serve 停机期间的增删"也会被这一轮补上，不必等下一次文件事件。
+///
 /// <c>ponytail:</c> 这里每轮跑 <see cref="FullScanner"/> 而不是 USN 增量：先把"改完文件对端能看见"
 /// 闭环。已知上限：大目录（10 万级）一轮全扫要数百 ms～数秒，事件密集时会持续占一个线程；
 /// 实测不够快再换增量扫描（USN 会话在 <c>FileSync.Scanner</c> 已有）。
@@ -29,6 +32,7 @@ internal sealed class ServeIndexRefresher : IDisposable
     private readonly ulong _deviceId;
     private readonly string _dbPath;
     private readonly string? _configPath;
+    private readonly bool _allowDelete;
     private readonly CancellationTokenSource _cts = new();
     private readonly SemaphoreSlim _wake = new(0, 1);
     private readonly FswWatcher _watcher = new();
@@ -48,19 +52,26 @@ internal sealed class ServeIndexRefresher : IDisposable
     private TaskCompletionSource _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private bool _disposed;
 
+    /// <param name="allowDelete">
+    /// 本根是否允许把"磁盘上没了"写成墓碑。与 <c>--delete</c> 同一道闸（receiveOnly / authority 从端），
+    /// 否则镜像副本的本地删除会被当成事实传给所有设备 —— 那正是 <c>Authority</c> 存在的理由。
+    /// 启动时算一次：这两条都是"改配置要重启"的配置项，服务期间不会变。
+    /// </param>
     public ServeIndexRefresher(
         IndexStore store,
         FolderRow folder,
         ulong deviceId,
         string dbPath,
         string? configPath,
-        IndexSnapshot initial)
+        IndexSnapshot initial,
+        bool allowDelete = true)
     {
         _store = store;
         _folder = folder;
         _deviceId = deviceId;
         _dbPath = dbPath;
         _configPath = configPath;
+        _allowDelete = allowDelete;
         _current = new VersionedIndex(initial, 1);
         _loop = Task.Run(() => RunAsync(_cts.Token));
     }
@@ -136,13 +147,18 @@ internal sealed class ServeIndexRefresher : IDisposable
         {
             ConsoleOut.Error($"索引自动刷新未启用（监视 {_folder.LocalPath} 失败）：{ex.Message}");
         }
+
+        // 启动即对账：索引可能停在"上次 serve 退出那一刻"，而停机期间的增删不会留下任何 FSW 事件。
+        // 主动唤醒一轮，让新增靠扫描、删除靠扫描后的磁盘核对补齐 —— 否则停机期间删掉的文件
+        // 会作为幽灵条目永远留在索引里（对端每次都要不到它的块）。
+        Signal();
     }
 
     /// <summary>
     /// FSW 事件只做两件事：删除类事件记下相对路径（扫描**不会**推墓碑，见 ScanIngestor「只做 upsert」），
     /// 其余触发一轮扫描。
-    /// <c>ponytail:</c> 删除的可靠性来自 FSW 事件；缓冲区溢出时丢的删除会一直留在索引里，
-    /// 直到手动 <c>--delete</c>。USN 增量上线后由它兜底。
+    /// 删除意图走这里只是"快"：事件丢了（缓冲区溢出、停机期间的删除）由每轮扫描后的
+    /// <see cref="SweepMissingAsync"/> 按磁盘事实兜底，所以这里丢一条不再等于索引永远错下去。
     /// </summary>
     private void OnEvent(ChangeEvent change)
     {
@@ -243,6 +259,14 @@ internal sealed class ServeIndexRefresher : IDisposable
                     }
                 }
 
+                // 扫完之后按**磁盘事实**补删除：FSW 是删除意图的正常来源，但它会丢事件
+                // （缓冲区溢出、serve 停机、网络盘不报事件）。丢了就再没有第二次机会，
+                // 索引里会留下"磁盘上已经不存在的"幽灵条目。
+                if (_allowDelete && summary.SkippedDirectories == 0)
+                {
+                    await SweepMissingAsync(ct).ConfigureAwait(false);
+                }
+
                 // 带墓碑：删除也要靠它传给对端。
                 var next = await IndexSnapshot.BuildAsync(
                         _store,
@@ -276,6 +300,63 @@ internal sealed class ServeIndexRefresher : IDisposable
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// 把"索引里有、磁盘上没有"的条目写成墓碑（补 FSW 丢掉的删除）。
+    ///
+    /// 判据是**磁盘事实**（逐条 <c>File/Directory.Exists</c>），不是"这轮扫描没产出它"：
+    /// 后者与"这个目录没读权限"无法区分，一次 ACL 故障就会变成"全盘删除同步到所有设备"。
+    /// 这条界限由调用方守 —— 只有 <c>SkippedDirectories == 0</c>（扫描完整）时才走到这里。
+    /// 目录连同整棵子树写墓碑，理由同 <c>--delete</c>：只写目录行会让子行"活着"，下一轮又被当成新增推回来。
+    /// </summary>
+    /// <returns>本次写入的墓碑数（0 表示索引与磁盘一致）。</returns>
+    private async ValueTask<int> SweepMissingAsync(CancellationToken ct)
+    {
+        var live = await IndexSnapshot
+            .BuildAsync(_store, _folder, provider: null, ct)
+            .ConfigureAwait(false);
+        var root = _folder.LocalPath;
+        var written = 0;
+
+        // 目录先做：子树一次处理完，下面的文件循环对已墓碑的行是幂等空转（返回 false 不计数）。
+        foreach (var dir in live.Directories)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (Directory.Exists(PathGuard.Join(root, dir.Path)))
+            {
+                continue;
+            }
+
+            written += await _store.MarkDeletedSubtreeAsync(dir.Row.Id, _deviceId, ct).ConfigureAwait(false);
+        }
+
+        foreach (var file in live.Files)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (File.Exists(PathGuard.Join(root, file.Path)))
+            {
+                continue;
+            }
+
+            // 版本必须前进，否则墓碑与被它覆盖的版本相等，对端判 Equal，删除永远传不出去。
+            // 与 --delete 同一套编码，不另写一份。
+            var bumped = FileVersion.TryDecode(file.Row.Version, out var version)
+                ? FileVersion.Encode(new FileVersion(version.Vector.Increment(_deviceId), version.MtimeUtcTicks))
+                : FileVersion.Encode(new FileVersion(VersionVector.Empty, 0));
+
+            if (await _store.MarkDeletedAsync(file.Row.Id, bumped, ct).ConfigureAwait(false))
+            {
+                written++;
+            }
+        }
+
+        if (written > 0)
+        {
+            ConsoleOut.Line($"索引核对：磁盘上已不存在的 {written} 条 → 已写墓碑（删除会传播给对端）");
+        }
+
+        return written;
     }
 
     public void Dispose()

@@ -119,6 +119,36 @@ try
         Read(Path.Combine(dstTomb, "revive.txt")) ?? "<缺失>");
     await StopAsync(nodeTomb.Serve);
 
+    // ---------- ⑤ serve 停机期间的删除（幽灵条目）----------
+    // FSW 只在 serve 运行期间看得见删除；停机期间删掉的文件不留任何事件。
+    // 旧实现只信 FSW 事件，索引里就留下"磁盘上已经没有"的幽灵条目：对端永远以为文件还在。
+    Console.WriteLine("== 停机期间删除（幽灵条目）==");
+    var (homeGhostS, srcGhost) = NewHome(root, "GS", new string('6', 52));
+    var (homeGhostC, dstGhost) = NewHome(root, "GC", new string('7', 52));
+
+    await File.WriteAllTextAsync(Path.Combine(srcGhost, "stays.txt"), "keep");
+    await File.WriteAllTextAsync(Path.Combine(srcGhost, "gone.txt"), "bye");
+    Check("停机删除前置：源端扫描成功", (await ScanAsync(homeGhostS, srcGhost)).Exit == 0);
+
+    var nodeGhost = await StartServeNodeAsync(homeGhostS, srcGhost, "ghost");
+    var ghostBase = await PullAsync(homeGhostC, dstGhost, nodeGhost.Port, nodeGhost.PeerId);
+    Check("停机删除前置：基线已同步",
+        ghostBase.Exit == 0 && Read(Path.Combine(dstGhost, "gone.txt")) == "bye",
+        Describe(ghostBase));
+
+    // 关键：serve 停下之后才删 —— 这段时间没有任何 FSW 事件可依赖。
+    await StopAsync(nodeGhost.Serve);
+    File.Delete(Path.Combine(srcGhost, "gone.txt"));
+
+    var nodeGhost2 = await StartServeNodeAsync(homeGhostS, srcGhost, "ghost2");
+    var swept = await PullUntilAsync(
+        () => !File.Exists(Path.Combine(dstGhost, "gone.txt")),
+        () => PullAsync(homeGhostC, dstGhost, nodeGhost2.Port, nodeGhost2.PeerId),
+        TimeSpan.FromSeconds(20));
+    Check("serve 重启后：停机期间的删除被核对成墓碑并传到对端", swept, "目标端 gone.txt 仍在（幽灵条目）");
+    Check("停机删除：没被删的文件不受影响", Read(Path.Combine(dstGhost, "stays.txt")) == "keep");
+    await StopAsync(nodeGhost2.Serve);
+
     // ---------- ③ .part 跨会话续传（P0-3）----------
     // 判据是**第二段传输量**，不是"最终文件对不对"—— 整份重传也能让内容正确。
     // 用独立的一对 home：这一段的成败不能被"serve 什么时候扫到大文件"决定。
