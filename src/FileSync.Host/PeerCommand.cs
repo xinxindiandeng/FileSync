@@ -411,9 +411,14 @@ internal static class PeerCommand
                     // 对端据此在界面上标"只读"，而不是靠猜 —— 协议里没有这个帧时它只是不发而已。
                     await AdvertiseShareAsync(connection, folder, decision, identity, ct).ConfigureAwait(false);
 
-                    var sent = await SendIndexAsync(connection, refresher.Current, ct).ConfigureAwait(false);
+                    // 快照与序号一起取（CurrentVersioned）：客户端会拿这个序号当"我拉到的是这一版"，
+                    // 分两次读会把下一版的序号配给这一版的索引。
+                    var current = refresher.CurrentVersioned;
+                    var sent = await SendIndexAsync(connection, current.Snapshot, (ulong)current.Seq, ct)
+                        .ConfigureAwait(false);
                     ConsoleOut.Line(
-                        $"索引已发送：{sent} 批 / {refresher.Current.Files.Count + refresher.Current.Directories.Count} 条");
+                        $"索引已发送：{sent} 批 / {current.Snapshot.Files.Count + current.Snapshot.Directories.Count} 条" +
+                        $"（快照序号 {current.Seq}）");
 
                     var served = 0;
                     var failed = 0;
@@ -594,6 +599,7 @@ internal static class PeerCommand
             $"[watch] 常驻拉取 {target} ← {request.Host}:{request.Port}，等待通知（保底 {interval.TotalSeconds:F0} s），Ctrl+C 结束");
 
         var lastOk = true;
+        var round = new PullRoundState();
         try
         {
             while (!ct.IsCancellationRequested)
@@ -601,7 +607,7 @@ internal static class PeerCommand
                 int code;
                 try
                 {
-                    code = await PullOnceAsync(request, ct).ConfigureAwait(false);
+                    code = await PullOnceAsync(request, ct, round).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -629,7 +635,7 @@ internal static class PeerCommand
                 {
                     if (code == 0)
                     {
-                        await WaitForNextRoundAsync(request, interval, wake, ct).ConfigureAwait(false);
+                        await WaitForNextRoundAsync(request, interval, round.IndexSeq, wake, ct).ConfigureAwait(false);
                     }
                     else
                     {
@@ -662,12 +668,13 @@ internal static class PeerCommand
     private static async Task WaitForNextRoundAsync(
         PeerPullRequest request,
         TimeSpan interval,
+        ulong knownSeq,
         SemaphoreSlim wake,
         CancellationToken ct)
     {
         using var watchCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         using var localCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var watch = WatchForChangeAsync(request, interval, watchCts.Token);
+        var watch = WatchForChangeAsync(request, interval, knownSeq, watchCts.Token);
         var local = wake.WaitAsync(localCts.Token);
         _ = await Task.WhenAny(watch, local).ConfigureAwait(false);
 
@@ -695,9 +702,13 @@ internal static class PeerCommand
     /// 挂在对端上等索引变化。**对端不支持通知、连不上、这一轮链路断了，都退回固定间隔**——
     /// 轮询仍然保留为正确性兜底，只是不再承担"发现延迟"。
     /// </summary>
-    private static async Task WatchForChangeAsync(PeerPullRequest request, TimeSpan interval, CancellationToken ct)
+    private static async Task WatchForChangeAsync(
+        PeerPullRequest request,
+        TimeSpan interval,
+        ulong knownSeq,
+        CancellationToken ct)
     {
-        if (await TryWatchAsync(request, interval, ct).ConfigureAwait(false))
+        if (await TryWatchAsync(request, interval, knownSeq, ct).ConfigureAwait(false))
         {
             return;
         }
@@ -710,7 +721,16 @@ internal static class PeerCommand
     /// 拿不到通知时返回 false（调用方退回固定间隔），常见原因是老 daemon 没有 <c>index-watch</c>
     /// 能力位、或对端不在线。
     /// </summary>
-    private static async Task<bool> TryWatchAsync(PeerPullRequest request, TimeSpan interval, CancellationToken ct)
+    /// <param name="knownSeq">
+    /// 上一轮拉取到的索引快照序号。**必须用它而不是"连上后再问一个当前值"**：后者会把
+    /// "拉完到建好通知"这段时间里发生的远端改动当成基线，那一轮改动就永远收不到通知
+    /// （CI 首跑就是这么红的）。0 表示对端没给序号（老 daemon），此时才退化为先探一次当前值。
+    /// </param>
+    private static async Task<bool> TryWatchAsync(
+        PeerPullRequest request,
+        TimeSpan interval,
+        ulong knownSeq,
+        CancellationToken ct)
     {
         if (!TryParsePeer(request.PeerId, out var peerId))
         {
@@ -782,12 +802,13 @@ internal static class PeerCommand
             {
                 var folderId = FirstNonEmpty(request.FolderId, DeriveFolderId(Path.GetFullPath(request.Into)))!;
 
-                // 服务端连上就先推一份索引，那份里没有序号（老版本也没有这个字段），
-                // 所以第一问固定 known_seq=0 + wait_ms=0：立刻拿到当前序号，之后才挂得住。
-                ulong known = 0;
+                // 起点是"上一轮拉到的版本"；0 才是"不知道，先探一次当前值"。
+                ulong known = knownSeq;
+                var probe = known == 0;
                 while (!ct.IsCancellationRequested)
                 {
-                    var hold = known == 0 ? TimeSpan.Zero : interval;
+                    var hold = probe ? TimeSpan.Zero : interval;
+                    probe = false;
                     var reply = new TaskCompletionSource<IndexChanged>(TaskCreationOptions.RunContinuationsAsynchronously);
                     Volatile.Write(ref pending, reply);
 
@@ -869,9 +890,25 @@ internal static class PeerCommand
         }
     }
 
-    private static async Task<int> PullOnceAsync(PeerPullRequest request, CancellationToken ct)
+    /// <summary>一轮拉取里"要留给下一轮"的信息。<c>--watch</c> 用它把"我拉到的索引版本"传给通知连接。</summary>
+    private sealed class PullRoundState
+    {
+        /// <summary>这一轮收到的索引快照序号；0 = 对端没给（老 daemon），下一轮退化为先探号。</summary>
+        public ulong IndexSeq;
+    }
+
+    private static async Task<int> PullOnceAsync(
+        PeerPullRequest request,
+        CancellationToken ct,
+        PullRoundState? round = null)
     {
         var target = Path.GetFullPath(request.Into);
+
+        // 先清空：这一轮没收到索引（失败/超时）时，不能让上一轮的序号冒充"我拉到的是这一版"。
+        if (round is not null)
+        {
+            round.IndexSeq = 0;
+        }
 
         if (!TryParsePeer(request.PeerId, out var peerId))
         {
@@ -1028,8 +1065,7 @@ internal static class PeerCommand
                 }
 
                 batches = await inbox.Completion.Task.ConfigureAwait(false);
-            }
-            catch (TimeoutException)
+            }            catch (TimeoutException)
             {
                 ConsoleOut.Error($"等索引超时（{IndexTimeout.TotalSeconds:F0} s）：对端没有推送索引");
                 return 7;
@@ -1040,6 +1076,13 @@ internal static class PeerCommand
                 // 也不是"对方拒绝"（8）—— 归到"会话/协议失败"这一档（6）。
                 ConsoleOut.Error(ex.Message);
                 return 6;
+            }
+
+            // 这一轮索引是哪一版：--watch 下一轮建通知连接时用它当基线，
+            // 免得"拉完到建好通知"之间的远端改动被悄悄当成已拉过。
+            if (round is not null)
+            {
+                round.IndexSeq = inbox.SnapshotSeq;
             }
 
             var remote = IndexInbox.ToRemote(batches, out var dirs, out var dirTombstones, out var remoteEntries);
@@ -1787,7 +1830,11 @@ internal static class PeerCommand
             CurrentVersion = version,
         }, null);
 
-    private static async ValueTask<int> SendIndexAsync(PeerConnection connection, IndexSnapshot snapshot, CancellationToken ct)
+    private static async ValueTask<int> SendIndexAsync(
+        PeerConnection connection,
+        IndexSnapshot snapshot,
+        ulong snapshotSeq,
+        CancellationToken ct)
     {
         var total = snapshot.Directories.Count + snapshot.Files.Count;
 
@@ -1825,6 +1872,7 @@ internal static class PeerCommand
                 Full = true,
                 Batch = (uint)batch,
                 BatchCount = (uint)spans.Count,
+                SnapshotSeq = snapshotSeq,
             };
 
             // 第 2 趟：只构造这一批，发完就丢。降级计数在第 1 趟已经报过，这里不再重复。
@@ -2364,6 +2412,13 @@ internal sealed class IndexInbox
     public TaskCompletionSource<IndexMessage[]> Completion { get; } =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    /// <summary>
+    /// 这批索引对应的快照序号（服务端 v0.2 起才有；老服务端一直是 0）。
+    /// 调用方拿它当"我拉到的是这一版"的凭据交给索引变化通知 —— 没有它，拉取与建通知之间的
+    /// 远端改动会被当成基线，那一轮改动永远收不到通知（Automation 环境下必现）。
+    /// </summary>
+    public ulong SnapshotSeq { get; private set; }
+
     /// <summary>收一批。返回 true 表示"同一批换了内容"（对端重推），调用方据此作废在途请求。</summary>
     public bool Accept(IndexMessage message)
     {
@@ -2389,6 +2444,11 @@ internal sealed class IndexInbox
         if (message.BatchCount > 0)
         {
             _expected = message.BatchCount;
+        }
+
+        if (message.SnapshotSeq != 0)
+        {
+            SnapshotSeq = message.SnapshotSeq;
         }
 
         var replaced = _batches.ContainsKey(message.Batch);

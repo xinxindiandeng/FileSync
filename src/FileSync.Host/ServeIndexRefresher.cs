@@ -35,7 +35,10 @@ internal sealed class ServeIndexRefresher : IDisposable
     private readonly HashSet<string> _pendingDeletes = new(StringComparer.Ordinal);
     private readonly Task _loop;
     private IDisposable? _subscription;
-    private IndexSnapshot _current;
+
+    /// <summary>快照 + 它的序号，**同一次原子读**。分两次读会错配：发送端先读快照再读序号，
+    /// 中间发布一次，发出去的索引就会带着下一个序号 —— 客户端于是把"没拉到的改动"当成基线，永远收不到通知。</summary>
+    private VersionedIndex _current;
     private long _seq = 1;
 
     /// <summary>
@@ -58,12 +61,15 @@ internal sealed class ServeIndexRefresher : IDisposable
         _deviceId = deviceId;
         _dbPath = dbPath;
         _configPath = configPath;
-        _current = initial;
+        _current = new VersionedIndex(initial, 1);
         _loop = Task.Run(() => RunAsync(_cts.Token));
     }
 
     /// <summary>当前快照。刷新过程中仍返回旧的完整快照 —— 陈旧不致命，"半份"才致命。</summary>
-    public IndexSnapshot Current => Volatile.Read(ref _current);
+    public IndexSnapshot Current => Volatile.Read(ref _current).Snapshot;
+
+    /// <summary>当前快照与它的序号（同一版）。发索引帧时必须用这个，别分别读两次。</summary>
+    public VersionedIndex CurrentVersioned => Volatile.Read(ref _current);
 
     /// <summary>快照序号：每发布一份新快照 +1。客户端拿它做"我看到的索引是哪一版"的比对基准。</summary>
     public long Seq => Volatile.Read(ref _seq);
@@ -107,13 +113,17 @@ internal sealed class ServeIndexRefresher : IDisposable
     /// <summary>发布新快照并唤醒等待方。序号先加再唤醒：被唤醒的一方必须能看见新序号。</summary>
     private void Publish(IndexSnapshot next)
     {
-        Volatile.Write(ref _current, next);
-        Interlocked.Increment(ref _seq);
+        var seq = Interlocked.Increment(ref _seq);
+        Volatile.Write(ref _current, new VersionedIndex(next, seq));
         Interlocked.Exchange(
                 ref _changed,
                 new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously))
             .TrySetResult();
     }
+
+    /// <summary>索引快照与它对应的序号（发布时一起写入，读取时一起读出）。
+    /// 用引用类型是为了 <see cref="Volatile"/> 的原子换引用；每次发布一个对象，代价可忽略。</summary>
+    public sealed record VersionedIndex(IndexSnapshot Snapshot, long Seq);
 
     /// <summary>开始监视同步根。监视失败只降级为"不自动刷新"，不阻止 serve 继续服务。</summary>
     public void Start()

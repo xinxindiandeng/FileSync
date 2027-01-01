@@ -61,6 +61,11 @@ message IndexMessage {
   // 收端按 batch_count 收齐再算需求 —— 少一批就少了一批文件，而"少一批"看起来和"那些文件不存在"一模一样。
   uint32 batch       = 7;  // 0 起
   uint32 batch_count = 8;  // 总批数；1 表示单帧
+
+  // v0.2：这份索引对应的快照序号（服务端每重扫发布一次 +1）。
+  // 客户端把它当成"我拉到的就是这一版"的凭据再交给 IndexWatch —— 少了它就有一个必然漏掉的窗口：
+  // 拉取与建立通知连接之间发生的远端改动会被下一份"当前序号"当成基线，于是**永远收不到通知**。
+  uint64 snapshot_seq = 9;
 }
 
 message IndexUpdateMessage {
