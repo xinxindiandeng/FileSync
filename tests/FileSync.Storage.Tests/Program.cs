@@ -8,7 +8,7 @@ using Microsoft.Data.Sqlite;
 var failures = 0;
 var checks = 0;
 
-void Check(string name, bool condition)
+void Check(string name, bool condition, string? detail = null)
 {
     checks++;
     if (condition)
@@ -18,7 +18,7 @@ void Check(string name, bool condition)
     }
 
     failures++;
-    Console.WriteLine($"  FAIL  {name}");
+    Console.WriteLine($"  FAIL  {name}" + (detail is null ? "" : $"（{detail}）"));
 }
 
 void Throws<T>(string name, Action action) where T : Exception
@@ -1016,9 +1016,34 @@ try
             command.ExecuteNonQuery();
         }
 
-        Check("Sweep 清理已回归的旧行", await failureStore.SweepAsync(TimeSpan.FromHours(1), default) == 1);
-        Check("未回归的行不被清扫",
+        // 保留期按 last_seen 判，不再只看 Resolved：旧实现只清 Resolved，而这个状态在生产里
+        // 没有任何写入点，于是清扫恒删 0 行、表单调增长（审计"失败表没有上限"）。
+        Check("Sweep 清理过期行（不限状态）",
+            await failureStore.SweepAsync(TimeSpan.FromHours(1), 1000, default) == 1);
+        Check("保留期内的行不被清扫",
             (await failureStore.ListAsync("f1", null, 10, default)).Count == 1);
+
+        // 条数上限：失败的文件永不重复时（下载目录、临时文件）时间规则删不掉任何行，
+        // 只有这一条能挡住"只增不减"。5 条都落在保留期内，留最新 2 条、删掉更旧的 3 条。
+        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        for (var i = 0; i < 5; i++)
+        {
+            // i 越大越新：确保"留最新"的判据有确定的顺序。
+            await failureStore.RecordAsync(
+                new FileFailure("f3", $"tmp/{i}.bin", ErrorCode.SharingViolation, FailurePhase.Scan, 0), default);
+            using var raw = OpenRaw(failureDb);
+            using var bump = raw.CreateCommand();
+            bump.CommandText = "UPDATE file_failure SET last_seen_utc = $t WHERE rel_path = $p";
+            bump.Parameters.AddWithValue("$t", nowMs - (10 - i));
+            bump.Parameters.AddWithValue("$p", $"tmp/{i}.bin");
+            bump.ExecuteNonQuery();
+        }
+
+        var capped = await failureStore.SweepAsync(TimeSpan.FromDays(30), 2, default);
+        var kept = await failureStore.ListAsync("f3", null, 10, default);
+        Check("Sweep 按文件夹留最新 N 条（实测值见 detail）",
+            kept.Count == 2 && kept.All(r => r.RelPath is "tmp/4.bin" or "tmp/3.bin"),
+            $"删除 {capped} 条，留下 {string.Join(",", kept.Select(r => r.RelPath))}");
     }
 }
 finally

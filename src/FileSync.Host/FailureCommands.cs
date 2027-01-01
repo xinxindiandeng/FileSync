@@ -9,7 +9,8 @@ namespace FileSync.Host;
 ///
 /// 为什么这两条一起做：<c>FailureStore.ResolveAsync</c> 早就写在库里，但**没有任何调用点** ——
 /// 也就是说"修复一条失败记录"这件事从来没有被任何入口触发过，记录只增不减
-/// （<c>SweepAsync</c> 只清 <c>Resolved</c>，而这个状态同样没人写）。一条只在测试里被调用的
+/// （当时 <c>SweepAsync</c> 只清 <c>Resolved</c>，而这个状态同样没人写；现在清扫改成按
+/// 保留期 + 每根条数上限兜底，见 <see cref="FailureStore.SweepAsync"/>）。一条只在测试里被调用的
 /// 业务方法，和一张只在 DDL 里出现的表，是同一种失败：**代码在，功能不在**。
 ///
 /// <c>--repair</c> 不是"把失败行删掉"（那是掩盖），它按 R3 的语义做一遍真实复检：

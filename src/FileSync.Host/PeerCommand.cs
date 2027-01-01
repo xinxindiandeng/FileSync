@@ -61,6 +61,22 @@ internal static class PeerCommand
     private static readonly TimeSpan IndexTimeout = TimeSpan.FromSeconds(60);
 
     /// <summary>
+    /// 服务端"等索引变化"最长挂多久（<c>IndexWatch.wait_ms</c> 的上限）。
+    ///
+    /// 不能让它等于客户端的 <c>--interval</c>：挂起期间这条连接的读循环是停住的
+    /// （对端掉线要等这次等待返回才发现），并发槽位一直被占。10 s 是"对端消失最迟多久让位"
+    /// 与"每 10 s 一条几十字节的往返"之间的取舍。
+    /// </summary>
+    private static readonly TimeSpan MaxWatchHold = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// 本机声明的能力位。监听与拨号共用一份 —— 各写一份的话，新增能力位时总会漏掉一处，
+    /// 而漏掉的表现是"这台机器永远协商不出这个能力"，不会报错。
+    /// </summary>
+    private static readonly CapabilitySet LocalCapabilities =
+        CapabilitySet.Parse(["cdc-v1", "versions", "session-revalidate", "index-watch"]);
+
+    /// <summary>
     /// 本进程累计 CPU 时间（毫秒）。**吞吐基准只认这个数，不认墙钟**：
     /// 回环上传 1 GiB 的墙钟里混着等磁盘、等内核缓冲、等 TCP 窗口的时间，
     /// 而"复制了几次、哈希了几遍、CRC 是查表还是 SIMD"只体现在 CPU 上。
@@ -250,9 +266,8 @@ internal static class PeerCommand
 
             using var identity = DeviceIdentity.LoadOrCreate(IdentityPath(request.ConfigPath));
             var listen = new IPEndPoint(listenAddress, request.Port);
-            var capabilities = CapabilitySet.Parse(["cdc-v1", "versions", "session-revalidate"]);
 
-            using var connector = new PeerConnector(identity, capabilities, listen, deviceName: config.Device.Name);
+            using var connector = new PeerConnector(identity, LocalCapabilities, listen, deviceName: config.Device.Name);
 
             // 索引不再"启动时算一次、此后再也不变"：FSW → 去抖 → 重扫，连接永远读最新快照。
             // 用 identity.Short 作为扫描写入的 device 列（与 --scan 的口径一致）。
@@ -461,6 +476,27 @@ internal static class PeerCommand
                                     await connection.SendAsync(new Ping { Nonce = ping.Nonce }, ct).ConfigureAwait(false);
                                     break;
 
+                                case FrameType.IndexWatch:
+                                    // 长轮询：挂到"快照序号变了"或挂满 wait_ms 才回一条。
+                                    // 这是推送语义的全部实现 —— 客户端因此不必每个间隔重连重拉索引。
+                                    // 挂起期间本连接的读循环停住，所以只适合客户端开的**专用通知连接**；
+                                    // 上限由 MaxWatchHold 兜住（对端消失最迟这么久释放并发槽位）。
+                                    var watch = IndexWatch.Parser.ParseFrom(payload.Span);
+                                    var hold = TimeSpan.FromMilliseconds(
+                                        Math.Clamp(watch.WaitMs, 0, (uint)MaxWatchHold.TotalMilliseconds));
+                                    _ = await refresher
+                                        .WaitForChangeAsync((long)watch.KnownSeq, hold, ct)
+                                        .ConfigureAwait(false);
+
+                                    var seq = (ulong)refresher.Seq;
+
+                                    // known_seq=0 是"我还不知道"：只回当前序号，绝不回 changed=true ——
+                                    // 否则客户端第一次探号就会被当成"刚变过"，形成"探号→拉一轮→再探号"的死循环。
+                                    var changed = watch.KnownSeq != 0 && seq != watch.KnownSeq;
+                                    await connection.SendAsync(new IndexChanged { Seq = seq, Changed = changed }, ct)
+                                        .ConfigureAwait(false);
+                                    break;
+
                                 default:
                                     // Index/Progress/Close 在 M1 的服务端没有语义：收到就忽略，不猜。
                                     break;
@@ -506,12 +542,13 @@ internal static class PeerCommand
     }
 
     /// <summary>
-    /// <c>--pull</c> 入口。带 <c>--watch</c> 时变常驻拉取：一轮结束等 interval 再拉下一轮。
+    /// <c>--pull</c> 入口。带 <c>--watch</c> 时变常驻拉取：一轮结束等"该拉下一轮了"再拉下一轮。
     ///
-    /// 注意本协议是"拉"模型，服务端不推送变更，所以**远端改动只能靠轮询发现**；
-    /// 目标目录的 FSW 只用于提前唤醒（本地手工放入的文件尽快进入下一轮对账）。
-    /// <c>ponytail:</c> 每轮重连 + 重新拉索引，代价是一次 TLS 握手 + 一份索引；先用正确性换简单，
-    /// 需要省流量时再升级成"长连接 + 索引指纹比对"。
+    /// 协议本身是**拉**模型（服务端不会无请求推送），所以"远端变了"这件事要靠一条**长轮询**
+    /// 补上：客户端在专用连接上发 <c>IndexWatch{known_seq}</c>，服务端挂到序号变化（或挂满
+    /// <c>--interval</c>）才回一条。于是 <c>--interval</c> 不再是发现延迟的上限，而退化成
+    /// 心跳/兜底；对端是老 daemon（能力交集没有 <c>index-watch</c>）时自动退回固定间隔轮询。
+    /// 目标目录的 FSW 仍然保留：它管的是"本机手工放进来的文件"，与远端通知是两条独立来源。
     /// </summary>
     public static async Task<int> PullAsync(PeerPullRequest request, CancellationToken ct)
     {
@@ -554,7 +591,7 @@ internal static class PeerCommand
         // 每轮的"拨号/索引/传输"是过程日志，常驻模式下会淹没终端；错误仍会打印。
         ConsoleOut.Quiet = true;
         ConsoleOut.Note(
-            $"[watch] 常驻拉取 {target} ← {request.Host}:{request.Port}，间隔 {interval.TotalSeconds:F0} s，Ctrl+C 结束");
+            $"[watch] 常驻拉取 {target} ← {request.Host}:{request.Port}，等待通知（保底 {interval.TotalSeconds:F0} s），Ctrl+C 结束");
 
         var lastOk = true;
         try
@@ -588,11 +625,20 @@ internal static class PeerCommand
 
                 lastOk = code == 0;
 
-                // 失败退避长一些：对端离线时没必要每 2 s 撞一次，错误行也会刷屏。
-                var wait = code == 0 ? interval : TimeSpan.FromSeconds(Math.Max(10, interval.TotalSeconds * 5));
                 try
                 {
-                    await wake.WaitAsync(wait, ct).ConfigureAwait(false);
+                    if (code == 0)
+                    {
+                        await WaitForNextRoundAsync(request, interval, wake, ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        // 失败退避长一些：对端离线时没必要每 2 s 撞一次，错误行也会刷屏。
+                        // 这一段刻意不挂通知连接 —— 连不上就没什么可等的。
+                        await Task.Delay(
+                                TimeSpan.FromSeconds(Math.Max(10, interval.TotalSeconds * 5)), ct)
+                            .ConfigureAwait(false);
+                    }
                 }
                 catch (OperationCanceledException)
                 {
@@ -607,6 +653,220 @@ internal static class PeerCommand
         }
 
         return 0;
+    }
+
+    /// <summary>
+    /// 等到"该拉下一轮"为止：本机有事件、对端说索引变了、或者回退到固定间隔那一条路走完。
+    /// 三个来源用 <see cref="Task.WhenAny(Task[])"/> 抢，先到的赢；本机事件要能随时打断挂起的等待。
+    /// </summary>
+    private static async Task WaitForNextRoundAsync(
+        PeerPullRequest request,
+        TimeSpan interval,
+        SemaphoreSlim wake,
+        CancellationToken ct)
+    {
+        using var watchCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var localCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var watch = WatchForChangeAsync(request, interval, watchCts.Token);
+        var local = wake.WaitAsync(localCts.Token);
+        _ = await Task.WhenAny(watch, local).ConfigureAwait(false);
+
+        // 两边都要收尾，输的那一边必须**取消**而不是放着：留一个挂着的信号量等待器会吃掉
+        // 下一次 FSW 唤醒，本机改动就少了一轮对账。
+        watchCts.Cancel();
+        localCts.Cancel();
+        await QuietAsync(watch).ConfigureAwait(false);
+        await QuietAsync(local).ConfigureAwait(false);
+    }
+
+    /// <summary>等一个任务结束并吞掉取消：收尾用，取消是这里的正常结局。</summary>
+    private static async Task QuietAsync(Task task)
+    {
+        try
+        {
+            await task.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    /// <summary>
+    /// 挂在对端上等索引变化。**对端不支持通知、连不上、这一轮链路断了，都退回固定间隔**——
+    /// 轮询仍然保留为正确性兜底，只是不再承担"发现延迟"。
+    /// </summary>
+    private static async Task WatchForChangeAsync(PeerPullRequest request, TimeSpan interval, CancellationToken ct)
+    {
+        if (await TryWatchAsync(request, interval, ct).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        await Task.Delay(interval, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 长轮询循环：一条连接反复问"你的索引变了吗"，变了就返回 true。
+    /// 拿不到通知时返回 false（调用方退回固定间隔），常见原因是老 daemon 没有 <c>index-watch</c>
+    /// 能力位、或对端不在线。
+    /// </summary>
+    private static async Task<bool> TryWatchAsync(PeerPullRequest request, TimeSpan interval, CancellationToken ct)
+    {
+        if (!TryParsePeer(request.PeerId, out var peerId))
+        {
+            return false;
+        }
+
+        var (_, config, code) = await TryOpenStoreAsync(request.DbPath, request.ConfigPath).ConfigureAwait(false);
+        if (code != 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            using var identity = DeviceIdentity.LoadOrCreate(IdentityPath(request.ConfigPath));
+
+            // 与 PullOnceAsync 同一条拨号路径（同一个对端指纹钉法），只是这条连接不搬字节。
+            using var connector = new PeerConnector(
+                identity, LocalCapabilities, new IPEndPoint(IPAddress.Loopback, 0), config.Device.Name);
+
+            if (!IPAddress.TryParse(request.Host, out var hostAddress))
+            {
+                hostAddress = (await Dns.GetHostAddressesAsync(request.Host, ct).ConfigureAwait(false))
+                    .FirstOrDefault() ?? IPAddress.Loopback;
+            }
+
+            var dial = await connector
+                .DialAsync(new IPEndPoint(hostAddress, request.Port), peerId, ct)
+                .ConfigureAwait(false);
+            if (!dial.IsConnected)
+            {
+                return false;
+            }
+
+            await using var connection = dial.Connection!;
+
+            // 老 daemon 会静默忽略未知帧（协议规定如此），我们只会等到超时 —— 所以先看能力位，
+            // 不认识就干脆别发，直接回退轮询。
+            if (!connection.Capabilities.Contains(Capability.IndexWatch))
+            {
+                return false;
+            }
+
+            TaskCompletionSource<IndexChanged>? pending = null;
+            var loop = connection.RunReceiveLoopAsync(
+                (type, flags, payload) =>
+                {
+                    switch (type)
+                    {
+                        case FrameType.IndexChanged:
+                            Volatile.Read(ref pending)?.TrySetResult(IndexChanged.Parser.ParseFrom(payload.Span));
+                            break;
+
+                        case FrameType.Ping:
+                            var ping = Ping.Parser.ParseFrom(payload.Span);
+                            _ = connection.SendAsync(new Ping { Nonce = ping.Nonce }, CancellationToken.None);
+                            break;
+
+                        default:
+                            // Index / ClusterConfig 等：通知连接不关心内容，只等 IndexChanged。
+                            break;
+                    }
+
+                    return ValueTask.CompletedTask;
+                },
+                ct).AsTask();
+
+            try
+            {
+                var folderId = FirstNonEmpty(request.FolderId, DeriveFolderId(Path.GetFullPath(request.Into)))!;
+
+                // 服务端连上就先推一份索引，那份里没有序号（老版本也没有这个字段），
+                // 所以第一问固定 known_seq=0 + wait_ms=0：立刻拿到当前序号，之后才挂得住。
+                ulong known = 0;
+                while (!ct.IsCancellationRequested)
+                {
+                    var hold = known == 0 ? TimeSpan.Zero : interval;
+                    var reply = new TaskCompletionSource<IndexChanged>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    Volatile.Write(ref pending, reply);
+
+                    var sent = await connection.SendAsync(
+                            new IndexWatch
+                            {
+                                Folder = folderId,
+                                KnownSeq = known,
+                                WaitMs = (uint)hold.TotalMilliseconds,
+                            },
+                            ct)
+                        .ConfigureAwait(false);
+                    if (!sent)
+                    {
+                        return false;
+                    }
+
+                    IndexChanged answer;
+                    try
+                    {
+                        // 服务端最多挂 MaxWatchHold，这里多给 5 s 余量；超时说明对端不认这条请求。
+                        // 同时盯着读循环：对端进程被杀时不会有任何回包，只等超时会让"退回轮询"
+                        // 慢上整整一个 --interval（60 s 的场景下就是 60 s 的同步停滞）。
+                        var settled = await Task.WhenAny(reply.Task, loop)
+                            .WaitAsync(hold + MaxWatchHold + TimeSpan.FromSeconds(5), ct)
+                            .ConfigureAwait(false);
+                        if (settled != reply.Task)
+                        {
+                            return false;
+                        }
+
+                        answer = await reply.Task.ConfigureAwait(false);
+                    }
+                    catch (TimeoutException)
+                    {
+                        return false;
+                    }
+
+                    if (answer.Changed)
+                    {
+                        return true;
+                    }
+
+                    if (answer.Seq == 0)
+                    {
+                        // 序号 0 不在服务端的取值范围内（从 1 开始）。宁可回退轮询，
+                        // 也不要守着 0 反复探号 —— 那是空转。
+                        return false;
+                    }
+
+                    known = answer.Seq;
+                }
+
+                return false;
+            }
+            finally
+            {
+                await connection.DisposeAsync().ConfigureAwait(false);
+                try
+                {
+                    await loop.ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    // 取消：连接已关，读循环按惯例以取消收场。
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            // 通知是"锦上添花"：连不上、被拒、TLS 失败都不该让常驻拉取变红，
+            // 调用方退回固定间隔即可（下一轮 PullOnceAsync 会把真正的原因报出来）。
+            ConsoleOut.Note($"[watch] 通知链路不可用，退回轮询：{ex.GetType().Name}: {ex.Message}");
+            return false;
+        }
     }
 
     private static async Task<int> PullOnceAsync(PeerPullRequest request, CancellationToken ct)
@@ -652,10 +912,9 @@ internal static class PeerCommand
             var folder = await folders.UpsertAsync(folderId, label, target, type: 0, blockPolicy: 0, ct).ConfigureAwait(false);
 
             using var identity = DeviceIdentity.LoadOrCreate(IdentityPath(request.ConfigPath));
-            var capabilities = CapabilitySet.Parse(["cdc-v1", "versions", "session-revalidate"]);
 
             // 拨号方只需要一个能用的本地端口；绑 0 让系统分配，避免与 --serve 抢 22000。
-            using var connector = new PeerConnector(identity, capabilities, new IPEndPoint(IPAddress.Loopback, 0), config.Device.Name);
+            using var connector = new PeerConnector(identity, LocalCapabilities, new IPEndPoint(IPAddress.Loopback, 0), config.Device.Name);
 
             if (!IPAddress.TryParse(request.Host, out var hostAddress))
             {

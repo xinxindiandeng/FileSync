@@ -9,6 +9,9 @@ namespace FileSync.Host;
 /// serve 侧的索引自刷新（P0-1）：FSW 事件 → 400 ms 去抖 → 整树重扫落库 → 重建快照。
 /// 快照用引用交换，连接 handler 读 <see cref="Current"/> 永远拿到完整的一份，不会被扫描卡住。
 ///
+/// 每发布一份快照就 <see cref="Seq"/> +1 并唤醒所有等待方：客户端的长轮询（<c>IndexWatch</c>）
+/// 靠这一个序号把"远端什么时候变了"变成事件级通知，而不是等下一个轮询间隔。
+///
 /// <c>ponytail:</c> 这里每轮跑 <see cref="FullScanner"/> 而不是 USN 增量：先把"改完文件对端能看见"
 /// 闭环。已知上限：大目录（10 万级）一轮全扫要数百 ms～数秒，事件密集时会持续占一个线程；
 /// 实测不够快再换增量扫描（USN 会话在 <c>FileSync.Scanner</c> 已有）。
@@ -33,6 +36,13 @@ internal sealed class ServeIndexRefresher : IDisposable
     private readonly Task _loop;
     private IDisposable? _subscription;
     private IndexSnapshot _current;
+    private long _seq = 1;
+
+    /// <summary>
+    /// "快照变了"的信号源。每发布一次快照就换一个新的 TCS 并唤醒旧的 —— 用"换而不是 Reset"
+    /// 是为了没有丢失唤醒的窗口：等的一方先抓任务再复查序号，两种交错都不会睡过一整轮。
+    /// </summary>
+    private TaskCompletionSource _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private bool _disposed;
 
     public ServeIndexRefresher(
@@ -54,6 +64,56 @@ internal sealed class ServeIndexRefresher : IDisposable
 
     /// <summary>当前快照。刷新过程中仍返回旧的完整快照 —— 陈旧不致命，"半份"才致命。</summary>
     public IndexSnapshot Current => Volatile.Read(ref _current);
+
+    /// <summary>快照序号：每发布一份新快照 +1。客户端拿它做"我看到的索引是哪一版"的比对基准。</summary>
+    public long Seq => Volatile.Read(ref _seq);
+
+    /// <summary>
+    /// 等到快照序号偏离 <paramref name="knownSeq"/>（返回 true），或等满 <paramref name="max"/>（返回 false）。
+    ///
+    /// 这就是"拉模型上的推送"：客户端在 <c>IndexWatch</c> 里报出已知序号，服务端在这里挂住，
+    /// 索引一变立刻回 —— 发现延迟从"一个轮询间隔"降到"一次信号"。
+    /// </summary>
+    public async ValueTask<bool> WaitForChangeAsync(long knownSeq, TimeSpan max, CancellationToken ct)
+    {
+        if (Seq != knownSeq)
+        {
+            return true;
+        }
+
+        if (max <= TimeSpan.Zero)
+        {
+            return false;
+        }
+
+        // 先抓任务再复查序号：抓取与发布交错时，要么复查命中，要么抓到的是"即将被唤醒的那个"。
+        var signal = Volatile.Read(ref _changed).Task;
+        if (Seq != knownSeq)
+        {
+            return true;
+        }
+
+        try
+        {
+            var winner = await Task.WhenAny(signal, Task.Delay(max, ct)).ConfigureAwait(false);
+            return winner == signal;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>发布新快照并唤醒等待方。序号先加再唤醒：被唤醒的一方必须能看见新序号。</summary>
+    private void Publish(IndexSnapshot next)
+    {
+        Volatile.Write(ref _current, next);
+        Interlocked.Increment(ref _seq);
+        Interlocked.Exchange(
+                ref _changed,
+                new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously))
+            .TrySetResult();
+    }
 
     /// <summary>开始监视同步根。监视失败只降级为"不自动刷新"，不阻止 serve 继续服务。</summary>
     public void Start()
@@ -183,7 +243,7 @@ internal sealed class ServeIndexRefresher : IDisposable
                         failures: new FailureStore(_store))
                     .ConfigureAwait(false);
 
-                Volatile.Write(ref _current, next);
+                Publish(next);
                 var stats = ingestor.Stats;
                 ConsoleOut.Line(
                     $"索引已刷新：文件 {summary.Files}，新增 {stats.Added} / 更新 {stats.Updated} / 移动 {stats.Moved}");

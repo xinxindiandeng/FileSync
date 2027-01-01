@@ -18,6 +18,13 @@ public enum FrameType : ushort
     Progress = 7,
     Ping = 8,
     Close = 9,
+
+    /// <summary>索引变化通知的"等"请求（客户端挂起，见 proto 里 <c>IndexWatch</c> 的注释）。</summary>
+    IndexWatch = 10,
+
+    /// <summary>索引变化通知的应答。与 <see cref="IndexWatch"/> 分两个帧类型，因为
+    /// <see cref="MessageCatalog"/> 是"帧类型 → 消息"一对一，同类型两消息会分不清。</summary>
+    IndexChanged = 11,
 }
 
 /// <summary>帧标志。只定义当前协议用到的三位，其余位视为损坏。</summary>

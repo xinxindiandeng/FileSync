@@ -328,6 +328,7 @@ try
         ConsoleOut.Line("                          [--allow-unpaired]（临时发布：允许未配对设备读取）");
         ConsoleOut.Line("                          [--allow-public]（--bind 非回环 + 允许未配对时必须显式加）");
         ConsoleOut.Line("      FileSync.Host --pull <主机> --peer-id <Base32> --into <目录> [--port] [--folder <id>] [--limit-kbps N] [--allow-deletes] [--watch] [--interval 秒] [--json]");
+        ConsoleOut.Line("                          （--watch 时 --interval 是「等通知的上限/保底」，不是发现延迟：对端一变立刻拉）");
         ConsoleOut.Line("      FileSync.Host --delete <相对路径> [--folder <id>|--path <目录>] [--db] [--config] [--json]");
         ConsoleOut.Line("      FileSync.Host --resolve-conflict <id> --choice local|remote|both [--db] [--config] [--json]");
         ConsoleOut.Line("      FileSync.Host --diagnostics [--out <文件>] [--db] [--config] [--json]");

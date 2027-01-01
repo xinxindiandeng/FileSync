@@ -422,6 +422,8 @@ var knownTypes = new[]
     FrameType.Progress,
     FrameType.Ping,
     FrameType.Close,
+    FrameType.IndexWatch,
+    FrameType.IndexChanged,
 };
 
 var allKnown = true;
@@ -430,8 +432,17 @@ foreach (var type in knownTypes)
     allKnown &= MessageCatalog.TryGetParser(type, out _);
 }
 
-Check("9 种帧类型都有 parser", allKnown);
+Check("11 种帧类型都有 parser", allKnown);
 Check("未知帧类型没有 parser", !MessageCatalog.TryGetParser((FrameType)99, out _));
+
+// 索引变化通知（推送语义）：序号必须原样往返，否则客户端拿着错的 known_seq 会一直"已变化"。
+var watch = new IndexWatch { Folder = "docs", KnownSeq = 42, WaitMs = 5000 };
+Check("IndexWatch 往返一致", Roundtrip(watch) is IndexWatch w && w.Equals(watch));
+var changed = new IndexChanged { Seq = 43, Changed = true };
+Check("IndexChanged 往返一致", Roundtrip(changed) is IndexChanged c && c.Equals(changed));
+Check("IndexWatch/IndexChanged 各有自己的帧类型",
+    MessageCatalog.GetFrameType(watch) == FrameType.IndexWatch
+    && MessageCatalog.GetFrameType(changed) == FrameType.IndexChanged);
 
 var hello = new Hello
 {
@@ -497,6 +508,12 @@ Check("交集只保留双方共有",
     shared.Count == 3 && !shared.Contains(Capability.VersionStore));
 Check("与空集交集为空", both.Intersect(CapabilitySet.Empty).Count == 0);
 Check("token 往返一致", CapabilitySet.Parse(both.ToTokens()).Count == both.Count);
+
+// index-watch 必须能被解析、也必须被生成：只加枚举不加 token 的话，Hello 里发出去的是别人的名字，
+// 对端会以为我们声明了别的能力（ToTokens 的 switch 以前有个 `_ =>` 兜底，正好会犯这个错）。
+var watchCap = CapabilitySet.Parse(["index-watch"]);
+Check("index-watch 能被解析", watchCap.Contains(Capability.IndexWatch) && watchCap.Count == 1);
+Check("index-watch 能生成 token", watchCap.ToTokens() is ["index-watch"]);
 
 Check("CdcV1 单方 → 固定块",
     CapabilityPolicy.Decide(Capability.CdcV1, true, false) == CapabilityDecision.DegradeToFixedBlock);

@@ -102,6 +102,21 @@ message Ping {
   uint64 nonce = 1;
 }
 
+// v0.2：把"拉"模型的发现延迟从"一个轮询间隔"降到事件级。
+// 客户端挂着等索引变化，服务端等到快照序号变了（或挂满 wait_ms）才回一条 —— 这就是推送语义，
+// 但走的是既有的"请求/应答"管线，不需要空闲连接上的无请求推送、也不用改超时/信用/重连逻辑。
+// 老 daemon 不认识这两种帧：客户端先用能力位 `index-watch` 协商，交集不含就退回固定间隔轮询。
+message IndexWatch {
+  string folder    = 1;  // 同步根逻辑 ID（当前服务端只服务一个根，留作将来多根）
+  uint64 known_seq = 2;  // 客户端已知的快照序号；0 = 还不知道，先要一个当前值（服务端立即回）
+  uint32 wait_ms   = 3;  // 最多挂多久（服务端会钳上限，见 PeerCommand.MaxWatchHold）
+}
+
+message IndexChanged {
+  uint64 seq     = 1;  // 服务端当前快照序号（每次重扫发布 +1）
+  bool   changed = 2;  // seq != known_seq
+}
+
 message Close {
   uint32 code   = 1;  // 与 ErrorCode 数值无关，仅表示连接级原因
   string reason = 2;

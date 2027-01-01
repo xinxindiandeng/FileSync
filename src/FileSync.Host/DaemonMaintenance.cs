@@ -28,8 +28,15 @@ internal static class DaemonMaintenance
 {
     public static readonly TimeSpan Interval = TimeSpan.FromHours(1);
 
-    /// <summary>已解决失败记录的保留期；过期后由清扫删除。</summary>
+    /// <summary>失败记录的保留期：这么久没再失败过的行由清扫删除（不论状态）。</summary>
     public static readonly TimeSpan FailureRetention = TimeSpan.FromDays(7);
+
+    /// <summary>
+    /// 每个同步根最多留多少条失败记录（超出删最旧的）。
+    /// 时间规则管不住"失败的文件从不重复"这一类增长，条数上限是它的兜底；
+    /// 1000 条远大于真实"还在坏"的文件数，命中也说明表里绝大部分是历史噪音。
+    /// </summary>
+    public const int FailureMaxPerFolder = 1000;
 
     public readonly record struct Report(int VersionsPruned, int FailuresSwept, int OrphansRemoved)
     {
@@ -69,7 +76,9 @@ internal static class DaemonMaintenance
                 .ConfigureAwait(false);
         }
 
-        var swept = await failures.SweepAsync(FailureRetention, ct).ConfigureAwait(false);
+        var swept = await failures
+            .SweepAsync(FailureRetention, FailureMaxPerFolder, ct)
+            .ConfigureAwait(false);
         return new Report(pruned, swept, orphans);
     }
 }

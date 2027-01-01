@@ -24,6 +24,8 @@ internal static class MessageCatalog
         FrameType.Progress => Ok(Progress.Parser, out parser),
         FrameType.Ping => Ok(Ping.Parser, out parser),
         FrameType.Close => Ok(Close.Parser, out parser),
+        FrameType.IndexWatch => Ok(IndexWatch.Parser, out parser),
+        FrameType.IndexChanged => Ok(IndexChanged.Parser, out parser),
         _ => Miss(out parser),
     };
 
@@ -39,6 +41,8 @@ internal static class MessageCatalog
         Progress => FrameType.Progress,
         Ping => FrameType.Ping,
         Close => FrameType.Close,
+        IndexWatch => FrameType.IndexWatch,
+        IndexChanged => FrameType.IndexChanged,
         _ => throw new InvalidOperationException($"消息 {message.GetType().Name} 不在协议目录内"),
     };
 

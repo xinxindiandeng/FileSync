@@ -62,7 +62,10 @@ try
     Check("新增文件内容一致", Read(Path.Combine(dst, "late.txt")) == "late-v1");
 
     // ---------- ② 常驻 --pull --watch ----------
-    watch = StartWatch(homeC, dst, node.Port, node.PeerId);
+    // --interval 60 是**故意**的：60 s 的保底间隔下，下面每条"15 s 内到达"只可能来自
+    // 服务端的索引变化通知（IndexWatch 长轮询）。若通知链路坏了、退回轮询，这些断言会红，
+    // 而不是像 --interval 1 那样"轮询也能过"。
+    watch = StartWatch(homeC, dst, node.Port, node.PeerId, intervalSeconds: 60);
     Check("watch 进程已启动", !watch.HasExited);
 
     // 新增：源端 a.txt 出现后，目标端应在若干秒内自动出现。
@@ -234,11 +237,11 @@ Task<(int Exit, string Out, string Err)> PullAsync(string home, string into, int
     RunHostAsync($"--pull 127.0.0.1 --peer-id {peerId} --into \"{into}\" --port {port} --folder test " +
                  $"--db \"{Path.Combine(home, "index.db")}\" --config \"{Path.Combine(home, "fsync.json")}\" --json");
 
-/// <summary>常驻拉取：--watch --interval 1，输出丢弃（断言只看文件状态）。</summary>
-Process StartWatch(string home, string into, int port, string peerId)
+/// <summary>常驻拉取：输出丢弃（断言只看文件状态）。</summary>
+Process StartWatch(string home, string into, int port, string peerId, int intervalSeconds)
 {
     var process = StartHost(
-        $"--pull 127.0.0.1 --peer-id {peerId} --into \"{into}\" --port {port} --folder test --watch --interval 1 " +
+        $"--pull 127.0.0.1 --peer-id {peerId} --into \"{into}\" --port {port} --folder test --watch --interval {intervalSeconds} " +
         $"--db \"{Path.Combine(home, "index.db")}\" --config \"{Path.Combine(home, "fsync.json")}\"");
     _ = process.StandardOutput.ReadToEndAsync();
     _ = process.StandardError.ReadToEndAsync();

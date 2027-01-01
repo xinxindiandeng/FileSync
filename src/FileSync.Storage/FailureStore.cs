@@ -338,22 +338,53 @@ public sealed class FailureStore
         }
     }
 
-    /// <summary>清扫已回归（Resolved）且超过保留期的行，返回删除数。</summary>
-    public async ValueTask<int> SweepAsync(TimeSpan olderThan, CancellationToken ct)
+    /// <summary>
+    /// 清扫失败表，返回删除的行数。
+    ///
+    /// **两条规则合起来才叫"有上限"**（审计：失败表单调增长）：
+    /// 1. 按时间：<paramref name="retention"/> 内没再出现过的行一律删 —— 不再只删 <c>Resolved</c>。
+    ///    旧实现只清 <c>Resolved</c>，而这个状态没有任何写入点，于是清扫等于空转，
+    ///    真正在增长的行（<c>Pending</c> / <c>Quarantined</c>）一条也删不掉。
+    ///    判据是 <c>last_seen_utc</c>：文件还在坏着，下一轮扫描会重新记一遍把时间刷新，
+    ///    所以"老到过期"只说明它早就不失败了。
+    /// 2. 按条数：每个文件夹最多留 <paramref name="maxPerFolder"/> 条最新的。
+    ///    防的是另一种增长 —— 失败的文件总不重复（下载目录、临时文件、路径天天换），
+    ///    每一行 <c>last_seen_utc</c> 都是新的，时间规则永远够不着它，表只增不减。
+    ///    留最新的是因为"最近还在失败"才是用户要看的那一批。
+    /// </summary>
+    public async ValueTask<int> SweepAsync(TimeSpan retention, int maxPerFolder, CancellationToken ct)
     {
-        ArgumentOutOfRangeException.ThrowIfLessThan(olderThan, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThan(retention, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxPerFolder, 1);
         ct.ThrowIfCancellationRequested();
 
         await _store.WriteGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             using var transaction = _store.BeginImmediate();
-            using var command = _store.Connection.CreateCommand();
-            command.Transaction = transaction;
-            command.CommandText = "DELETE FROM file_failure WHERE state = $state AND last_seen_utc < $cutoff";
-            command.Parameters.AddWithValue("$state", FailureState.Resolved.ToString());
-            command.Parameters.AddWithValue("$cutoff", NowMs() - (long)olderThan.TotalMilliseconds);
-            var removed = command.ExecuteNonQuery();
+
+            using var expired = _store.Connection.CreateCommand();
+            expired.Transaction = transaction;
+            expired.CommandText = "DELETE FROM file_failure WHERE last_seen_utc < $cutoff";
+            expired.Parameters.AddWithValue("$cutoff", NowMs() - (long)retention.TotalMilliseconds);
+            var removed = expired.ExecuteNonQuery();
+
+            using var overflow = _store.Connection.CreateCommand();
+            overflow.Transaction = transaction;
+
+            // 窗口函数按文件夹编号，只留前 maxPerFolder 名（SQLite 3.25+，随 Microsoft.Data.Sqlite 带进来）。
+            overflow.CommandText = """
+                DELETE FROM file_failure WHERE id IN (
+                  SELECT id FROM (
+                    SELECT id, ROW_NUMBER() OVER (
+                      PARTITION BY folder_id ORDER BY last_seen_utc DESC, id DESC) AS rn
+                    FROM file_failure
+                  ) WHERE rn > $max
+                )
+                """;
+            overflow.Parameters.AddWithValue("$max", maxPerFolder);
+            removed += overflow.ExecuteNonQuery();
+
             transaction.Commit();
             return removed;
         }
