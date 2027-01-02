@@ -27,6 +27,20 @@ internal sealed class ServeIndexRefresher : IDisposable
     /// <summary>连续失败时的退避，防止根目录不可用时循环空转。</summary>
     private static readonly TimeSpan FailureBackoff = TimeSpan.FromSeconds(1);
 
+    /// <summary>
+    /// 没有删除/溢出信号时，最迟多久做一次"按磁盘事实核对删除"。
+    ///
+    /// 核对是一条 <c>File/Directory.Exists</c>／条目，10 万条目就是 10 万次 stat —— 而它**每一轮
+    /// 刷新都要再走一遍整树快照**（<see cref="SweepMissingAsync"/> 自己建一份不带块表的快照）。
+    /// 每保存一个文件都付这份钱是不必要的：幽灵条目只可能由"删除没被看见"产生，而正常删除有
+    /// FSW 事件、事件丢失有 <see cref="OnWatcherFault"/> 的溢出回调。这条 5 分钟只是给
+    /// "文件系统安静地不报删除事件"（个别网络盘/挂载）留的兜底，不是主判据。
+    ///
+    /// <c>ponytail:</c> 5 分钟是"延迟可忍受"与"10 万次 stat 的频率"之间的取舍，没有实测最优值；
+    /// 真要更快，正确做法是换 USN 增量（`FileSync.Scanner` 的 `UsnSession` 已有），而不是把这个数字调小。
+    /// </summary>
+    private static readonly TimeSpan SweepBackstop = TimeSpan.FromMinutes(5);
+
     private readonly IndexStore _store;
     private readonly FolderRow _folder;
     private readonly ulong _deviceId;
@@ -39,6 +53,12 @@ internal sealed class ServeIndexRefresher : IDisposable
     private readonly HashSet<string> _pendingDeletes = new(StringComparer.Ordinal);
     private readonly Task _loop;
     private IDisposable? _subscription;
+
+    /// <summary>下一轮必须做一次"按磁盘事实核对删除"（启动第一轮 / 监视器报错之后）。</summary>
+    private bool _sweepWanted = true;
+
+    /// <summary>上次核对完成的时刻（<see cref="Environment.TickCount64"/>，毫秒）。</summary>
+    private long _lastSweepAt;
 
     /// <summary>快照 + 它的序号，**同一次原子读**。分两次读会错配：发送端先读快照再读序号，
     /// 中间发布一次，发出去的索引就会带着下一个序号 —— 客户端于是把"没拉到的改动"当成基线，永远收不到通知。</summary>
@@ -141,7 +161,7 @@ internal sealed class ServeIndexRefresher : IDisposable
     {
         try
         {
-            _subscription = _watcher.Start(_folder.LocalPath, OnEvent, _ => Signal());
+            _subscription = _watcher.Start(_folder.LocalPath, OnEvent, OnWatcherFault);
         }
         catch (Exception ex) when (ex is DirectoryNotFoundException or IOException or ArgumentException)
         {
@@ -176,6 +196,28 @@ internal sealed class ServeIndexRefresher : IDisposable
 
         Signal();
     }
+
+    /// <summary>
+    /// 监视器自己报错（典型：内部缓冲区溢出丢了事件）。**这里丢掉的是"哪些条目被删了"这个信息**
+    /// （<see cref="OnEvent"/> 没被调用），所以下一轮必须按磁盘事实补一遍删除核对 —— 否则
+    /// 溢出的那个窗口里的删除会变成永久幽灵条目。只丢一条事件不会有这条回调，那种情况由
+    /// <see cref="SweepBackstop"/> 兜底。
+    /// </summary>
+    private void OnWatcherFault(Exception ex)
+    {
+        _sweepWanted = true;
+        ConsoleOut.Error($"文件监视报错，下一轮将按磁盘事实核对删除：{ex.GetType().Name}: {ex.Message}");
+        Signal();
+    }
+
+    /// <summary>
+    /// 这一轮要不要做删除核对。**不是每轮都做**：核对本身要再建一份整树快照并逐条 stat，
+    /// 而"保存一个文件"这种最常见的刷新根本不会产生幽灵条目（幽灵来自删除）。
+    /// </summary>
+    /// <param name="wanted">启动第一轮 / 监视器报错之后置位，核对成功后由调用方清掉。</param>
+    /// <param name="sinceLastSweepMs">距上次核对完成的毫秒数。</param>
+    internal static bool SweepDue(bool wanted, long sinceLastSweepMs) =>
+        wanted || sinceLastSweepMs >= (long)SweepBackstop.TotalMilliseconds;
 
     private void Signal()
     {
@@ -262,9 +304,18 @@ internal sealed class ServeIndexRefresher : IDisposable
                 // 扫完之后按**磁盘事实**补删除：FSW 是删除意图的正常来源，但它会丢事件
                 // （缓冲区溢出、serve 停机、网络盘不报事件）。丢了就再没有第二次机会，
                 // 索引里会留下"磁盘上已经不存在的"幽灵条目。
-                if (_allowDelete && summary.SkippedDirectories == 0)
+                //
+                // **但不必每轮都做**：核对要再建一份整树快照并逐条 stat，而每次保存文件都会触发一轮刷新。
+                // 只在"真的可能产生幽灵"时做：启动第一轮、监视器报错之后、或兜底间隔到了。
+                if (_allowDelete
+                    && summary.SkippedDirectories == 0
+                    && SweepDue(_sweepWanted, Environment.TickCount64 - _lastSweepAt))
                 {
                     await SweepMissingAsync(ct).ConfigureAwait(false);
+
+                    // 只有**成功**才清标记：抛异常时留给下一轮重试，吞掉就等于把一次溢出永久合并进索引。
+                    _sweepWanted = false;
+                    _lastSweepAt = Environment.TickCount64;
                 }
 
                 // 带墓碑：删除也要靠它传给对端。

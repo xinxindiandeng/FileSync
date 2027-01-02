@@ -467,6 +467,16 @@ internal static class HostSelfTest
         Check("单条超预算 → 摘块表 + 标 Invalid（不拖垮整批）",
             () => shrunk.Blocks.Count == 0 && shrunk.Invalid && shrunk.BlockSize == 0);
 
+        // ───────── 删除核对的门槛（serve 每轮刷新的成本）─────────
+        // 核对要再建一份整树快照并逐条 File/Directory.Exists，而"保存一个文件"也会触发一轮刷新。
+        // 下面这条负向对照就是修复本身：修之前这里恒为真（每轮必核对）。
+        Check("删除核对：没有删除/溢出信号且刚核对过 → 跳过（保存文件不再全库 stat）",
+            () => !ServeIndexRefresher.SweepDue(wanted: false, sinceLastSweepMs: 0));
+        Check("删除核对：启动第一轮 / 监视器溢出之后 → 必须核对",
+            () => ServeIndexRefresher.SweepDue(wanted: true, sinceLastSweepMs: 0));
+        Check("删除核对：久未核对 → 兜底核对（文件系统安静地不报删除事件时）",
+            () => ServeIndexRefresher.SweepDue(wanted: false, sinceLastSweepMs: 6 * 60 * 1000));
+
         // ───────── HOST-M02：真实数据源（配置 + 索引，不碰演示数据）─────────
         // 用真实临时目录、真实文件：这条链路的价值在于"配置 → 磁盘 → 索引 → IPC DTO"，
         // 用内存对象替代任何一段都会让自检退化成"方法能调用"。

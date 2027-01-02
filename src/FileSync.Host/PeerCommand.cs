@@ -1072,7 +1072,8 @@ internal static class PeerCommand
                 }
 
                 batches = await inbox.Completion.Task.ConfigureAwait(false);
-            }            catch (TimeoutException)
+            }
+            catch (TimeoutException)
             {
                 ConsoleOut.Error($"等索引超时（{IndexTimeout.TotalSeconds:F0} s）：对端没有推送索引");
                 return 7;
@@ -1313,10 +1314,17 @@ internal static class PeerCommand
                 conflictCopies.Add((pending, coordinator.BuildConflictWrite(pending)));
             }
 
+            // 冲突路径先收成集合：下面是"每个失败 × 每条冲突"的两层循环，
+            // 用 Any(线性扫) 是 O(失败 × 冲突)，一次拉取里两者都能上千。
+            var conflictPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var candidate in selection.Conflicts)
+            {
+                conflictPaths.Add(candidate.File.Path);
+            }
+
             foreach (var failure in report.Failures)
             {
-                if (failure.Path is not null && selection.Conflicts.Any(c =>
-                        string.Equals(c.File.Path, failure.Path, StringComparison.OrdinalIgnoreCase)))
+                if (failure.Path is not null && conflictPaths.Contains(failure.Path))
                 {
                     ConsoleOut.Error($"冲突胜方传输失败：{failure.Path}（{failure.Status}）{failure.Detail}");
                 }
